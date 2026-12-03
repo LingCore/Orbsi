@@ -1,0 +1,2969 @@
+use iced::alignment::Vertical;
+use iced::border::Radius;
+use iced::widget::{
+    button, canvas, column, container, image, mouse_area, row, scrollable, stack, text,
+    text_input, Space,
+};
+use iced::{
+    event, keyboard, window, Background, Border, Color, Element, Length, Padding, Rectangle,
+    Shadow, Size, Subscription, Task, Theme,
+};
+use orbsi_core::config::{
+    new_profile_id, now_epoch_secs, AppPaths, AppSettings, NodeItem, ProfileMeta, ProfileSource,
+    ProxyMode, ThemeMode,
+};
+use orbsi_core::core_binary::{locate_and_verify_core, locate_helper_exe};
+use orbsi_core::mihomo::{FetchedSubscription, ProxyEngine, TrafficSample};
+use orbsi_core::parser::{looks_like_proxy_uri_list, parse_subscription_content};
+use orbsi_core::win_net::{
+    detect_system_proxy_warning, install_helper_via_uac, is_process_elevated, query_helper_state,
+    uninstall_helper_via_uac, HelperServiceState,
+};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use crate::assets::{logo_handle_for_physical_px, FONT_REGULAR, FONT_SEMIBOLD};
+use crate::file_dialog::pick_local_yaml_file;
+use crate::globe::{
+    DonutCanvas, EarthSwitchCanvas, SparklineCanvas, TutorialSpotlightCanvas, WorldMapCanvas,
+};
+use crate::styles::{
+    banner_box, card_style, custom_input_style, flat_icon_btn_style, footer_btn_style,
+    format_bytes, format_speed, hairline, infer_name_from_url, node_row_style, primary_btn_style,
+    secondary_btn_style, seg_btn_style, small_outline_btn_style, thin_scrollbar_style,
+    thin_v_scroll, toggle_card, truncate_visual, vline,
+};
+use crate::theme::OrbsiPalette;
+#[cfg(windows)]
+use crate::tray::{take_tray_receiver, OrbsiTray, TrayCommand};
+#[cfg(not(windows))]
+use crate::window_plan::MonitorMetrics;
+use crate::window_plan::{plan_for_monitor, DisplayPlan, DESIGN_HEIGHT, DESIGN_WIDTH};
+#[cfg(windows)]
+use crate::window_win;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivePane {
+    Nodes,
+    Import,
+    Settings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConnState {
+    Disconnected,
+    Connecting,
+    Connected { core_version: String },
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    WindowOpened(window::Id),
+    WindowHandleReady(Option<isize>),
+    WindowFocused(bool),
+    WindowRescaled,
+    WindowMoved,
+    MonitorRefitTick,
+    ApplyWindowResize,
+    DragWindow,
+    MinimizeWindow,
+    CloseRequested,
+    GracefulExitDone,
+
+    OpenPane(ActivePane),
+    OpenTutorial,
+    TutorialNext,
+    TutorialPrev,
+    TutorialSkip,
+    ToggleConnect,
+    EarthHoverChanged(bool),
+    ConnectDone(Result<String, String>),
+    DisconnectDone,
+
+    SelectMode(ProxyMode),
+    CycleMode,
+    SelectNode(String),
+    StepNode(i32),
+    ModeSyncErr(String),
+    NodeSyncErr(String),
+
+    StartDelayTest,
+    DelaysDone(Result<Vec<(String, Option<u32>)>, String>),
+    NodeSearchChanged(String),
+    ClearNodeSearch,
+    ToggleSortByDelay,
+    DismissBanner,
+
+    UrlInputChanged(String),
+    SubmitUrlImport,
+    UrlImportDone {
+        url: String,
+        result: Result<FetchedSubscription, String>,
+    },
+    PickLocalYaml,
+    LocalFilePicked(Option<PathBuf>),
+    ActivateProfile(String),
+    RefreshUrlProfile(String, String),
+    UrlRefreshDone {
+        profile_id: String,
+        result: Result<FetchedSubscription, String>,
+    },
+    DeleteProfile(String),
+
+    ToggleOverrideDns,
+    ToggleIpv6,
+    SetTheme(ThemeMode),
+    ToggleThemeQuick,
+    SetUiScale(Option<u16>),
+    CycleUiScale,
+
+    InstallHelper,
+    UninstallHelper,
+    HelperOpDone(Result<String, String>),
+
+    AnimTick(Instant),
+    TrafficPollTick,
+    TrafficSampleReady(Option<TrafficSample>, bool),
+
+    #[cfg(windows)]
+    Tray(TrayCommand),
+    Noop,
+}
+
+pub struct OrbsiApp {
+    paths: AppPaths,
+    engine: ProxyEngine,
+    logo_handle: image::Handle,
+
+    settings: AppSettings,
+    profiles: Vec<ProfileMeta>,
+    nodes: Vec<NodeItem>,
+    active_raw_yaml: Option<String>,
+    core_version_label: String,
+    helper_state: HelperServiceState,
+    system_proxy_warning: Option<String>,
+
+    pane: ActivePane,
+    conn: ConnState,
+    testing_delays: bool,
+    importing_busy: bool,
+    helper_busy: bool,
+    banner_msg: Option<(bool, String)>,
+    url_draft: String,
+    node_query: String,
+    sort_by_delay: bool,
+
+    speed_down_bps: u64,
+    speed_up_bps: u64,
+    total_down_bytes: u64,
+    total_up_bytes: u64,
+    speed_history: VecDeque<u64>,
+
+    anim_phase: f32,
+    anim_last_tick: Instant,
+    earth_hovered: bool,
+    earth_hover_t: f32,
+    tutorial_step: Option<u8>,
+    tutorial_cache: canvas::Cache,
+    world_map_cache: canvas::Cache,
+    sparkline_cache: canvas::Cache,
+    donut_cache: canvas::Cache,
+    window_focused: bool,
+    window_id: Option<window::Id>,
+    display_plan: DisplayPlan,
+    pending_monitor_refit: bool,
+    initial_centered: bool,
+    #[cfg(windows)]
+    hwnd: Option<isize>,
+    #[cfg(windows)]
+    tray: Option<OrbsiTray>,
+    traffic_miss_count: u32,
+}
+
+impl OrbsiApp {
+    pub fn boot() -> (Self, Task<Message>) {
+        let paths = AppPaths::default_app().expect("init Orbsi AppPaths");
+        let engine = ProxyEngine::new(paths.clone());
+        let mut settings = paths.load_settings();
+        let profiles = paths.load_profiles();
+        let (active_raw_yaml, nodes) =
+            load_active_profile_state(&paths, &profiles, &mut settings);
+        let _ = paths.save_settings(&settings);
+
+        let core_version_label = locate_and_verify_core(&paths)
+            .map(|c| format!("Mihomo {}", c.version))
+            .unwrap_or_else(|_| "内核未就绪".to_string());
+
+        let helper_state = query_helper_state();
+        let system_proxy_warning = detect_system_proxy_warning();
+
+        #[cfg(windows)]
+        let (initial_monitor, initial_text_scale) = (
+            window_win::query_primary_monitor_metrics(),
+            window_win::read_windows_text_scale_percent(),
+        );
+        #[cfg(not(windows))]
+        let (initial_monitor, initial_text_scale) = (MonitorMetrics::fallback_1080p(), 100u32);
+        let display_plan = plan_for_monitor(
+            initial_monitor,
+            initial_text_scale,
+            settings.ui_scale_percent,
+        );
+        let logo_phys_px = (20.0 * display_plan.effective_scale()).round() as u32;
+
+        #[cfg(windows)]
+        let tray = OrbsiTray::create().ok();
+
+        let mut history = VecDeque::with_capacity(28);
+        for _ in 0..24 {
+            history.push_back(0);
+        }
+
+        let tutorial_step = if settings.onboarding_done {
+            None
+        } else {
+            Some(0)
+        };
+
+        let app = Self {
+            paths,
+            engine,
+            logo_handle: logo_handle_for_physical_px(logo_phys_px),
+            settings,
+            profiles,
+            nodes,
+            active_raw_yaml,
+            core_version_label,
+            helper_state,
+            system_proxy_warning,
+            pane: ActivePane::Nodes,
+            conn: ConnState::Disconnected,
+            testing_delays: false,
+            importing_busy: false,
+            helper_busy: false,
+            banner_msg: None,
+            url_draft: String::new(),
+            node_query: String::new(),
+            sort_by_delay: false,
+            speed_down_bps: 0,
+            speed_up_bps: 0,
+            total_down_bytes: 0,
+            total_up_bytes: 0,
+            speed_history: history,
+            anim_phase: 0.0,
+            anim_last_tick: Instant::now(),
+            earth_hovered: false,
+            earth_hover_t: 0.0,
+            tutorial_step,
+            tutorial_cache: canvas::Cache::new(),
+            world_map_cache: canvas::Cache::new(),
+            sparkline_cache: canvas::Cache::new(),
+            donut_cache: canvas::Cache::new(),
+            window_focused: true,
+            window_id: None,
+            display_plan,
+            pending_monitor_refit: false,
+            initial_centered: false,
+            #[cfg(windows)]
+            hwnd: None,
+            #[cfg(windows)]
+            tray,
+            traffic_miss_count: 0,
+        };
+        app.sync_tray();
+
+        // Grab initial window ID so Win11 DWM rounded corners & theme border apply immediately
+        let init_task = window::oldest().then(|maybe_id| match maybe_id {
+            Some(id) => Task::done(Message::WindowOpened(id)),
+            None => Task::none(),
+        });
+        (app, init_task)
+    }
+
+    pub fn title(&self) -> String {
+        "Orbsi".to_string()
+    }
+
+    pub fn theme(&self) -> Theme {
+        match self.settings.theme {
+            ThemeMode::Light => Theme::Light,
+            ThemeMode::Dark => Theme::Dark,
+        }
+    }
+
+    pub fn scale_factor(&self) -> f32 {
+        self.display_plan.app_scale_factor
+    }
+
+    fn is_connected(&self) -> bool {
+        matches!(self.conn, ConnState::Connected { .. })
+    }
+
+    fn is_connecting(&self) -> bool {
+        matches!(self.conn, ConnState::Connecting)
+    }
+
+    fn active_node(&self) -> Option<&NodeItem> {
+        let sel = self.settings.selected_node.as_deref();
+        sel.and_then(|name| self.nodes.iter().find(|n| n.name == name))
+            .or_else(|| self.nodes.first())
+    }
+
+    fn active_profile(&self) -> Option<&ProfileMeta> {
+        let id = self.settings.active_profile_id.as_deref()?;
+        self.profiles.iter().find(|p| p.id == id)
+    }
+
+    fn save_settings_quiet(&self) {
+        let _ = self.paths.save_settings(&self.settings);
+    }
+
+    fn sync_tray(&self) {
+        #[cfg(windows)]
+        if let Some(tray) = &self.tray {
+            let label = self
+                .active_node()
+                .map(|n| n.name.as_str())
+                .unwrap_or("未选节点");
+            tray.update_state(self.is_connected(), label, self.settings.mode);
+        }
+    }
+
+    fn clear_hero_caches(&self) {
+        self.world_map_cache.clear();
+        self.sparkline_cache.clear();
+        self.donut_cache.clear();
+        self.tutorial_cache.clear();
+    }
+
+    fn apply_win11_theme_frame(&self) {
+        #[cfg(windows)]
+        if let Some(hwnd) = self.hwnd {
+            let pal = OrbsiPalette::for_mode(self.settings.theme);
+            window_win::apply_win11_frame(hwnd, pal.is_dark, pal.dwm_border_rgb);
+        }
+    }
+
+    /// Recomputes `DisplayPlan` for the live monitor and resizes the window ONLY when
+    /// not inside a Windows interactive move/size loop and when actual client size differs.
+    fn refit_display_plan(&mut self, force_resize: bool) -> Task<Message> {
+        #[cfg(windows)]
+        let (monitor, text_scale) = {
+            let m = self
+                .hwnd
+                .and_then(window_win::query_window_monitor_metrics)
+                .unwrap_or_else(window_win::query_primary_monitor_metrics);
+            (m, window_win::read_windows_text_scale_percent())
+        };
+        #[cfg(not(windows))]
+        let (monitor, text_scale) = (MonitorMetrics::fallback_1080p(), 100u32);
+
+        let next = plan_for_monitor(monitor, text_scale, self.settings.ui_scale_percent);
+        let scale_changed =
+            (next.app_scale_factor - self.display_plan.app_scale_factor).abs() > 0.001;
+        let dpi_changed = next.monitor.dpi != self.display_plan.monitor.dpi;
+        self.display_plan = next;
+
+        // Refresh DPI-bucketed titlebar logo PNG so GPU sampling stays crisp ~1:1
+        let logo_phys_px = (20.0 * next.effective_scale()).round() as u32;
+        self.logo_handle = logo_handle_for_physical_px(logo_phys_px);
+        if scale_changed || dpi_changed {
+            self.clear_hero_caches();
+        }
+
+        #[cfg(windows)]
+        if dpi_changed {
+            if let Some(h) = self.hwnd {
+                window_win::apply_win32_window_icons(h, next.monitor.dpi);
+            }
+        }
+
+        #[cfg(windows)]
+        let size_mismatch = self
+            .hwnd
+            .and_then(window_win::window_client_physical_size)
+            .map(|(w, h)| {
+                w.abs_diff(next.target_phys_w) > 2 || h.abs_diff(next.target_phys_h) > 2
+            })
+            .unwrap_or(false);
+        #[cfg(not(windows))]
+        let size_mismatch = false;
+
+        if force_resize || scale_changed || size_mismatch {
+            if self.window_id.is_some() {
+                if scale_changed {
+                    // Wait one frame so iced_winit::window::State::synchronize commits the new
+                    // scale_factor before window::resize calculates physical dimensions.
+                    return Task::perform(
+                        async {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        },
+                        |_| Message::ApplyWindowResize,
+                    );
+                }
+                if let Some(id) = self.window_id {
+                    return window::resize(id, Size::new(DESIGN_WIDTH, DESIGN_HEIGHT));
+                }
+            }
+        }
+        Task::none()
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let mut subs = Vec::new();
+
+        // Window lifecycle, focus & cross-monitor DPI events
+        subs.push(window::events().filter_map(|(id, ev)| match ev {
+            window::Event::Opened { .. } => Some(Message::WindowOpened(id)),
+            window::Event::Focused => Some(Message::WindowFocused(true)),
+            window::Event::Unfocused => Some(Message::WindowFocused(false)),
+            window::Event::Rescaled(_) => Some(Message::WindowRescaled),
+            window::Event::Moved(_) => Some(Message::WindowMoved),
+            window::Event::CloseRequested => Some(Message::CloseRequested),
+            _ => None,
+        }));
+
+        // Short one-shot wait ONLY while user is dragging across monitors with different DPIs
+        if self.pending_monitor_refit {
+            subs.push(iced::time::every(Duration::from_millis(60)).map(|_| Message::MonitorRefitTick));
+        }
+
+        // Keyboard shortcuts (non-capturing fn pointers, only when not captured by text_input!)
+        if self.tutorial_step.is_some() {
+            subs.push(event::listen_with(|ev, status, _| {
+                if status != event::Status::Ignored {
+                    return None;
+                }
+                let event::Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) = ev else {
+                    return None;
+                };
+                use keyboard::key::Named;
+                match key {
+                    keyboard::Key::Named(Named::Escape) => Some(Message::TutorialSkip),
+                    keyboard::Key::Named(Named::Enter)
+                    | keyboard::Key::Named(Named::Space)
+                    | keyboard::Key::Named(Named::ArrowRight) => Some(Message::TutorialNext),
+                    keyboard::Key::Named(Named::ArrowLeft) => Some(Message::TutorialPrev),
+                    _ => None,
+                }
+            }));
+        } else {
+            subs.push(event::listen_with(|ev, status, _| {
+                if status != event::Status::Ignored {
+                    return None;
+                }
+                let event::Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) = ev else {
+                    return None;
+                };
+                use keyboard::key::Named;
+                match key {
+                    keyboard::Key::Named(Named::F1) => Some(Message::OpenTutorial),
+                    keyboard::Key::Named(Named::Escape) => Some(Message::OpenPane(ActivePane::Nodes)),
+                    keyboard::Key::Named(Named::F2) => Some(Message::OpenPane(ActivePane::Settings)),
+                    keyboard::Key::Named(Named::F3) => Some(Message::OpenPane(ActivePane::Import)),
+                    keyboard::Key::Named(Named::F4) => Some(Message::ToggleThemeQuick),
+                    keyboard::Key::Named(Named::F5) => Some(Message::CycleMode),
+                    keyboard::Key::Named(Named::F6) => Some(Message::CycleUiScale),
+                    keyboard::Key::Named(Named::ArrowDown) => Some(Message::StepNode(1)),
+                    keyboard::Key::Named(Named::ArrowUp) => Some(Message::StepNode(-1)),
+                    _ => None,
+                }
+            }));
+        }
+
+        // Windows System Tray event stream (zero polling!)
+        #[cfg(windows)]
+        subs.push(Subscription::run(tray_event_stream));
+
+        // Display-VSync 60 FPS animation subscription (Windows DwmFlush kernel VSync, capped to 60Hz):
+        // Subscribed ONLY while connected/connecting, hovering/easing the Earth, or on Tutorial Step 2;
+        // completely dropped at rest -> 0.0% idle CPU & 0 redundant frames!
+        if self.window_focused
+            && (self.is_connected()
+                || self.is_connecting()
+                || self.earth_hovered
+                || self.earth_hover_t > 0.001
+                || self.tutorial_step == Some(1))
+        {
+            subs.push(Subscription::run(vsync_60fps_stream));
+        }
+
+        // Live Mihomo /traffic polling ONLY while connected
+        if self.is_connected() {
+            subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::TrafficPollTick));
+        }
+
+        Subscription::batch(subs)
+    }
+
+    pub fn update(&mut self, msg: Message) -> Task<Message> {
+        match msg {
+            Message::WindowOpened(id) => {
+                self.window_id = Some(id);
+                #[cfg(windows)]
+                {
+                    return window::run(id, |w| {
+                        w.window_handle()
+                            .ok()
+                            .and_then(|h| window_win::hwnd_from_raw(h.as_raw()))
+                    })
+                    .map(Message::WindowHandleReady);
+                }
+                #[cfg(not(windows))]
+                Task::none()
+            }
+            Message::WindowHandleReady(maybe_hwnd) => {
+                #[cfg(windows)]
+                if let Some(h) = maybe_hwnd {
+                    self.hwnd = Some(h);
+                    self.apply_win11_theme_frame();
+                    window_win::apply_win32_window_icons(h, self.display_plan.monitor.dpi);
+                    let task = self.refit_display_plan(false);
+                    if !self.initial_centered {
+                        self.initial_centered = true;
+                        window_win::center_window_in_monitor_work_area(h);
+                    }
+                    return task;
+                }
+                #[cfg(not(windows))]
+                let _ = maybe_hwnd;
+                Task::none()
+            }
+            Message::WindowFocused(focused) => {
+                self.window_focused = focused;
+                if focused {
+                    self.anim_last_tick = Instant::now();
+                } else {
+                    self.earth_hovered = false;
+                }
+                Task::none()
+            }
+            Message::WindowRescaled | Message::WindowMoved => {
+                #[cfg(windows)]
+                if let Some(h) = self.hwnd {
+                    if window_win::in_move_size_loop(h) {
+                        self.pending_monitor_refit = true;
+                        return Task::none();
+                    }
+                    return self.refit_display_plan(false);
+                }
+                Task::none()
+            }
+            Message::MonitorRefitTick => {
+                #[cfg(windows)]
+                if let Some(h) = self.hwnd {
+                    if window_win::in_move_size_loop(h) {
+                        return Task::none();
+                    }
+                    self.pending_monitor_refit = false;
+                    return self.refit_display_plan(false);
+                }
+                self.pending_monitor_refit = false;
+                Task::none()
+            }
+            Message::ApplyWindowResize => {
+                if let Some(id) = self.window_id {
+                    return window::resize(id, Size::new(DESIGN_WIDTH, DESIGN_HEIGHT));
+                }
+                Task::none()
+            }
+            Message::DragWindow => {
+                if let Some(id) = self.window_id {
+                    window::drag(id)
+                } else {
+                    window::oldest().then(|id| id.map(window::drag).unwrap_or_else(Task::none))
+                }
+            }
+            Message::MinimizeWindow => {
+                if let Some(id) = self.window_id {
+                    window::minimize(id, true)
+                } else {
+                    window::oldest()
+                        .then(|id| id.map(|i| window::minimize(i, true)).unwrap_or_else(Task::none))
+                }
+            }
+            Message::CloseRequested => {
+                // Hide to tray while TUN is active; gracefully tear down and exit when disconnected
+                #[cfg(windows)]
+                if self.is_connected() {
+                    if let Some(h) = self.hwnd {
+                        window_win::hide_window(h);
+                        self.window_focused = false;
+                        return Task::none();
+                    }
+                }
+                let engine = self.engine.clone();
+                Task::perform(
+                    async move {
+                        engine.stop_tun().await;
+                    },
+                    |_| Message::GracefulExitDone,
+                )
+            }
+            Message::GracefulExitDone => iced::exit(),
+
+            Message::OpenPane(target) => {
+                self.pane = if self.pane == target && target != ActivePane::Nodes {
+                    ActivePane::Nodes
+                } else {
+                    target
+                };
+                self.banner_msg = None;
+                if self.pane == ActivePane::Settings {
+                    self.helper_state = query_helper_state();
+                    self.system_proxy_warning = detect_system_proxy_warning();
+                }
+                Task::none()
+            }
+
+            Message::OpenTutorial => {
+                self.pane = ActivePane::Nodes;
+                self.tutorial_step = Some(0);
+                self.tutorial_cache.clear();
+                self.banner_msg = None;
+                Task::none()
+            }
+            Message::TutorialNext => {
+                match self.tutorial_step {
+                    Some(0) => {
+                        self.pane = ActivePane::Nodes;
+                        self.tutorial_step = Some(1);
+                        self.tutorial_cache.clear();
+                        self.anim_last_tick = Instant::now();
+                    }
+                    _ => {
+                        self.tutorial_step = None;
+                        self.tutorial_cache.clear();
+                        if !self.settings.onboarding_done {
+                            self.settings.onboarding_done = true;
+                            self.save_settings_quiet();
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::TutorialPrev => {
+                if self.tutorial_step == Some(1) {
+                    self.tutorial_step = Some(0);
+                    self.tutorial_cache.clear();
+                }
+                Task::none()
+            }
+            Message::TutorialSkip => {
+                self.tutorial_step = None;
+                self.tutorial_cache.clear();
+                if !self.settings.onboarding_done {
+                    self.settings.onboarding_done = true;
+                    self.save_settings_quiet();
+                }
+                Task::none()
+            }
+
+            Message::EarthHoverChanged(hovered) => {
+                if self.earth_hovered != hovered {
+                    self.earth_hovered = hovered;
+                    self.anim_last_tick = Instant::now();
+                }
+                Task::none()
+            }
+            Message::ToggleConnect => {
+                if self.is_connecting() {
+                    return Task::none();
+                }
+                if self.is_connected() {
+                    return self.start_disconnect();
+                }
+                let Some(raw_yaml) = self.active_raw_yaml.clone() else {
+                    self.pane = ActivePane::Import;
+                    self.banner_msg = Some((
+                        true,
+                        "请先导入订阅链接或本地 YAML 配置文件，再点击地球连接".to_string(),
+                    ));
+                    return Task::none();
+                };
+                self.start_connect(raw_yaml)
+            }
+
+            Message::ConnectDone(Ok(ver)) => {
+                self.core_version_label = format!("Mihomo {ver}");
+                self.helper_state = query_helper_state();
+                self.conn = ConnState::Connected { core_version: ver };
+                self.banner_msg = None;
+                self.traffic_miss_count = 0;
+                self.anim_last_tick = Instant::now();
+                self.clear_hero_caches();
+                self.sync_tray();
+                Task::none()
+            }
+            Message::ConnectDone(Err(err)) => {
+                self.helper_state = query_helper_state();
+                self.banner_msg = Some((true, err.clone()));
+                self.conn = ConnState::Error(err);
+                self.clear_hero_caches();
+                self.sync_tray();
+                Task::none()
+            }
+            Message::DisconnectDone => {
+                self.helper_state = query_helper_state();
+                Task::none()
+            }
+
+            Message::SelectMode(mode) => {
+                if self.settings.mode == mode {
+                    return Task::none();
+                }
+                self.settings.mode = mode;
+                self.save_settings_quiet();
+                self.sync_tray();
+                if self.is_connected() {
+                    let engine = self.engine.clone();
+                    return Task::perform(
+                        async move { engine.set_mode(mode).await },
+                        |res| match res {
+                            Ok(()) => Message::Noop,
+                            Err(e) => Message::ModeSyncErr(e),
+                        },
+                    );
+                }
+                Task::none()
+            }
+            Message::CycleMode => {
+                let next = match self.settings.mode {
+                    ProxyMode::Rule => ProxyMode::Global,
+                    ProxyMode::Global => ProxyMode::Direct,
+                    ProxyMode::Direct => ProxyMode::Rule,
+                };
+                self.update(Message::SelectMode(next))
+            }
+            Message::StepNode(delta) => {
+                if self.pane != ActivePane::Nodes || self.nodes.is_empty() {
+                    return Task::none();
+                }
+                let cur = self
+                    .settings
+                    .selected_node
+                    .as_deref()
+                    .and_then(|name| self.nodes.iter().position(|n| n.name == name))
+                    .unwrap_or(0);
+                let len = self.nodes.len() as i32;
+                let next_idx = ((cur as i32 + delta).rem_euclid(len)) as usize;
+                let next_name = self.nodes[next_idx].name.clone();
+                self.update(Message::SelectNode(next_name))
+            }
+            Message::SelectNode(name) => {
+                self.settings.selected_node = Some(name.clone());
+                self.save_settings_quiet();
+                self.world_map_cache.clear();
+                self.sync_tray();
+                if self.is_connected() {
+                    let engine = self.engine.clone();
+                    return Task::perform(
+                        async move { engine.select_node(&name).await },
+                        |res| match res {
+                            Ok(()) => Message::Noop,
+                            Err(e) => Message::NodeSyncErr(e),
+                        },
+                    );
+                }
+                Task::none()
+            }
+            Message::ModeSyncErr(e) | Message::NodeSyncErr(e) => {
+                self.banner_msg = Some((true, e));
+                Task::none()
+            }
+
+            Message::StartDelayTest => {
+                if self.testing_delays || self.nodes.is_empty() {
+                    return Task::none();
+                }
+                let Some(raw_yaml) = self.active_raw_yaml.clone() else {
+                    return Task::none();
+                };
+                self.testing_delays = true;
+                let engine = self.engine.clone();
+                let settings = self.settings.clone();
+                let nodes = self.nodes.clone();
+                Task::perform(
+                    async move { engine.test_nodes_delay(&raw_yaml, &settings, &nodes).await },
+                    Message::DelaysDone,
+                )
+            }
+            Message::DelaysDone(Ok(pairs)) => {
+                self.testing_delays = false;
+                for (name, delay) in pairs {
+                    if let Some(node) = self.nodes.iter_mut().find(|n| n.name == name) {
+                        node.delay_ms = delay;
+                        node.delay_failed = delay.is_none();
+                    }
+                }
+                Task::none()
+            }
+            Message::DelaysDone(Err(err)) => {
+                self.testing_delays = false;
+                self.banner_msg = Some((true, err));
+                Task::none()
+            }
+            Message::NodeSearchChanged(q) => {
+                self.node_query = q;
+                Task::none()
+            }
+            Message::ClearNodeSearch => {
+                self.node_query.clear();
+                Task::none()
+            }
+            Message::ToggleSortByDelay => {
+                self.sort_by_delay = !self.sort_by_delay;
+                Task::none()
+            }
+            Message::DismissBanner => {
+                self.banner_msg = None;
+                Task::none()
+            }
+
+            Message::UrlInputChanged(val) => {
+                self.url_draft = val;
+                Task::none()
+            }
+            Message::SubmitUrlImport => {
+                if self.importing_busy {
+                    return Task::none();
+                }
+                let raw_input = self.url_draft.trim().to_string();
+                if raw_input.is_empty() {
+                    self.banner_msg = Some((true, "请先粘贴订阅链接或节点 URI".to_string()));
+                    return Task::none();
+                }
+                // Direct offline URI / YAML paste (vless://, hy2://, ss://, vmess://, trojan://, tuic://)
+                if looks_like_proxy_uri_list(&raw_input) {
+                    let label = match parse_subscription_content(&raw_input) {
+                        Ok(p) if p.nodes.len() == 1 => p.nodes[0].name.clone(),
+                        Ok(_) => "粘贴节点组".to_string(),
+                        Err(e) => {
+                            self.banner_msg = Some((true, e));
+                            return Task::none();
+                        }
+                    };
+                    self.commit_imported_profile(
+                        None,
+                        label,
+                        ProfileSource::LocalFile {
+                            original_path: "剪贴板粘贴".to_string(),
+                        },
+                        &raw_input,
+                    );
+                    return Task::none();
+                }
+                self.importing_busy = true;
+                self.banner_msg = Some((false, "正在拉取并解析订阅配置…".to_string()));
+                let engine = self.engine.clone();
+                Task::perform(
+                    async move {
+                        let result = engine.fetch_subscription_url(&raw_input).await;
+                        (raw_input, result)
+                    },
+                    |(url, result)| Message::UrlImportDone { url, result },
+                )
+            }
+            Message::UrlImportDone { url, result } => {
+                self.importing_busy = false;
+                match result {
+                    Ok(fetched) => {
+                        let name = fetched
+                            .suggested_name
+                            .unwrap_or_else(|| infer_name_from_url(&url));
+                        self.commit_imported_profile(
+                            None,
+                            name,
+                            ProfileSource::Url { url },
+                            &fetched.content,
+                        );
+                    }
+                    Err(e) => {
+                        self.banner_msg = Some((true, e));
+                    }
+                }
+                Task::none()
+            }
+            Message::PickLocalYaml => {
+                if self.importing_busy {
+                    return Task::none();
+                }
+                self.importing_busy = true;
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(pick_local_yaml_file)
+                            .await
+                            .ok()
+                            .flatten()
+                    },
+                    Message::LocalFilePicked,
+                )
+            }
+            Message::LocalFilePicked(maybe_path) => {
+                self.importing_busy = false;
+                let Some(path) = maybe_path else {
+                    return Task::none();
+                };
+                match std::fs::read_to_string(&path) {
+                    Ok(raw) => {
+                        let name = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("本地配置")
+                            .to_string();
+                        self.commit_imported_profile(
+                            None,
+                            name,
+                            ProfileSource::LocalFile {
+                                original_path: path.to_string_lossy().into_owned(),
+                            },
+                            &raw,
+                        );
+                    }
+                    Err(e) => {
+                        self.banner_msg = Some((true, format!("读取本地文件失败: {e}")));
+                    }
+                }
+                Task::none()
+            }
+            Message::ActivateProfile(id) => match self.paths.load_profile_yaml(&id) {
+                Ok(raw) => match parse_subscription_content(&raw) {
+                    Ok(parsed) => {
+                        self.settings.active_profile_id = Some(id);
+                        self.settings.selected_node = parsed.nodes.first().map(|n| n.name.clone());
+                        self.nodes = parsed.nodes;
+                        self.active_raw_yaml = Some(raw.clone());
+                        self.node_query.clear();
+                        self.sort_by_delay = false;
+                        self.save_settings_quiet();
+                        self.pane = ActivePane::Nodes;
+                        self.banner_msg = None;
+                        self.sync_tray();
+                        if self.is_connected() {
+                            return self.start_connect(raw);
+                        }
+                        Task::none()
+                    }
+                    Err(e) => {
+                        self.banner_msg = Some((true, format!("配置解析失败: {e}")));
+                        Task::none()
+                    }
+                },
+                Err(e) => {
+                    self.banner_msg = Some((true, e));
+                    Task::none()
+                }
+            },
+            Message::RefreshUrlProfile(profile_id, url) => {
+                if self.importing_busy {
+                    return Task::none();
+                }
+                self.importing_busy = true;
+                self.banner_msg = Some((false, "正在更新远程订阅…".to_string()));
+                let engine = self.engine.clone();
+                Task::perform(
+                    async move {
+                        let result = engine.fetch_subscription_url(&url).await;
+                        (profile_id, result)
+                    },
+                    |(profile_id, result)| Message::UrlRefreshDone { profile_id, result },
+                )
+            }
+            Message::UrlRefreshDone { profile_id, result } => {
+                self.importing_busy = false;
+                match result {
+                    Ok(fetched) => {
+                        if let Some(existing) =
+                            self.profiles.iter().find(|p| p.id == profile_id).cloned()
+                        {
+                            let name = fetched.suggested_name.unwrap_or(existing.name);
+                            self.commit_imported_profile(
+                                Some(existing.id),
+                                name,
+                                existing.source,
+                                &fetched.content,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        self.banner_msg = Some((true, format!("订阅更新失败: {e}")));
+                    }
+                }
+                Task::none()
+            }
+            Message::DeleteProfile(id) => {
+                match self.paths.remove_profile(&id) {
+                    Ok(remaining) => {
+                        self.profiles = remaining;
+                        if self.settings.active_profile_id.as_deref() == Some(id.as_str()) {
+                            self.settings.active_profile_id =
+                                self.profiles.first().map(|p| p.id.clone());
+                            let (raw, nodes) = load_active_profile_state(
+                                &self.paths,
+                                &self.profiles,
+                                &mut self.settings,
+                            );
+                            self.active_raw_yaml = raw;
+                            self.nodes = nodes;
+                            self.save_settings_quiet();
+                            self.sync_tray();
+                            if self.active_raw_yaml.is_none() && self.is_connected() {
+                                return self.start_disconnect();
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.banner_msg = Some((true, e));
+                    }
+                }
+                Task::none()
+            }
+
+            Message::ToggleOverrideDns => {
+                self.settings.override_dns = !self.settings.override_dns;
+                self.save_settings_quiet();
+                if self.is_connected() {
+                    if let Some(raw) = self.active_raw_yaml.clone() {
+                        return self.start_connect(raw);
+                    }
+                }
+                Task::none()
+            }
+            Message::ToggleIpv6 => {
+                self.settings.ipv6 = !self.settings.ipv6;
+                self.save_settings_quiet();
+                if self.is_connected() {
+                    if let Some(raw) = self.active_raw_yaml.clone() {
+                        return self.start_connect(raw);
+                    }
+                }
+                Task::none()
+            }
+            Message::SetTheme(mode) => {
+                if self.settings.theme != mode {
+                    self.settings.theme = mode;
+                    self.save_settings_quiet();
+                    self.apply_win11_theme_frame();
+                    self.clear_hero_caches();
+                }
+                Task::none()
+            }
+            Message::ToggleThemeQuick => {
+                let next = match self.settings.theme {
+                    ThemeMode::Light => ThemeMode::Dark,
+                    ThemeMode::Dark => ThemeMode::Light,
+                };
+                self.settings.theme = next;
+                self.save_settings_quiet();
+                self.apply_win11_theme_frame();
+                self.clear_hero_caches();
+                Task::none()
+            }
+            Message::SetUiScale(pref) => {
+                if self.settings.ui_scale_percent != pref {
+                    self.settings.ui_scale_percent = pref;
+                    self.save_settings_quiet();
+                    return self.refit_display_plan(true);
+                }
+                Task::none()
+            }
+            Message::CycleUiScale => {
+                let next = match self.settings.ui_scale_percent {
+                    None => Some(90),
+                    Some(90) => Some(100),
+                    Some(100) => Some(125),
+                    _ => None,
+                };
+                self.settings.ui_scale_percent = next;
+                self.save_settings_quiet();
+                self.refit_display_plan(true)
+            }
+
+            Message::InstallHelper => {
+                if self.helper_busy {
+                    return Task::none();
+                }
+                let Ok(core) = locate_and_verify_core(&self.paths) else {
+                    self.banner_msg = Some((true, "未找到已校验的 Mihomo 内核".to_string()));
+                    return Task::none();
+                };
+                let Some(helper_exe) = locate_helper_exe() else {
+                    self.banner_msg = Some((true, "未找到同目录的 orbsi-helper.exe".to_string()));
+                    return Task::none();
+                };
+                self.helper_busy = true;
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            install_helper_via_uac(&helper_exe, &core.path)
+                                .map(|()| "Orbsi TUN 服务已安装并启动，后续开关免弹窗".to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("安装线程失败: {e}")))
+                    },
+                    Message::HelperOpDone,
+                )
+            }
+            Message::UninstallHelper => {
+                if self.helper_busy {
+                    return Task::none();
+                }
+                let Some(helper_exe) = locate_helper_exe() else {
+                    self.banner_msg = Some((true, "未找到同目录的 orbsi-helper.exe".to_string()));
+                    return Task::none();
+                };
+                let stop_task = if self.is_connected() {
+                    self.start_disconnect()
+                } else {
+                    Task::none()
+                };
+                self.helper_busy = true;
+                let uninstall_task = Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            uninstall_helper_via_uac(&helper_exe)
+                                .map(|()| "已卸载 Orbsi TUN 权限服务".to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("卸载线程失败: {e}")))
+                    },
+                    Message::HelperOpDone,
+                );
+                Task::batch([stop_task, uninstall_task])
+            }
+            Message::HelperOpDone(res) => {
+                self.helper_busy = false;
+                self.helper_state = query_helper_state();
+                match res {
+                    Ok(msg) => self.banner_msg = Some((false, msg)),
+                    Err(e) => self.banner_msg = Some((true, e)),
+                }
+                Task::none()
+            }
+
+            Message::AnimTick(now) => {
+                let dt = (now.saturating_duration_since(self.anim_last_tick))
+                    .as_secs_f32()
+                    .min(0.05);
+                self.anim_last_tick = now;
+
+                // Smoothly ease hover/spotlight wake progress in (~210ms) and out (~240ms)
+                let wake_earth = self.earth_hovered || self.tutorial_step == Some(1);
+                if wake_earth {
+                    self.earth_hover_t = (self.earth_hover_t + dt * 4.8).min(1.0);
+                } else if self.earth_hover_t > 0.0 {
+                    self.earth_hover_t = (self.earth_hover_t - dt * 4.2).max(0.0);
+                }
+
+                // Continuous smooth phase velocity (60/120fps VSync-locked, coasts smoothly to rest on leave)
+                let motion_rate = if self.is_connecting() {
+                    2.6
+                } else if self.is_connected() {
+                    1.0 + self.earth_hover_t * 0.45
+                } else {
+                    self.earth_hover_t * 0.95
+                };
+                self.anim_phase = (self.anim_phase + dt * motion_rate) % 1000.0;
+                Task::none()
+            }
+            Message::TrafficPollTick => {
+                if !self.is_connected() {
+                    return Task::none();
+                }
+                let engine = self.engine.clone();
+                Task::perform(
+                    async move {
+                        let sample = engine.read_one_traffic_sample().await;
+                        let alive = if sample.is_some() {
+                            true
+                        } else {
+                            engine.is_core_alive().await
+                        };
+                        (sample, alive)
+                    },
+                    |(sample, alive)| Message::TrafficSampleReady(sample, alive),
+                )
+            }
+            Message::TrafficSampleReady(maybe_sample, alive) => {
+                if !self.is_connected() {
+                    return Task::none();
+                }
+                if let Some(sample) = maybe_sample {
+                    self.traffic_miss_count = 0;
+                    self.speed_down_bps = sample.down_bytes_per_sec;
+                    self.speed_up_bps = sample.up_bytes_per_sec;
+                    self.total_down_bytes =
+                        self.total_down_bytes.saturating_add(sample.down_bytes_per_sec);
+                    self.total_up_bytes =
+                        self.total_up_bytes.saturating_add(sample.up_bytes_per_sec);
+                    if self.speed_history.len() >= 24 {
+                        self.speed_history.pop_front();
+                    }
+                    self.speed_history.push_back(sample.down_bytes_per_sec);
+                    self.sparkline_cache.clear();
+                    self.donut_cache.clear();
+                } else if !alive {
+                    self.traffic_miss_count += 1;
+                    if self.traffic_miss_count >= 2 {
+                        self.conn =
+                            ConnState::Error("Mihomo 内核意外退出，已释放 TUN 网卡".to_string());
+                        self.clear_hero_caches();
+                        self.sync_tray();
+                    }
+                }
+                Task::none()
+            }
+
+            #[cfg(windows)]
+            Message::Tray(cmd) => match cmd {
+                TrayCommand::LeftClick => {
+                    if let Some(h) = self.hwnd {
+                        let visible = window_win::toggle_window_visibility(h);
+                        self.window_focused = visible;
+                        if visible {
+                            self.anim_last_tick = Instant::now();
+                        } else {
+                            self.earth_hovered = false;
+                        }
+                    }
+                    Task::none()
+                }
+                TrayCommand::ShowWindow => {
+                    if let Some(h) = self.hwnd {
+                        window_win::show_and_focus_window(h);
+                        self.window_focused = true;
+                    }
+                    Task::none()
+                }
+                TrayCommand::ToggleConnect => self.update(Message::ToggleConnect),
+                TrayCommand::SetMode(m) => self.update(Message::SelectMode(m)),
+                TrayCommand::Quit => {
+                    let engine = self.engine.clone();
+                    Task::perform(
+                        async move {
+                            engine.stop_tun().await;
+                        },
+                        |_| Message::GracefulExitDone,
+                    )
+                }
+            },
+            Message::Noop => Task::none(),
+        }
+    }
+
+    fn start_connect(&mut self, raw_yaml: String) -> Task<Message> {
+        self.system_proxy_warning = detect_system_proxy_warning();
+        self.conn = ConnState::Connecting;
+        self.banner_msg = None;
+        self.speed_down_bps = 0;
+        self.speed_up_bps = 0;
+        self.total_down_bytes = 0;
+        self.total_up_bytes = 0;
+        self.anim_last_tick = Instant::now();
+
+        let engine = self.engine.clone();
+        let settings = self.settings.clone();
+        Task::perform(
+            async move {
+                engine
+                    .start_tun(&raw_yaml, &settings)
+                    .await
+                    .map(|s| s.core_version)
+            },
+            Message::ConnectDone,
+        )
+    }
+
+    fn start_disconnect(&mut self) -> Task<Message> {
+        self.conn = ConnState::Disconnected;
+        self.speed_down_bps = 0;
+        self.speed_up_bps = 0;
+        for v in self.speed_history.iter_mut() {
+            *v = 0;
+        }
+        self.sync_tray();
+        self.clear_hero_caches();
+        let engine = self.engine.clone();
+        Task::perform(
+            async move {
+                engine.stop_tun().await;
+            },
+            |_| Message::DisconnectDone,
+        )
+    }
+
+    fn commit_imported_profile(
+        &mut self,
+        existing_id: Option<String>,
+        name: String,
+        source: ProfileSource,
+        raw_content: &str,
+    ) {
+        let parsed = match parse_subscription_content(raw_content) {
+            Ok(p) => p,
+            Err(e) => {
+                self.banner_msg = Some((true, e));
+                return;
+            }
+        };
+
+        let id = existing_id.unwrap_or_else(new_profile_id);
+        if let Err(e) = self.paths.save_profile_yaml(&id, &parsed.normalized_yaml) {
+            self.banner_msg = Some((true, e));
+            return;
+        }
+
+        let meta = ProfileMeta {
+            id: id.clone(),
+            name: name.clone(),
+            source,
+            node_count: parsed.nodes.len(),
+            primary_group: parsed.primary_group,
+            updated_at_secs: now_epoch_secs(),
+        };
+
+        if let Some(slot) = self.profiles.iter_mut().find(|p| p.id == id) {
+            *slot = meta;
+        } else {
+            self.profiles.insert(0, meta);
+        }
+        let _ = self.paths.save_profiles_index(&self.profiles);
+
+        self.settings.active_profile_id = Some(id);
+        let prev_sel = self.settings.selected_node.clone();
+        self.settings.selected_node = prev_sel
+            .filter(|n| parsed.nodes.iter().any(|item| &item.name == n))
+            .or_else(|| parsed.nodes.first().map(|n| n.name.clone()));
+        self.nodes = parsed.nodes;
+        self.active_raw_yaml = Some(parsed.normalized_yaml);
+        self.node_query.clear();
+        self.sort_by_delay = false;
+        self.save_settings_quiet();
+
+        self.url_draft.clear();
+        self.banner_msg = Some((
+            false,
+            format!("已导入「{}」，共 {} 个节点", name, self.nodes.len()),
+        ));
+        self.pane = ActivePane::Nodes;
+        self.clear_hero_caches();
+        self.sync_tray();
+    }
+
+    /* =========================================================================
+       VIEW (Exact 388 x 416 px Compact Flat Layout · Sarasa UI SC)
+       ========================================================================= */
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let pal = OrbsiPalette::for_mode(self.settings.theme);
+
+        let body: Element<'_, Message> = match self.pane {
+            ActivePane::Nodes => self.view_nodes_pane(pal),
+            ActivePane::Import => self.view_import_pane(pal),
+            ActivePane::Settings => self.view_settings_pane(pal),
+        };
+
+        let root = column![
+            self.view_titlebar(pal),
+            self.view_hero(pal),
+            container(body).width(Length::Fill).height(Length::Fixed(336.0)),
+            self.view_footer(pal),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let base = container(root)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(pal.window_bg)),
+                text_color: Some(pal.text_primary),
+                border: Border {
+                    width: 1.0,
+                    color: pal.border,
+                    radius: Radius::from(0.0),
+                },
+                ..Default::default()
+            });
+
+        if let Some(step) = self.tutorial_step {
+            stack![base, self.view_tutorial_overlay(step, pal)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            base.into()
+        }
+    }
+
+    /// 2-step interactive spotlight onboarding tutorial (Step 1: Import & Mode, Step 2: Click 3D Earth to connect).
+    fn view_tutorial_overlay(&self, step: u8, pal: OrbsiPalette) -> Element<'_, Message> {
+        let is_step2 = step >= 1;
+        let cutout = if !is_step2 {
+            // Highlights bottom-left "订阅 / YAML" button (x=2..130, y=493..527)
+            Rectangle {
+                x: 2.0,
+                y: 493.0,
+                width: 128.0,
+                height: 34.0,
+            }
+        } else {
+            // Highlights right-side 3D Earth switch centered at (314, 96)
+            Rectangle {
+                x: 260.0,
+                y: 42.0,
+                width: 108.0,
+                height: 108.0,
+            }
+        };
+
+        let spotlight = canvas(TutorialSpotlightCanvas {
+            cache: &self.tutorial_cache,
+            cutout,
+            is_dark: pal.is_dark,
+            accent: pal.accent,
+            is_circle: is_step2,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let bar1 = container(Space::new().width(22).height(4)).style(move |_| container::Style {
+            background: Some(Background::Color(pal.accent)),
+            border: Border {
+                radius: Radius::from(99.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let bar2 = container(Space::new().width(22).height(4)).style(move |_| container::Style {
+            background: Some(Background::Color(if is_step2 {
+                pal.accent
+            } else {
+                pal.border
+            })),
+            border: Border {
+                radius: Radius::from(99.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let skip_btn = button(
+            text("跳过")
+                .font(FONT_REGULAR)
+                .size(12)
+                .color(pal.text_muted),
+        )
+        .padding([2, 6])
+        .style(|_, _| button::Style {
+            background: None,
+            ..Default::default()
+        })
+        .on_press(Message::TutorialSkip);
+
+        let (step_tag, title, desc) = if !is_step2 {
+            (
+                "1 / 2",
+                "导入订阅链接或 YAML",
+                "点左下角「订阅 / YAML」导入，默认「规则」模式即可。",
+            )
+        } else {
+            (
+                "2 / 2",
+                "点地球，一键开关梯子",
+                "选节点后点右上角地球即可连接，首次需一次 UAC 授权。",
+            )
+        };
+
+        let mut actions = row![].spacing(8).align_y(Vertical::Center);
+        if is_step2 {
+            actions = actions.push(
+                button(
+                    container(
+                        text("上一步")
+                            .font(FONT_SEMIBOLD)
+                            .size(12)
+                            .color(pal.text_primary),
+                    )
+                    .height(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .align_y(Vertical::Center),
+                )
+                .height(28)
+                .padding([0, 12])
+                .style(move |_, status| secondary_btn_style(pal, status))
+                .on_press(Message::TutorialPrev),
+            );
+        }
+        actions = actions.push(Space::new().width(Length::Fill));
+        actions = actions.push(
+            button(
+                container(
+                    text(if is_step2 { "开始使用" } else { "下一步" })
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .color(Color::WHITE),
+                )
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(Vertical::Center),
+            )
+            .height(28)
+            .padding([0, 16])
+            .style(move |_, status| primary_btn_style(pal, status))
+            .on_press(Message::TutorialNext),
+        );
+
+        let card = container(
+            column![
+                row![
+                    text(step_tag)
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .color(pal.accent),
+                    bar1,
+                    bar2,
+                    Space::new().width(Length::Fill),
+                    skip_btn,
+                ]
+                .spacing(6)
+                .align_y(Vertical::Center),
+                text(title)
+                    .font(FONT_SEMIBOLD)
+                    .size(14)
+                    .color(pal.text_primary),
+                text(desc)
+                    .font(FONT_REGULAR)
+                    .size(12)
+                    .color(pal.text_secondary)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                actions,
+            ]
+            .spacing(8),
+        )
+        .padding([12, 14])
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(pal.window_bg)),
+            border: Border {
+                width: 1.5,
+                color: pal.accent,
+                radius: Radius::from(10.0),
+            },
+            shadow: Shadow::default(),
+            ..Default::default()
+        });
+
+        let positioned = if !is_step2 {
+            container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 16.0,
+                    bottom: 48.0,
+                    left: 16.0,
+                })
+                .align_y(Vertical::Bottom)
+        } else {
+            container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding {
+                    top: 164.0,
+                    right: 16.0,
+                    bottom: 0.0,
+                    left: 16.0,
+                })
+                .align_y(Vertical::Top)
+        };
+
+        // Swallow background clicks while tutorial is open so dimmed buttons cannot fire accidentally
+        let blocker = mouse_area(positioned).on_press(Message::Noop);
+
+        stack![spotlight, blocker]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// 36px frameless custom titlebar (symmetric with 36px footer).
+    fn view_titlebar(&self, pal: OrbsiPalette) -> Element<'_, Message> {
+        let drag_area = mouse_area(
+            row![
+                image(self.logo_handle.clone())
+                    .width(20)
+                    .height(20)
+                    .filter_method(image::FilterMethod::Linear),
+                text("Orbsi")
+                    .font(FONT_SEMIBOLD)
+                    .size(14)
+                    .color(pal.text_primary),
+                container(
+                    text("TUN · 无系统代理")
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .color(pal.pill_text)
+                )
+                .padding([1, 6])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(pal.pill_bg)),
+                    border: Border {
+                        radius: Radius::from(4.0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                Space::new().width(Length::Fill),
+            ]
+            .spacing(7)
+            .align_y(Vertical::Center)
+            .height(Length::Fill)
+            .width(Length::Fill),
+        )
+        .on_press(Message::DragWindow);
+
+        let help_btn = button(
+            container(text("?").font(FONT_SEMIBOLD).size(12))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(Vertical::Center),
+        )
+        .width(24)
+        .height(24)
+        .padding(0)
+        .style(move |_, status| flat_icon_btn_style(pal, status, false))
+        .on_press(Message::OpenTutorial);
+
+        let min_btn = button(
+            container(text("─").font(FONT_REGULAR).size(12))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(Vertical::Center),
+        )
+        .width(28)
+        .height(24)
+        .padding(0)
+        .style(move |_, status| flat_icon_btn_style(pal, status, false))
+        .on_press(Message::MinimizeWindow);
+
+        let close_btn = button(
+            container(text("✕").font(FONT_REGULAR).size(12))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(Vertical::Center),
+        )
+        .width(28)
+        .height(24)
+        .padding(0)
+        .style(move |_, status| flat_icon_btn_style(pal, status, true))
+        .on_press(Message::CloseRequested);
+
+        let content = row![drag_area, help_btn, min_btn, close_btn]
+            .spacing(3)
+            .align_y(Vertical::Center)
+            .padding(Padding {
+                top: 0.0,
+                right: 8.0,
+                bottom: 0.0,
+                left: 12.0,
+            });
+
+        column![
+            container(content)
+                .width(Length::Fill)
+                .height(Length::Fixed(35.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(pal.titlebar_bg)),
+                    ..Default::default()
+                }),
+            hairline(pal.border_subtle),
+        ]
+        .height(Length::Fixed(36.0))
+        .into()
+    }
+
+    /// 120px unified fixed-height Hero: left 56x20 World Map + 4-line telemetry + right 100x100 3D Earth.
+    fn view_hero(&self, pal: OrbsiPalette) -> Element<'_, Message> {
+        let connected = self.is_connected();
+        let connecting = self.is_connecting();
+        let active_node = self.active_node();
+
+        let node_title = active_node
+            .map(|n| truncate_visual(&n.name, 24))
+            .unwrap_or_else(|| "尚未导入订阅配置".to_string());
+        let proto = active_node
+            .map(|n| n.protocol.as_str())
+            .unwrap_or("TUN");
+        let region_code = active_node
+            .map(|n| n.region_code.clone())
+            .unwrap_or_else(|| "JP".to_string());
+        let delay_text = active_node
+            .and_then(|n| n.delay_ms)
+            .map(|d| format!("{d}ms"))
+            .unwrap_or_else(|| "—".to_string());
+
+        let (dot_col, status_text, status_col) = match &self.conn {
+            ConnState::Connected { .. } => (pal.success, "已连接".to_string(), pal.success),
+            ConnState::Connecting => (pal.accent, "连接中…".to_string(), pal.accent),
+            ConnState::Error(_) => (pal.danger, "连接失败".to_string(), pal.danger),
+            ConnState::Disconnected => {
+                if self.nodes.is_empty() {
+                    (pal.text_muted, "未导入配置".to_string(), pal.text_muted)
+                } else {
+                    (pal.text_muted, "点击地球连接".to_string(), pal.text_secondary)
+                }
+            }
+        };
+
+        let map_layer = canvas(WorldMapCanvas {
+            cache: &self.world_map_cache,
+            palette: pal,
+            connected,
+            region_code,
+            phase: self.anim_phase,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let samples: Vec<u64> = self.speed_history.iter().copied().collect();
+        let down_spd = format_speed(self.speed_down_bps);
+        let up_spd = format_speed(self.speed_up_bps);
+        let down_tot = format_bytes(self.total_down_bytes);
+        let up_tot = format_bytes(self.total_up_bytes);
+
+        let left_stack = container(
+            column![
+                // Line 1: Status dot + Node Title (16px even SemiBold)
+                row![
+                    container(Space::new().width(7).height(7)).style(move |_| container::Style {
+                        background: Some(Background::Color(dot_col)),
+                        border: Border {
+                            radius: Radius::from(99.0),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    text(node_title)
+                        .font(FONT_SEMIBOLD)
+                        .size(16)
+                        .color(pal.text_primary)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(7)
+                .align_y(Vertical::Center),
+                // Line 2: Delay · Proto · Status (12px even)
+                row![
+                    text(delay_text)
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .color(if connected { pal.success } else { pal.text_muted }),
+                    text("·").size(12).color(pal.text_muted),
+                    text(proto)
+                        .font(FONT_REGULAR)
+                        .size(12)
+                        .color(pal.text_secondary),
+                    text("·").size(12).color(pal.text_muted),
+                    text(status_text)
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .color(status_col)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(4)
+                .align_y(Vertical::Center),
+                // Full-width subtle telemetry divider
+                container(Space::new().width(Length::Fill).height(1.0)).style(move |_| {
+                    container::Style {
+                        background: Some(Background::Color(pal.border)),
+                        ..Default::default()
+                    }
+                }),
+                // Line 3: Sparkline + Live Speed (12px even, Sarasa tabular digits -> zero jitter)
+                row![
+                    canvas(SparklineCanvas {
+                        cache: &self.sparkline_cache,
+                        samples,
+                        connected,
+                        accent: pal.accent,
+                        muted: pal.text_muted,
+                    })
+                    .width(36)
+                    .height(12),
+                    text(format!("↓ {down_spd}"))
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .color(if connected { pal.success } else { pal.text_muted }),
+                    text(format!("↑ {up_spd}"))
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .color(if connected { pal.accent } else { pal.text_muted }),
+                ]
+                .spacing(7)
+                .align_y(Vertical::Center),
+                // Line 4: Traffic Donut + Session Totals (12px even)
+                row![
+                    canvas(DonutCanvas {
+                        cache: &self.donut_cache,
+                        down_total: self.total_down_bytes,
+                        up_total: self.total_up_bytes,
+                        connected,
+                        accent: pal.accent,
+                        track: pal.border,
+                    })
+                    .width(12)
+                    .height(12),
+                    text("流量").size(12).color(pal.text_muted),
+                    text(format!("↑ {up_tot}"))
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .color(pal.text_secondary),
+                    text(format!("↓ {down_tot}"))
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .color(pal.text_secondary),
+                ]
+                .spacing(7)
+                .align_y(Vertical::Center),
+            ]
+            .spacing(4),
+        )
+        .padding([5, 7])
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(Color {
+                a: if pal.is_dark { 0.44 } else { 0.58 },
+                ..pal.hero_bg
+            })),
+            border: Border {
+                radius: Radius::from(8.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let earth_switch = canvas(EarthSwitchCanvas {
+            is_dark: pal.is_dark,
+            connected,
+            connecting,
+            hovered: self.earth_hovered,
+            phase: self.anim_phase,
+            hover_t: self.earth_hover_t,
+            on_click: Message::ToggleConnect,
+            on_hover_enter: Message::EarthHoverChanged(true),
+            on_hover_leave: Message::EarthHoverChanged(false),
+        })
+        .width(100)
+        .height(100);
+
+        let fg_row = container(
+            row![left_stack, earth_switch]
+                .spacing(6)
+                .align_y(Vertical::Center)
+                .padding([0, 12]),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_y(Vertical::Center);
+
+        column![
+            container(stack![map_layer, fg_row])
+                .width(Length::Fill)
+                .height(Length::Fixed(119.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(pal.hero_bg)),
+                    ..Default::default()
+                }),
+            hairline(pal.border),
+        ]
+        .height(Length::Fixed(120.0))
+        .into()
+    }
+
+    /// 336px Main Nodes Pane: 40px Mode Row + 32px Subheader + 264px Dominant Node Workspace (6x44 rows).
+    fn view_nodes_pane(&self, pal: OrbsiPalette) -> Element<'_, Message> {
+        let mode = self.settings.mode;
+        let selected_name = self.active_node().map(|n| n.name.as_str());
+        let profile_label = self
+            .active_profile()
+            .map(|p| truncate_visual(&p.name, 18))
+            .unwrap_or_else(|| "未导入配置".to_string());
+
+        // 1. Mode segmented row (40px)
+        let seg_buttons = [ProxyMode::Rule, ProxyMode::Global, ProxyMode::Direct]
+            .into_iter()
+            .fold(row![].spacing(2), |r, m| {
+                let active = m == mode;
+                let btn = button(
+                    container(
+                        text(m.label_zh())
+                            .font(if active { FONT_SEMIBOLD } else { FONT_REGULAR })
+                            .size(12),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .align_y(Vertical::Center),
+                )
+                .width(42)
+                .height(24)
+                .padding(0)
+                .style(move |_, status| seg_btn_style(pal, active, status))
+                .on_press(Message::SelectMode(m));
+                r.push(btn)
+            });
+
+        let seg_track = container(seg_buttons)
+            .padding(2)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(pal.seg_track)),
+                border: Border {
+                    radius: Radius::from(6.0),
+                    width: if pal.is_dark { 1.0 } else { 0.0 },
+                    color: pal.border,
+                },
+                ..Default::default()
+            });
+
+        let mode_row = column![
+            container(
+                row![
+                    seg_track,
+                    Space::new().width(Length::Fill),
+                    text(mode.hint_zh())
+                        .font(FONT_REGULAR)
+                        .size(12)
+                        .color(pal.text_muted)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .align_y(Vertical::Center)
+                .padding([0, 12])
+                .height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(39.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(pal.mode_bar_bg)),
+                ..Default::default()
+            }),
+            hairline(pal.border_subtle),
+        ]
+        .height(Length::Fixed(40.0));
+
+        // 2. Subheader (32px): Profile title + Mihomo badge + optional Sort toggle + Delay test button
+        let can_test = !self.nodes.is_empty() && !self.testing_delays;
+        let test_btn = button(
+            container(
+                text(if self.testing_delays { "测速中…" } else { "⚡ 测速" })
+                    .font(FONT_SEMIBOLD)
+                    .size(12),
+            )
+            .height(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(Vertical::Center),
+        )
+        .height(22)
+        .padding([0, 8])
+        .style(move |_, status| small_outline_btn_style(pal, status, self.testing_delays))
+        .on_press_maybe(can_test.then_some(Message::StartDelayTest));
+
+        let has_delays = self.nodes.iter().any(|n| n.delay_ms.is_some());
+        let mut subhead_row = row![
+            text(format!("{} ({})", profile_label, self.nodes.len()))
+                .font(FONT_SEMIBOLD)
+                .size(12)
+                .color(pal.text_secondary)
+                .wrapping(text::Wrapping::None),
+            Space::new().width(Length::Fill),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center)
+        .padding([0, 12])
+        .height(Length::Fill);
+
+        if has_delays {
+            let sort_btn = button(
+                container(
+                    text(if self.sort_by_delay { "按延迟" } else { "排序" })
+                        .font(FONT_SEMIBOLD)
+                        .size(12),
+                )
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(Vertical::Center),
+            )
+            .height(22)
+            .padding([0, 7])
+            .style(move |_, status| small_outline_btn_style(pal, status, self.sort_by_delay))
+            .on_press(Message::ToggleSortByDelay);
+            subhead_row = subhead_row.push(sort_btn);
+        } else {
+            subhead_row = subhead_row.push(
+                text(self.core_version_label.as_str())
+                    .font(FONT_REGULAR)
+                    .size(12)
+                    .color(pal.text_muted),
+            );
+        }
+        subhead_row = subhead_row.push(test_btn);
+
+        let subhead = column![
+            container(subhead_row)
+                .width(Length::Fill)
+                .height(Length::Fixed(31.0)),
+            hairline(pal.border_subtle),
+        ]
+        .height(Length::Fixed(32.0));
+
+        // 3. Dominant scrollable node workspace (fills exact remaining height of 336px pane)
+        let list_area: Element<'_, Message> = if self.nodes.is_empty() {
+            let import_url_btn = button(
+                container(
+                    text("导入订阅链接")
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .color(Color::WHITE),
+                )
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(Vertical::Center),
+            )
+            .height(32)
+            .padding([0, 16])
+            .style(move |_, status| primary_btn_style(pal, status))
+            .on_press(Message::OpenPane(ActivePane::Import));
+
+            let import_yaml_btn = button(
+                container(
+                    text("导入本地 YAML")
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .color(pal.text_primary),
+                )
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(Vertical::Center),
+            )
+            .height(32)
+            .padding([0, 14])
+            .style(move |_, status| secondary_btn_style(pal, status))
+            .on_press(Message::PickLocalYaml);
+
+            container(
+                column![
+                    text("先导入订阅或本地 YAML")
+                        .font(FONT_SEMIBOLD)
+                        .size(14)
+                        .color(pal.text_primary),
+                    text("纯 TUN 虚拟网卡 · 不改系统代理")
+                        .font(FONT_REGULAR)
+                        .size(12)
+                        .color(pal.text_muted),
+                    Space::new().height(4),
+                    row![import_url_btn, import_yaml_btn].spacing(8),
+                ]
+                .spacing(8)
+                .align_x(iced::alignment::Horizontal::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(Vertical::Center)
+            .into()
+        } else {
+            let query_lower = self.node_query.trim().to_lowercase();
+            let mut visible_nodes: Vec<&NodeItem> = self
+                .nodes
+                .iter()
+                .filter(|n| {
+                    if query_lower.is_empty() {
+                        true
+                    } else {
+                        n.name.to_lowercase().contains(&query_lower)
+                            || n.region_code.to_lowercase().contains(&query_lower)
+                            || n.protocol.to_lowercase().contains(&query_lower)
+                    }
+                })
+                .collect();
+
+            if self.sort_by_delay {
+                visible_nodes.sort_by_key(|n| match n.delay_ms {
+                    Some(ms) => (0u8, ms),
+                    None if n.delay_failed => (2u8, u32::MAX),
+                    None => (1u8, u32::MAX),
+                });
+            }
+
+            let mut list_stack = column![].width(Length::Fill).height(Length::Fill);
+
+            // Sleek search bar appears automatically only for larger subscriptions (> 8 nodes)
+            if self.nodes.len() > 8 {
+                let search_input = text_input("筛选节点（名称 / 地区 / 协议）…", &self.node_query)
+                    .on_input(Message::NodeSearchChanged)
+                    .font(FONT_REGULAR)
+                    .size(12)
+                    .padding([4, 8])
+                    .width(Length::Fill)
+                    .style(move |_, status| custom_input_style(pal, status));
+
+                let mut search_row = row![search_input]
+                    .spacing(6)
+                    .align_y(Vertical::Center)
+                    .padding([4, 12]);
+                if !self.node_query.is_empty() {
+                    search_row = search_row.push(
+                        button(
+                            container(text("清空").font(FONT_SEMIBOLD).size(12))
+                                .height(Length::Fill)
+                                .align_y(Vertical::Center),
+                        )
+                        .height(24)
+                        .padding([0, 8])
+                        .style(move |_, status| small_outline_btn_style(pal, status, false))
+                        .on_press(Message::ClearNodeSearch),
+                    );
+                }
+                list_stack = list_stack.push(search_row).push(hairline(pal.border_subtle));
+            }
+
+            if visible_nodes.is_empty() {
+                list_stack = list_stack.push(
+                    container(
+                        text("无匹配节点")
+                            .font(FONT_REGULAR)
+                            .size(12)
+                            .color(pal.text_muted),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .align_y(Vertical::Center),
+                );
+            } else {
+                let mut rows_col = column![].spacing(0).width(Length::Fill);
+                let visible_len = visible_nodes.len();
+                for (idx, node) in visible_nodes.into_iter().enumerate() {
+                    let active = selected_name == Some(node.name.as_str());
+                    let name_owned = node.name.clone();
+                    let geo_code = if node.region_code == "GLOBAL" {
+                        "GL".to_string()
+                    } else {
+                        node.region_code.clone()
+                    };
+                    let (delay_str, delay_col) = if let Some(ms) = node.delay_ms {
+                        let c = if ms <= 120 {
+                            pal.success
+                        } else if ms <= 240 {
+                            pal.warning
+                        } else {
+                            pal.danger
+                        };
+                        (format!("{ms}ms"), c)
+                    } else if node.delay_failed {
+                        ("超时".to_string(), pal.danger)
+                    } else {
+                        ("—".to_string(), pal.text_muted)
+                    };
+
+                    let accent_bar = container(Space::new().width(3.0).height(Length::Fill)).style(
+                        move |_| container::Style {
+                            background: Some(Background::Color(if active {
+                                pal.accent
+                            } else {
+                                Color::TRANSPARENT
+                            })),
+                            ..Default::default()
+                        },
+                    );
+
+                    let geo_badge = container(
+                        text(geo_code)
+                            .font(FONT_SEMIBOLD)
+                            .size(12)
+                            .color(if active {
+                                pal.geo_active_text
+                            } else {
+                                pal.geo_text
+                            }),
+                    )
+                    .width(30)
+                    .height(20)
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .align_y(Vertical::Center)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(if active {
+                            pal.geo_active_bg
+                        } else {
+                            pal.geo_bg
+                        })),
+                        border: Border {
+                            radius: Radius::from(4.0),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+
+                    let proto_badge = container(
+                        text(node.protocol.as_str())
+                            .font(FONT_REGULAR)
+                            .size(12)
+                            .color(pal.text_muted),
+                    )
+                    .padding([1, 6])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(pal.pill_bg)),
+                        border: Border {
+                            radius: Radius::from(4.0),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+
+                    let row_inner = row![
+                        accent_bar,
+                        Space::new().width(9),
+                        geo_badge,
+                        Space::new().width(8),
+                        text(truncate_visual(&node.name, 22))
+                            .font(if active { FONT_SEMIBOLD } else { FONT_REGULAR })
+                            .size(14)
+                            .color(if active {
+                                pal.text_primary
+                            } else {
+                                pal.text_secondary
+                            })
+                            .wrapping(text::Wrapping::None),
+                        Space::new().width(Length::Fill),
+                        proto_badge,
+                        Space::new().width(6),
+                        container(
+                            text(delay_str)
+                                .font(FONT_SEMIBOLD)
+                                .size(12)
+                                .color(delay_col)
+                        )
+                        .width(44)
+                        .align_x(iced::alignment::Horizontal::Right),
+                        Space::new().width(12),
+                    ]
+                    .align_y(Vertical::Center)
+                    .height(Length::Fixed(43.0))
+                    .width(Length::Fill);
+
+                    let row_btn = button(row_inner)
+                        .padding(0)
+                        .width(Length::Fill)
+                        .height(Length::Fixed(43.0))
+                        .style(move |_, status| node_row_style(pal, active, status))
+                        .on_press(Message::SelectNode(name_owned));
+
+                    rows_col = rows_col.push(row_btn);
+                    if idx + 1 < visible_len {
+                        rows_col = rows_col.push(hairline(pal.border_subtle));
+                    }
+                }
+
+                list_stack = list_stack.push(
+                    scrollable(rows_col)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .direction(thin_v_scroll())
+                        .style(move |_, _| thin_scrollbar_style(pal)),
+                );
+            }
+
+            list_stack.into()
+        };
+
+        let mut pane_col = column![mode_row, subhead]
+            .width(Length::Fill)
+            .height(Length::Fixed(336.0));
+        if let Some((is_err, msg)) = &self.banner_msg {
+            pane_col = pane_col.push(
+                container(banner_box(*is_err, msg, pal, Some(Message::DismissBanner)))
+                    .padding([4, 12])
+                    .width(Length::Fill),
+            );
+        }
+        pane_col.push(list_area).into()
+    }
+
+    /// 336px Import & Profiles Drawer (URL subscription + Local YAML + saved profile list).
+    fn view_import_pane(&self, pal: OrbsiPalette) -> Element<'_, Message> {
+        let header = self.view_drawer_header("配置导入与管理", pal);
+        let active_id = self.settings.active_profile_id.as_deref();
+
+        let mut body = column![].spacing(8).padding([8, 12]).width(Length::Fill);
+
+        if let Some((is_err, msg)) = &self.banner_msg {
+            body = body.push(banner_box(*is_err, msg, pal, Some(Message::DismissBanner)));
+        }
+
+        // 1. URL Subscription / Direct URI Import Card
+        let url_field = text_input("粘贴订阅链接或节点 URI…", &self.url_draft)
+            .on_input(Message::UrlInputChanged)
+            .on_submit(Message::SubmitUrlImport)
+            .font(FONT_REGULAR)
+            .size(12)
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(move |_, status| custom_input_style(pal, status));
+
+        let url_btn = button(
+            container(
+                text(if self.importing_busy { "导入中" } else { "导入" })
+                    .font(FONT_SEMIBOLD)
+                    .size(12)
+                    .color(Color::WHITE),
+            )
+            .height(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(Vertical::Center),
+        )
+        .height(30)
+        .padding([0, 14])
+        .style(move |_, status| primary_btn_style(pal, status))
+        .on_press_maybe((!self.importing_busy).then_some(Message::SubmitUrlImport));
+
+        let url_card = container(
+            column![
+                text("订阅链接 / 节点 URI")
+                    .font(FONT_SEMIBOLD)
+                    .size(14)
+                    .color(pal.text_primary),
+                row![url_field, url_btn].spacing(6).align_y(Vertical::Center),
+            ]
+            .spacing(6),
+        )
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(move |_| card_style(pal));
+
+        body = body.push(url_card);
+
+        // 2. Local YAML File Import Card
+        let pick_btn = button(
+            container(
+                text("选择文件…")
+                    .font(FONT_SEMIBOLD)
+                    .size(12)
+                    .color(pal.text_primary),
+            )
+            .height(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(Vertical::Center),
+        )
+        .height(28)
+        .padding([0, 10])
+        .style(move |_, status| secondary_btn_style(pal, status))
+        .on_press_maybe((!self.importing_busy).then_some(Message::PickLocalYaml));
+
+        let local_card = container(
+            row![
+                column![
+                    text("导入本地 YAML 配置文件")
+                        .font(FONT_SEMIBOLD)
+                        .size(14)
+                        .color(pal.text_primary),
+                    text("支持 Clash / Mihomo .yaml 与 .yml 文件")
+                        .font(FONT_REGULAR)
+                        .size(12)
+                        .color(pal.text_muted),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                pick_btn,
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+        )
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(move |_| card_style(pal));
+
+        body = body.push(local_card);
+
+        // 3. Saved Profiles List
+        if !self.profiles.is_empty() {
+            body = body.push(
+                text(format!("已保存配置 ({})", self.profiles.len()))
+                    .font(FONT_SEMIBOLD)
+                    .size(12)
+                    .color(pal.text_secondary),
+            );
+            for prof in &self.profiles {
+                let is_act = active_id == Some(prof.id.as_str());
+                let kind_tag = match &prof.source {
+                    ProfileSource::Url { .. } => "订阅",
+                    ProfileSource::LocalFile { .. } => "本地",
+                };
+                let activate_btn = button(
+                    column![
+                        text(truncate_visual(&prof.name, 26))
+                            .font(FONT_SEMIBOLD)
+                            .size(14)
+                            .color(pal.text_primary)
+                            .wrapping(text::Wrapping::None),
+                        text(format!("{kind_tag} · {} 个节点", prof.node_count))
+                            .font(FONT_REGULAR)
+                            .size(12)
+                            .color(pal.text_muted),
+                    ]
+                    .spacing(1),
+                )
+                .padding(0)
+                .width(Length::Fill)
+                .style(|_, _| button::Style {
+                    background: None,
+                    ..Default::default()
+                })
+                .on_press(Message::ActivateProfile(prof.id.clone()));
+
+                let mut actions = row![].spacing(6).align_y(Vertical::Center);
+                if let ProfileSource::Url { url } = &prof.source {
+                    actions = actions.push(
+                        button(
+                            container(text("更新").font(FONT_SEMIBOLD).size(12).color(pal.accent))
+                                .height(Length::Fill)
+                                .align_y(Vertical::Center),
+                        )
+                        .height(24)
+                        .padding([0, 8])
+                        .style(move |_, status| secondary_btn_style(pal, status))
+                        .on_press(Message::RefreshUrlProfile(prof.id.clone(), url.clone())),
+                    );
+                }
+                actions = actions.push(
+                    button(
+                        container(text("删除").font(FONT_SEMIBOLD).size(12).color(pal.danger))
+                            .height(Length::Fill)
+                            .align_y(Vertical::Center),
+                    )
+                    .height(24)
+                    .padding([0, 8])
+                    .style(move |_, status| secondary_btn_style(pal, status))
+                    .on_press(Message::DeleteProfile(prof.id.clone())),
+                );
+
+                let prof_card = container(
+                    row![activate_btn, actions]
+                        .spacing(8)
+                        .align_y(Vertical::Center),
+                )
+                .padding([7, 10])
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(if is_act {
+                        pal.row_selected_bg
+                    } else {
+                        pal.surface_card
+                    })),
+                    border: Border {
+                        width: 1.0,
+                        color: if is_act { pal.accent } else { pal.border },
+                        radius: Radius::from(8.0),
+                    },
+                    ..Default::default()
+                });
+                body = body.push(prof_card);
+            }
+        }
+
+        column![
+            header,
+            scrollable(body)
+                .width(Length::Fill)
+                .height(Length::Fixed(300.0))
+                .direction(thin_v_scroll())
+                .style(move |_, _| thin_scrollbar_style(pal)),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fixed(336.0))
+        .into()
+    }
+
+    /// 336px Settings Drawer: all 5 cards fit on one screen without scrolling!
+    fn view_settings_pane(&self, pal: OrbsiPalette) -> Element<'_, Message> {
+        let header = self.view_drawer_header("偏好设置", pal);
+        let theme = self.settings.theme;
+        let ui_scale_pref = self.settings.ui_scale_percent;
+
+        let helper_text = match self.helper_state {
+            HelperServiceState::Running { port } => format!("运行中 (:{port})"),
+            HelperServiceState::InstalledStopped => "已安装未启动".to_string(),
+            HelperServiceState::NotInstalled => {
+                if is_process_elevated() {
+                    "管理员模式".to_string()
+                } else {
+                    "未安装（首次 UAC）".to_string()
+                }
+            }
+        };
+
+        let mut body = column![].spacing(5).padding([6, 12]).width(Length::Fill);
+
+        if let Some((is_err, msg)) = &self.banner_msg {
+            body = body.push(banner_box(*is_err, msg, pal, Some(Message::DismissBanner)));
+        }
+
+        // 1. Override DNS (OFF default)
+        body = body.push(toggle_card(
+            "覆写 DNS",
+            "默认关 · 开启注入 DoH 防污染",
+            self.settings.override_dns,
+            pal,
+            Message::ToggleOverrideDns,
+        ));
+
+        // 2. IPv6 (OFF default)
+        body = body.push(toggle_card(
+            "启用 IPv6",
+            "默认关 · 仅走 IPv4 防解析超时",
+            self.settings.ipv6,
+            pal,
+            Message::ToggleIpv6,
+        ));
+
+        // 3. Day / Night Theme Switch (创意 3 瓷白钴蓝 vs 创意 1 赤曜红陆)
+        let light_btn = button(
+            container(
+                text("瓷白 · 浅色")
+                    .font(if theme == ThemeMode::Light {
+                        FONT_SEMIBOLD
+                    } else {
+                        FONT_REGULAR
+                    })
+                    .size(12),
+            )
+            .height(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(Vertical::Center),
+        )
+        .height(22)
+        .padding([0, 8])
+        .style(move |_, status| seg_btn_style(pal, theme == ThemeMode::Light, status))
+        .on_press(Message::SetTheme(ThemeMode::Light));
+
+        let dark_btn = button(
+            container(
+                text("赤曜 · 暗色")
+                    .font(if theme == ThemeMode::Dark {
+                        FONT_SEMIBOLD
+                    } else {
+                        FONT_REGULAR
+                    })
+                    .size(12),
+            )
+            .height(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(Vertical::Center),
+        )
+        .height(22)
+        .padding([0, 8])
+        .style(move |_, status| seg_btn_style(pal, theme == ThemeMode::Dark, status))
+        .on_press(Message::SetTheme(ThemeMode::Dark));
+
+        let theme_card = container(
+            row![
+                column![
+                    text("昼 / 夜主题")
+                        .font(FONT_SEMIBOLD)
+                        .size(14)
+                        .color(pal.text_primary),
+                    text("瓷白钴蓝 · 赤曜红陆")
+                        .font(FONT_REGULAR)
+                        .size(12)
+                        .color(pal.text_muted),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+                container(row![light_btn, dark_btn].spacing(2))
+                    .padding(2)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(pal.seg_track)),
+                        border: Border {
+                            radius: Radius::from(6.0),
+                            width: if pal.is_dark { 1.0 } else { 0.0 },
+                            color: pal.border,
+                        },
+                        ..Default::default()
+                    }),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
+        )
+        .padding([5, 10])
+        .width(Length::Fill)
+        .style(move |_| card_style(pal));
+
+        body = body.push(theme_card);
+
+        // 4. Adaptive Resolution / DPI / Text Scale Card
+        let scale_options: [(Option<u16>, &str); 4] = [
+            (None, "自动"),
+            (Some(90), "90%"),
+            (Some(100), "100%"),
+            (Some(125), "125%"),
+        ];
+        let scale_btns = scale_options.into_iter().fold(row![].spacing(2), |r, (opt, lbl)| {
+            let active = ui_scale_pref == opt;
+            let b = button(
+                container(
+                    text(lbl)
+                        .font(if active { FONT_SEMIBOLD } else { FONT_REGULAR })
+                        .size(12),
+                )
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(Vertical::Center),
+            )
+            .height(22)
+            .padding([0, 7])
+            .style(move |_, status| seg_btn_style(pal, active, status))
+            .on_press(Message::SetUiScale(opt));
+            r.push(b)
+        });
+
+        let scale_card = container(
+            column![
+                row![
+                    text("界面缩放")
+                        .font(FONT_SEMIBOLD)
+                        .size(14)
+                        .color(pal.text_primary),
+                    Space::new().width(Length::Fill),
+                    container(scale_btns).padding(2).style(move |_| container::Style {
+                        background: Some(Background::Color(pal.seg_track)),
+                        border: Border {
+                            radius: Radius::from(6.0),
+                            width: if pal.is_dark { 1.0 } else { 0.0 },
+                            color: pal.border,
+                        },
+                        ..Default::default()
+                    }),
+                ]
+                .spacing(6)
+                .align_y(Vertical::Center),
+                text(self.display_plan.summary_zh())
+                    .font(FONT_REGULAR)
+                    .size(12)
+                    .color(pal.text_muted),
+            ]
+            .spacing(2),
+        )
+        .padding([5, 10])
+        .width(Length::Fill)
+        .style(move |_| card_style(pal));
+
+        body = body.push(scale_card);
+
+        // 5. TUN Helper Service Card
+        let install_btn = button(
+            container(
+                text(if self.helper_busy {
+                    "处理中…"
+                } else {
+                    "安装 / 修复服务"
+                })
+                .font(FONT_SEMIBOLD)
+                .size(12)
+                .color(pal.accent),
+            )
+            .height(Length::Fill)
+            .align_y(Vertical::Center),
+        )
+        .height(22)
+        .padding([0, 9])
+        .style(move |_, status| secondary_btn_style(pal, status))
+        .on_press_maybe((!self.helper_busy).then_some(Message::InstallHelper));
+
+        let uninstall_btn = button(
+            container(
+                text("卸载服务")
+                    .font(FONT_SEMIBOLD)
+                    .size(12)
+                    .color(pal.danger),
+            )
+            .height(Length::Fill)
+            .align_y(Vertical::Center),
+        )
+        .height(22)
+        .padding([0, 9])
+        .style(move |_, status| secondary_btn_style(pal, status))
+        .on_press_maybe((!self.helper_busy).then_some(Message::UninstallHelper));
+
+        let helper_card = container(
+            column![
+                row![
+                    text("TUN 权限服务")
+                        .font(FONT_SEMIBOLD)
+                        .size(14)
+                        .color(pal.text_primary),
+                    Space::new().width(Length::Fill),
+                    text(helper_text)
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .color(match self.helper_state {
+                            HelperServiceState::Running { .. } => pal.success,
+                            _ => pal.text_muted,
+                        }),
+                ]
+                .align_y(Vertical::Center),
+                text("纯 TUN 虚拟网卡 · 永不写系统代理")
+                    .font(FONT_REGULAR)
+                    .size(12)
+                    .color(pal.text_muted)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                row![install_btn, uninstall_btn].spacing(6),
+            ]
+            .spacing(3),
+        )
+        .padding([6, 10])
+        .width(Length::Fill)
+        .style(move |_| card_style(pal));
+
+        body = body.push(helper_card);
+
+        if let Some(warn) = &self.system_proxy_warning {
+            body = body.push(banner_box(true, warn, pal, None));
+        }
+
+        column![
+            header,
+            scrollable(body)
+                .width(Length::Fill)
+                .height(Length::Fixed(300.0))
+                .direction(thin_v_scroll())
+                .style(move |_, _| thin_scrollbar_style(pal)),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fixed(336.0))
+        .into()
+    }
+
+    fn view_drawer_header<'a>(&self, title: &'a str, pal: OrbsiPalette) -> Element<'a, Message> {
+        let back_btn = button(
+            container(
+                text("← 返回节点")
+                    .font(FONT_SEMIBOLD)
+                    .size(12)
+                    .color(pal.accent),
+            )
+            .height(Length::Fill)
+            .align_y(Vertical::Center),
+        )
+        .height(26)
+        .padding([0, 4])
+        .style(|_, _| button::Style {
+            background: None,
+            ..Default::default()
+        })
+        .on_press(Message::OpenPane(ActivePane::Nodes));
+
+        column![
+            container(
+                row![
+                    back_btn,
+                    Space::new().width(Length::Fill),
+                    text(title)
+                        .font(FONT_SEMIBOLD)
+                        .size(14)
+                        .color(pal.text_primary),
+                    Space::new().width(Length::Fill),
+                    Space::new().width(70),
+                ]
+                .align_y(Vertical::Center)
+                .padding([0, 12])
+                .height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(35.0)),
+            hairline(pal.border_subtle),
+        ]
+        .height(Length::Fixed(36.0))
+        .into()
+    }
+
+    /// 36px architectural 3-column bottom bar (symmetric with 36px titlebar).
+    fn view_footer(&self, pal: OrbsiPalette) -> Element<'_, Message> {
+        let import_active = self.pane == ActivePane::Import;
+        let settings_active = self.pane == ActivePane::Settings;
+        let dns_tag = if self.settings.override_dns { "开" } else { "关" };
+        let v6_tag = if self.settings.ipv6 { "开" } else { "关" };
+        let theme_label = match self.settings.theme {
+            ThemeMode::Light => "切暗色",
+            ThemeMode::Dark => "切浅色",
+        };
+
+        let btn_import = button(
+            container(text("订阅 / YAML").font(FONT_SEMIBOLD).size(12))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(Vertical::Center),
+        )
+        .width(Length::FillPortion(10))
+        .height(Length::Fill)
+        .padding(0)
+        .style(move |_, status| footer_btn_style(pal, import_active, status))
+        .on_press(Message::OpenPane(ActivePane::Import));
+
+        let btn_settings = button(
+            container(text(format!("DNS:{dns_tag} · V6:{v6_tag}")).font(FONT_SEMIBOLD).size(12))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(Vertical::Center),
+        )
+        .width(Length::FillPortion(12))
+        .height(Length::Fill)
+        .padding(0)
+        .style(move |_, status| footer_btn_style(pal, settings_active, status))
+        .on_press(Message::OpenPane(ActivePane::Settings));
+
+        let btn_theme = button(
+            container(text(theme_label).font(FONT_SEMIBOLD).size(12))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(Vertical::Center),
+        )
+        .width(Length::FillPortion(7))
+        .height(Length::Fill)
+        .padding(0)
+        .style(move |_, status| footer_btn_style(pal, false, status))
+        .on_press(Message::ToggleThemeQuick);
+
+        column![
+            hairline(pal.border),
+            container(
+                row![
+                    btn_import,
+                    vline(pal.border),
+                    btn_settings,
+                    vline(pal.border),
+                    btn_theme,
+                ]
+                .height(Length::Fill)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(35.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(pal.footer_bg)),
+                ..Default::default()
+            }),
+        ]
+        .height(Length::Fixed(36.0))
+        .into()
+    }
+}
+
+/* ============================================================================
+   BACKGROUND STREAMS & PROFILE STATE HELPERS
+   ============================================================================ */
+
+/// Hardware-compositor VSync 60 FPS animation ticker.
+///
+/// Uses Windows `DwmFlush()` (kernel-blocked vertical blank, zero 15.6ms timer jitter)
+/// with a `15.5ms` frame floor so high-refresh (120/165/240Hz) screens stay locked to
+/// silky 60 FPS without wasting 3x-4x CPU/GPU, and locked desktops never busy-spin.
+fn vsync_60fps_stream() -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(
+        2,
+        async |mut output: iced::futures::channel::mpsc::Sender<Message>| {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Instant>(2);
+            std::thread::Builder::new()
+                .name("orbsi-vsync".to_string())
+                .spawn(move || {
+                    let min_frame = Duration::from_micros(15_500); // ~60 FPS cap
+                    let mut last_emit = Instant::now() - min_frame;
+                    while !tx.is_closed() {
+                        #[cfg(windows)]
+                        let flushed = window_win::wait_dwm_vsync();
+                        #[cfg(not(windows))]
+                        let flushed = false;
+
+                        let now = Instant::now();
+                        let elapsed = now.saturating_duration_since(last_emit);
+                        if !flushed || elapsed < Duration::from_millis(4) {
+                            // Locked desktop or non-DWM fallback: sleep cleanly to 60 FPS
+                            std::thread::sleep(Duration::from_millis(16));
+                        } else if elapsed < min_frame {
+                            // High-refresh monitor (120/165/240Hz): skip intermediate VSyncs to pace 60 FPS
+                            continue;
+                        }
+                        let emit_at = Instant::now();
+                        last_emit = emit_at;
+                        if tx.blocking_send(emit_at).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .ok();
+
+            while let Some(ts) = rx.recv().await {
+                if output.try_send(Message::AnimTick(ts)).is_err() {
+                    // Backpressure: drop frame if UI hasn't consumed previous one, or exit if closed
+                    if output.is_closed() {
+                        break;
+                    }
+                }
+            }
+        },
+    )
+}
+
+#[cfg(windows)]
+fn tray_event_stream() -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(32, async |mut output: iced::futures::channel::mpsc::Sender<Message>| {
+        let Some(mut rx) = take_tray_receiver() else {
+            return;
+        };
+        while let Some(cmd) = rx.recv().await {
+            let _ = output.try_send(Message::Tray(cmd));
+        }
+    })
+}
+
+fn load_active_profile_state(
+    paths: &AppPaths,
+    profiles: &[ProfileMeta],
+    settings: &mut AppSettings,
+) -> (Option<String>, Vec<NodeItem>) {
+    let target_id = settings
+        .active_profile_id
+        .clone()
+        .filter(|id| profiles.iter().any(|p| &p.id == id))
+        .or_else(|| profiles.first().map(|p| p.id.clone()));
+
+    settings.active_profile_id = target_id.clone();
+
+    let Some(id) = target_id else {
+        settings.selected_node = None;
+        return (None, Vec::new());
+    };
+
+    let Ok(raw) = paths.load_profile_yaml(&id) else {
+        return (None, Vec::new());
+    };
+    match parse_subscription_content(&raw) {
+        Ok(parsed) => {
+            let valid_sel = settings
+                .selected_node
+                .as_ref()
+                .filter(|s| parsed.nodes.iter().any(|n| &n.name == *s))
+                .cloned()
+                .or_else(|| parsed.nodes.first().map(|n| n.name.clone()));
+            settings.selected_node = valid_sel;
+            (Some(raw), parsed.nodes)
+        }
+        Err(_) => (None, Vec::new()),
+    }
+}

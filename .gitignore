@@ -1,0 +1,9 @@
+/target
+/tools/gen-icons/target
+/core/mihomo.exe
+/core/*.zip
+/core/*.partial
+*.pdb
+*.log
+.DS_Store
+Thumbs.db

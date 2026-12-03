@@ -1,0 +1,31 @@
+[workspace]
+members = [
+  "crates/orbsi-core",
+  "crates/orbsi-helper",
+  "crates/orbsi-ui",
+]
+exclude = ["tools/gen-icons"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+repository = "https://github.com/orbsi-app/orbsi"
+
+[profile.dev]
+incremental = true
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
+
+[profile.quick-release]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

@@ -1,0 +1,9 @@
+[package]
+name = "gen-icons"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+resvg = "0.46.0"
+ico = "0.5.0"

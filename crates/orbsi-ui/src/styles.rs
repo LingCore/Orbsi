@@ -1,0 +1,515 @@
+use iced::alignment::Vertical;
+use iced::border::Radius;
+use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
+use iced::{Background, Border, Color, Element, Length, Shadow};
+
+use crate::assets::{FONT_REGULAR, FONT_SEMIBOLD};
+use crate::theme::OrbsiPalette;
+
+pub fn hairline<'a, M: 'a>(col: Color) -> Element<'a, M> {
+    container(Space::new().width(Length::Fill).height(1.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(col)),
+            ..Default::default()
+        })
+        .into()
+}
+
+pub fn vline<'a, M: 'a>(col: Color) -> Element<'a, M> {
+    container(Space::new().width(1.0).height(Length::Fill))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(col)),
+            ..Default::default()
+        })
+        .into()
+}
+
+pub fn card_style(pal: OrbsiPalette) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(pal.surface_card)),
+        border: Border {
+            width: 1.0,
+            color: pal.border,
+            radius: Radius::from(8.0),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn banner_box<'a, M: Clone + 'a>(
+    is_err: bool,
+    msg: &'a str,
+    pal: OrbsiPalette,
+    on_dismiss: Option<M>,
+) -> Element<'a, M> {
+    let fg = if is_err { pal.danger } else { pal.success };
+    let mut content = row![text(msg)
+        .font(FONT_REGULAR)
+        .size(12)
+        .color(fg)
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .width(Length::Fill)]
+    .spacing(6)
+    .align_y(Vertical::Center);
+
+    if let Some(dismiss_msg) = on_dismiss {
+        let close_btn = button(
+            container(text("×").font(FONT_SEMIBOLD).size(12).color(fg))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(Vertical::Center),
+        )
+        .width(18)
+        .height(18)
+        .padding(0)
+        .style(move |_, status| {
+            let bg = match status {
+                button::Status::Hovered | button::Status::Pressed => Some(Background::Color(
+                    Color {
+                        a: 0.14,
+                        ..fg
+                    },
+                )),
+                _ => None,
+            };
+            button::Style {
+                background: bg,
+                text_color: fg,
+                border: Border {
+                    radius: Radius::from(4.0),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            }
+        })
+        .on_press(dismiss_msg);
+        content = content.push(close_btn);
+    }
+
+    container(content)
+        .padding([5, 9])
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(if is_err {
+                pal.danger_soft
+            } else {
+                pal.success_soft
+            })),
+            border: Border {
+                radius: Radius::from(6.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+pub fn toggle_card<'a, M: Clone + 'a>(
+    title: &'a str,
+    subtitle: &'a str,
+    on: bool,
+    pal: OrbsiPalette,
+    msg: M,
+) -> Element<'a, M> {
+    let thumb = container(Space::new().width(14).height(14)).style(move |_| container::Style {
+        background: Some(Background::Color(Color::WHITE)),
+        border: Border {
+            radius: Radius::from(3.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let switch_pill = container(
+        row![
+            Space::new().width(if on {
+                Length::Fill
+            } else {
+                Length::Fixed(0.0)
+            }),
+            thumb,
+        ]
+        .align_y(Vertical::Center),
+    )
+    .width(36)
+    .height(20)
+    .padding(3)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(if on {
+            pal.accent
+        } else {
+            pal.toggle_off_bg
+        })),
+        border: Border {
+            radius: Radius::from(5.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    button(
+        row![
+            column![
+                text(title)
+                    .font(FONT_SEMIBOLD)
+                    .size(14)
+                    .color(pal.text_primary),
+                text(subtitle)
+                    .font(FONT_REGULAR)
+                    .size(12)
+                    .color(pal.text_muted)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(1)
+            .width(Length::Fill),
+            switch_pill,
+        ]
+        .spacing(10)
+        .align_y(Vertical::Center),
+    )
+    .padding([5, 10])
+    .width(Length::Fill)
+    .style(move |_, status| {
+        let bg = match status {
+            button::Status::Hovered | button::Status::Pressed => pal.surface_hover,
+            _ => pal.surface_card,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: pal.text_primary,
+            border: Border {
+                width: 1.0,
+                color: pal.border,
+                radius: Radius::from(8.0),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    })
+    .on_press(msg)
+    .into()
+}
+
+pub fn flat_icon_btn_style(
+    pal: OrbsiPalette,
+    status: button::Status,
+    danger_hover: bool,
+) -> button::Style {
+    let (bg, fg) = match status {
+        button::Status::Hovered | button::Status::Pressed => {
+            if danger_hover {
+                (Some(Background::Color(pal.danger_soft)), pal.danger)
+            } else {
+                (Some(Background::Color(pal.surface_hover)), pal.text_primary)
+            }
+        }
+        button::Status::Disabled => (None, pal.text_muted),
+        button::Status::Active => (None, pal.text_secondary),
+    };
+    button::Style {
+        background: bg,
+        text_color: fg,
+        border: Border {
+            radius: Radius::from(5.0),
+            ..Default::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub fn seg_btn_style(pal: OrbsiPalette, active: bool, status: button::Status) -> button::Style {
+    let (bg, fg) = if active {
+        (
+            Some(Background::Color(pal.seg_active_bg)),
+            pal.seg_active_text,
+        )
+    } else {
+        match status {
+            button::Status::Hovered | button::Status::Pressed => (None, pal.text_primary),
+            button::Status::Disabled => (None, pal.text_muted),
+            button::Status::Active => (None, pal.text_secondary),
+        }
+    };
+    button::Style {
+        background: bg,
+        text_color: fg,
+        border: Border {
+            radius: Radius::from(4.0),
+            ..Default::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub fn small_outline_btn_style(
+    pal: OrbsiPalette,
+    status: button::Status,
+    highlighted: bool,
+) -> button::Style {
+    let (bg, border_col, fg) = match status {
+        button::Status::Disabled => (pal.surface_card, pal.border_subtle, pal.text_muted),
+        button::Status::Hovered | button::Status::Pressed => {
+            (pal.surface_hover, pal.accent, pal.text_primary)
+        }
+        button::Status::Active => {
+            if highlighted {
+                (pal.row_selected_bg, pal.accent, pal.accent)
+            } else {
+                (pal.surface_card, pal.border, pal.text_secondary)
+            }
+        }
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: fg,
+        border: Border {
+            width: 1.0,
+            color: border_col,
+            radius: Radius::from(4.5),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub fn primary_btn_style(pal: OrbsiPalette, status: button::Status) -> button::Style {
+    let (bg, fg) = match status {
+        button::Status::Disabled => (
+            Color {
+                a: 0.45,
+                ..pal.accent
+            },
+            Color {
+                a: 0.85,
+                ..Color::WHITE
+            },
+        ),
+        button::Status::Hovered | button::Status::Pressed => (pal.accent_hover, Color::WHITE),
+        button::Status::Active => (pal.accent, Color::WHITE),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: fg,
+        border: Border {
+            radius: Radius::from(6.0),
+            ..Default::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub fn secondary_btn_style(pal: OrbsiPalette, status: button::Status) -> button::Style {
+    let (bg, bcol, fg) = match status {
+        button::Status::Disabled => (pal.surface_card, pal.border_subtle, pal.text_muted),
+        button::Status::Hovered | button::Status::Pressed => {
+            (pal.surface_hover, pal.accent, pal.text_primary)
+        }
+        button::Status::Active => (pal.window_bg, pal.border, pal.text_primary),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: fg,
+        border: Border {
+            width: 1.0,
+            color: bcol,
+            radius: Radius::from(6.0),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub fn node_row_style(pal: OrbsiPalette, active: bool, status: button::Status) -> button::Style {
+    let bg = if active {
+        pal.row_selected_bg
+    } else {
+        match status {
+            button::Status::Hovered | button::Status::Pressed => pal.surface_hover,
+            _ => pal.window_bg,
+        }
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: pal.text_primary,
+        border: Border::default(),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub fn footer_btn_style(pal: OrbsiPalette, active: bool, status: button::Status) -> button::Style {
+    let (bg, fg) = if active {
+        (pal.footer_active_bg, pal.footer_active_text)
+    } else {
+        match status {
+            button::Status::Hovered | button::Status::Pressed => {
+                (pal.surface_hover, pal.text_primary)
+            }
+            button::Status::Disabled => (pal.footer_bg, pal.text_muted),
+            button::Status::Active => (pal.footer_bg, pal.text_secondary),
+        }
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: fg,
+        border: Border::default(),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub fn custom_input_style(pal: OrbsiPalette, status: text_input::Status) -> text_input::Style {
+    let (bg, border_col, value_col) = match status {
+        text_input::Status::Disabled => (pal.surface_card, pal.border_subtle, pal.text_muted),
+        text_input::Status::Focused { .. } => (pal.input_bg, pal.accent, pal.text_primary),
+        text_input::Status::Hovered => (pal.input_bg, pal.text_muted, pal.text_primary),
+        text_input::Status::Active => (pal.input_bg, pal.border, pal.text_primary),
+    };
+    text_input::Style {
+        background: Background::Color(bg),
+        border: Border {
+            width: 1.0,
+            color: border_col,
+            radius: Radius::from(6.0),
+        },
+        icon: pal.text_muted,
+        placeholder: pal.text_muted,
+        value: value_col,
+        selection: pal.accent_soft,
+    }
+}
+
+pub fn thin_v_scroll() -> scrollable::Direction {
+    scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new()
+            .width(4)
+            .scroller_width(4)
+            .margin(1),
+    )
+}
+
+pub fn thin_scrollbar_style(pal: OrbsiPalette) -> scrollable::Style {
+    let rail = scrollable::Rail {
+        background: None,
+        border: Border::default(),
+        scroller: scrollable::Scroller {
+            background: Background::Color(Color {
+                a: 0.35,
+                ..pal.text_muted
+            }),
+            border: Border {
+                radius: Radius::from(99.0),
+                ..Default::default()
+            },
+        },
+    };
+    scrollable::Style {
+        container: container::Style::default(),
+        vertical_rail: rail,
+        horizontal_rail: rail,
+        gap: None,
+        auto_scroll: scrollable::AutoScroll {
+            background: Background::Color(pal.surface_card),
+            border: Border {
+                width: 1.0,
+                color: pal.border,
+                radius: Radius::from(99.0),
+            },
+            shadow: Shadow::default(),
+            icon: pal.text_secondary,
+        },
+    }
+}
+
+pub fn infer_name_from_url(url: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(url) {
+        if let Some(host) = parsed.host_str() {
+            return host.to_string();
+        }
+    }
+    "远程订阅".to_string()
+}
+
+pub fn format_speed(bps: u64) -> String {
+    if bps < 1024 {
+        format!("{bps} B/s")
+    } else if bps < 1024 * 1024 {
+        format!("{} KB/s", bps / 1024)
+    } else {
+        format!("{:.1} MB/s", bps as f64 / (1024.0 * 1024.0))
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+/// Visual-width truncation: wide CJK/emoji chars count as 2 units, ASCII/narrow chars count as 1.
+/// Prevents ASCII node names like `US · Silicon Valley 01` from being prematurely clipped while
+/// keeping wide CJK names strictly within row bounds.
+pub fn truncate_visual(s: &str, max_units: usize) -> String {
+    let total: usize = s.chars().map(char_visual_units).sum();
+    if total <= max_units {
+        return s.to_string();
+    }
+    let budget = max_units.saturating_sub(2);
+    let mut used = 0usize;
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let w = char_visual_units(ch);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+fn char_visual_units(ch: char) -> usize {
+    let cp = ch as u32;
+    if ch.is_ascii() || matches!(ch, '·' | '•' | '—' | '–' | '…') {
+        1
+    } else if (0x1100..=0x115F).contains(&cp)
+        || (0x2E80..=0xA4CF).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFE10..=0xFE6F).contains(&cp)
+        || (0xFF00..=0xFF60).contains(&cp)
+        || (0x1F300..=0x1FAFF).contains(&cp)
+        || (0x20000..=0x2FFFD).contains(&cp)
+    {
+        2
+    } else {
+        1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_visual_respects_cjk_and_ascii_widths() {
+        assert_eq!(truncate_visual("Singapore 01", 22), "Singapore 01");
+        assert_eq!(truncate_visual("US · Silicon Valley 01", 22), "US · Silicon Valley 01");
+        assert_eq!(truncate_visual("日本 · 东京高速节点 01", 22), "日本 · 东京高速节点 01");
+        let clipped = truncate_visual("超长中文节点名称测试一下会不会越界", 16);
+        assert!(clipped.ends_with('…'));
+        assert!(clipped.chars().map(char_visual_units).sum::<usize>() <= 16);
+    }
+}
