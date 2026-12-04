@@ -279,7 +279,8 @@ impl<Message> canvas::Program<Message> for WorldMapCanvas<'_> {
       - Dark  Theme = 创意 1 · 赤曜红陆球 (Obsidian Sphere + Signal Vermilion 3D Continents)
    ============================================================================ */
 
-pub struct EarthSwitchCanvas<Message> {
+pub struct EarthSwitchCanvas<'a, Message> {
+    pub cache: &'a Cache,
     pub is_dark: bool,
     pub connected: bool,
     pub connecting: bool,
@@ -292,9 +293,25 @@ pub struct EarthSwitchCanvas<Message> {
     pub on_hover_leave: Message,
 }
 
-fn ease_out_cubic(t: f32) -> f32 {
-    let x = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - x * x * x
+fn ease_in_out_cubic(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    if x < 0.5 {
+        4.0 * x * x * x
+    } else {
+        1.0 - (-2.0 * x + 2.0).powi(3) * 0.5
+    }
+}
+
+fn point_in_earth_disc(bounds: Rectangle, cursor: mouse::Cursor) -> bool {
+    let Some(pos) = cursor.position_in(bounds) else {
+        return false;
+    };
+    let cx = bounds.width * 0.5;
+    let cy = bounds.height * 0.5;
+    let dx = pos.x - cx;
+    let dy = pos.y - cy;
+    let hit_r = bounds.width.min(bounds.height) * 0.46;
+    dx * dx + dy * dy <= hit_r * hit_r
 }
 
 fn lerp_color(a: Color, b: Color, t: f32) -> Color {
@@ -307,7 +324,7 @@ fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
-impl<Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<Message> {
+impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Message> {
     type State = ();
 
     fn update(
@@ -317,7 +334,7 @@ impl<Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<Message> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
-        let now_hovered = cursor.is_over(bounds);
+        let now_hovered = point_in_earth_disc(bounds, cursor);
         match event {
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if self.hovered != now_hovered {
@@ -349,7 +366,7 @@ impl<Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<Message> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if cursor.is_over(bounds) {
+        if point_in_earth_disc(bounds, cursor) {
             mouse::Interaction::Pointer
         } else {
             mouse::Interaction::default()
@@ -364,265 +381,275 @@ impl<Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<Message> {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<Renderer>> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width;
-        let h = bounds.height;
-        let cx = w * 0.5;
-        let cy = h * 0.5;
-        let active = self.connected || self.connecting;
-        let hv = ease_out_cubic(self.hover_t);
-        let m = if active { 1.0_f32 } else { 0.0_f32 };
-        let wake = (m + hv * 0.58).min(1.0);
-        let scale = if active {
-            1.0 + hv * 0.065
-        } else {
-            0.94 + hv * 0.085
-        };
-        let r = w.min(h) * 0.285 * scale;
-        let t_sec = self.phase;
-        let star_sz = (r * 0.12).max(2.5);
+        // Rendered through `canvas::Cache` (`Item::Cached`) so iced_tiny_skia invalidates the
+        // entire 100x100 widget rect on every frame instead of per-stroke centerline `path.bounds()`,
+        // eliminating all cardinal stroke-width/AA ghost residue cleanly.
+        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+            let w = bounds.width;
+            let h = bounds.height;
+            let cx = w * 0.5;
+            let cy = h * 0.5;
+            let active = self.connected || self.connecting;
+            let hv = ease_in_out_cubic(self.hover_t);
+            let m = if active { 1.0_f32 } else { 0.0_f32 };
+            let wake = (m + hv * 0.62).min(1.0);
+            let scale = if active {
+                1.0 + hv * 0.045
+            } else {
+                0.96 + hv * 0.055
+            };
+            // Keep all outer arcs, ripples, ticks & orbital star strictly <= 45.5px inside 100x100
+            let r = w.min(h) * 0.275 * scale;
+            let t_sec = self.phase;
+            let star_sz = (r * 0.115).max(2.4);
 
-        // Smooth continuous rotation driven by app-managed anim_phase (coasts smoothly to rest when idle!)
-        let rot_y = -1.75 - t_sec * 0.42;
-        let tilt_x = 0.34_f32;
+            // Smooth continuous rotation driven by app-managed anim_phase (coasts smoothly to rest on leave)
+            let rot_y = -1.75 - t_sec * 0.42;
+            let tilt_x = 0.34_f32;
 
-        if self.is_dark {
-            // ================================================================
-            // DARK THEME = 创意 1 · 赤曜红陆球 (Crimson Astrolabe Obsidian)
-            // ================================================================
-            let hot_rgb = Color::from_rgb8(255, 86, 51);
-            let muted_major = Color::from_rgb8(125, 134, 150);
-            let muted_minor = Color::from_rgb8(72, 78, 92);
+            if self.is_dark {
+                // ================================================================
+                // DARK THEME = 创意 1 · 赤曜红陆球 (Crimson Astrolabe Obsidian)
+                // ================================================================
+                let hot_rgb = Color::from_rgb8(255, 86, 51);
+                let muted_major = Color::from_rgb8(125, 134, 150);
+                let muted_minor = Color::from_rgb8(72, 78, 92);
 
-            if active || hv > 0.04 {
-                let rip_a = if active { 0.45 } else { 0.22 * hv };
-                draw_breathing_ripple(&mut frame, cx, cy, r, t_sec, 2.8, hot_rgb, rip_a);
-            }
+                if active {
+                    draw_breathing_ripple(frame, cx, cy, r, t_sec, 2.8, hot_rgb, 0.42);
+                }
 
-            let tick_angle = t_sec * 0.24;
-            let tick_major = lerp_color(muted_major, hot_rgb, wake);
-            let tick_minor = lerp_color(muted_minor, Color::from_rgb8(220, 62, 38), wake);
-            draw_bezel_ticks(
-                &mut frame,
-                cx,
-                cy,
-                r * (1.26 + hv * 0.04),
-                36,
-                tick_angle,
-                with_alpha(tick_major, 0.45 + m * 0.45 + hv * 0.24),
-                with_alpha(tick_minor, 0.28 + m * 0.22 + hv * 0.14),
-                9,
-            );
+                let tick_angle = t_sec * 0.24;
+                let tick_major = lerp_color(muted_major, hot_rgb, wake);
+                let tick_minor = lerp_color(muted_minor, Color::from_rgb8(220, 62, 38), wake);
+                draw_bezel_ticks(
+                    frame,
+                    cx,
+                    cy,
+                    r * (1.25 + hv * 0.03),
+                    36,
+                    tick_angle,
+                    with_alpha(tick_major, 0.46 + m * 0.44 + hv * 0.24),
+                    with_alpha(tick_minor, 0.28 + m * 0.22 + hv * 0.14),
+                    9,
+                );
 
-            if active || hv > 0.02 {
-                let arc_col = lerp_color(Color::from_rgb8(148, 156, 174), hot_rgb, wake);
                 let arc_a = if active {
                     0.32 + hv * 0.26
                 } else {
-                    0.56 * hv
+                    0.46 * hv
                 };
-                draw_segmented_arcs(
-                    &mut frame,
+                if arc_a > 0.004 {
+                    let arc_col = lerp_color(Color::from_rgb8(148, 156, 174), hot_rgb, wake);
+                    draw_segmented_arcs(
+                        frame,
+                        cx,
+                        cy,
+                        r * (1.41 + hv * 0.03),
+                        4,
+                        0.38,
+                        -t_sec * 0.36,
+                        with_alpha(arc_col, arc_a),
+                        1.0,
+                    );
+                }
+
+                let orbit_col =
+                    lerp_color(Color::from_rgb8(118, 126, 142), Color::from_rgb8(255, 92, 54), wake);
+                let track_col = with_alpha(orbit_col, 0.24 + m * 0.18 + hv * 0.16);
+                let spin = 0.35 + t_sec * 1.45;
+                let comet_tail = if active { 1.0 } else { hv * 0.72 };
+                let orbit_star = star_sz * (0.76 + wake * 0.26);
+                draw_comet_orbit_half(
+                    frame,
                     cx,
                     cy,
-                    r * (1.44 + hv * 0.04),
-                    4,
+                    r * 1.35,
+                    -0.36,
                     0.38,
-                    -t_sec * 0.36,
-                    with_alpha(arc_col, arc_a),
-                    1.0,
+                    spin,
+                    true,
+                    track_col,
+                    1.05,
+                    hot_rgb,
+                    comet_tail,
+                    Color::from_rgb8(255, 123, 89),
+                    orbit_star,
                 );
-            }
 
-            let orbit_col = lerp_color(Color::from_rgb8(118, 126, 142), Color::from_rgb8(255, 92, 54), wake);
-            let track_col = with_alpha(orbit_col, 0.24 + m * 0.18 + hv * 0.16);
-            let spin = 0.35 + t_sec * 1.45;
-            let comet_tail = if active { 1.0 } else { hv * 0.65 };
-            draw_comet_orbit_half(
-                &mut frame,
-                cx,
-                cy,
-                r * 1.38,
-                -0.36,
-                0.38,
-                spin,
-                true,
-                track_col,
-                1.05,
-                hot_rgb,
-                comet_tail,
-                Color::from_rgb8(255, 123, 89),
-                if active || hv > 0.05 { star_sz * (0.85 + wake * 0.18) } else { 0.0 },
-            );
+                // Obsidian sphere body + warm crimson inner shading when ON/hovered
+                let body_col = lerp_color(Color::from_rgb8(24, 27, 34), Color::from_rgb8(24, 13, 14), wake);
+                frame.fill(&Path::circle(Point::new(cx, cy), r), body_col);
+                if wake > 0.02 {
+                    frame.fill(
+                        &Path::circle(Point::new(cx - r * 0.22, cy - r * 0.22), r * 0.64),
+                        with_alpha(Color::from_rgb8(255, 95, 55), 0.14 * wake),
+                    );
+                }
 
-            // Obsidian sphere body + warm crimson inner shading when ON/hovered
-            let body_col = lerp_color(Color::from_rgb8(24, 27, 34), Color::from_rgb8(24, 13, 14), wake);
-            frame.fill(&Path::circle(Point::new(cx, cy), r), body_col);
-            if wake > 0.05 {
-                frame.fill(
-                    &Path::circle(Point::new(cx - r * 0.22, cy - r * 0.22), r * 0.64),
-                    with_alpha(Color::from_rgb8(255, 95, 55), 0.14 * wake),
+                // Solid 3D Vermilion-Crimson Continents
+                let land_col =
+                    lerp_color(Color::from_rgb8(94, 102, 118), Color::from_rgb8(248, 76, 42), wake);
+                draw_solid_continents_3d(frame, cx, cy, r - 0.35, rot_y, tilt_x, land_col);
+
+                // Clean sphere contour
+                let rim_col =
+                    lerp_color(Color::from_rgb8(74, 82, 98), Color::from_rgb8(245, 76, 44), wake);
+                frame.stroke(
+                    &Path::circle(Point::new(cx, cy), r),
+                    Stroke::default()
+                        .with_width(1.25)
+                        .with_color(with_alpha(rim_col, 0.58 + m * 0.35 + hv * 0.18)),
                 );
-            }
 
-            // Solid 3D Vermilion-Crimson Continents (wakes smoothly with vermilion ember on hover!)
-            let land_col = lerp_color(Color::from_rgb8(94, 102, 118), Color::from_rgb8(248, 76, 42), wake);
-            draw_solid_continents_3d(&mut frame, cx, cy, r - 0.35, rot_y, tilt_x, land_col);
-
-            // Clean sphere contour
-            let rim_col = lerp_color(Color::from_rgb8(74, 82, 98), Color::from_rgb8(245, 76, 44), wake);
-            frame.stroke(
-                &Path::circle(Point::new(cx, cy), r),
-                Stroke::default()
-                    .with_width(1.25)
-                    .with_color(with_alpha(rim_col, 0.58 + m * 0.35 + hv * 0.18)),
-            );
-
-            // Front half of uniform seamless crimson orbit
-            draw_comet_orbit_half(
-                &mut frame,
-                cx,
-                cy,
-                r * 1.38,
-                -0.36,
-                0.38,
-                spin,
-                false,
-                track_col,
-                1.05,
-                hot_rgb,
-                comet_tail,
-                Color::from_rgb8(255, 123, 89),
-                star_sz * (0.85 + wake * 0.18),
-            );
-        } else {
-            // ================================================================
-            // LIGHT THEME = 创意 3 · 瓷白钴蓝仪 (Matte Porcelain & Klein Cobalt)
-            // ================================================================
-            let cobalt = Color::from_rgb8(37, 99, 235);
-            let cobalt_deep = Color::from_rgb8(29, 78, 216);
-            let cobalt_soft = Color::from_rgb8(147, 197, 253);
-
-            if active || hv > 0.04 {
-                let rip_a = if active { 0.36 } else { 0.20 * hv };
-                draw_breathing_ripple(&mut frame, cx, cy, r, t_sec, 2.9, cobalt, rip_a);
-            }
-
-            let tick_angle = t_sec * 0.24;
-            let tick_major = lerp_color(Color::from_rgb8(148, 163, 184), cobalt, wake);
-            let tick_minor = lerp_color(Color::from_rgb8(196, 204, 218), cobalt_soft, wake);
-            draw_bezel_ticks(
-                &mut frame,
-                cx,
-                cy,
-                r * (1.26 + hv * 0.04),
-                36,
-                tick_angle,
-                with_alpha(tick_major, 0.48 + m * 0.44 + hv * 0.22),
-                with_alpha(tick_minor, 0.44 + m * 0.30 + hv * 0.12),
-                9,
-            );
-
-            if active || hv > 0.02 {
-                let arc_col = lerp_color(Color::from_rgb8(148, 163, 184), cobalt, wake);
-                let arc_a = if active {
-                    0.36 + hv * 0.25
-                } else {
-                    0.56 * hv
-                };
-                draw_segmented_arcs(
-                    &mut frame,
+                // Front half of uniform seamless crimson orbit
+                draw_comet_orbit_half(
+                    frame,
                     cx,
                     cy,
-                    r * (1.44 + hv * 0.04),
-                    4,
-                    0.42,
-                    -t_sec * 0.36,
-                    with_alpha(arc_col, arc_a),
+                    r * 1.35,
+                    -0.36,
+                    0.38,
+                    spin,
+                    false,
+                    track_col,
                     1.05,
+                    hot_rgb,
+                    comet_tail,
+                    Color::from_rgb8(255, 123, 89),
+                    orbit_star,
+                );
+            } else {
+                // ================================================================
+                // LIGHT THEME = 创意 3 · 瓷白钴蓝仪 (Matte Porcelain & Klein Cobalt)
+                // ================================================================
+                let cobalt = Color::from_rgb8(37, 99, 235);
+                let cobalt_deep = Color::from_rgb8(29, 78, 216);
+                let cobalt_soft = Color::from_rgb8(147, 197, 253);
+
+                if active {
+                    draw_breathing_ripple(frame, cx, cy, r, t_sec, 2.9, cobalt, 0.34);
+                }
+
+                let tick_angle = t_sec * 0.24;
+                let tick_major = lerp_color(Color::from_rgb8(148, 163, 184), cobalt, wake);
+                let tick_minor = lerp_color(Color::from_rgb8(196, 204, 218), cobalt_soft, wake);
+                draw_bezel_ticks(
+                    frame,
+                    cx,
+                    cy,
+                    r * (1.25 + hv * 0.03),
+                    36,
+                    tick_angle,
+                    with_alpha(tick_major, 0.48 + m * 0.44 + hv * 0.22),
+                    with_alpha(tick_minor, 0.44 + m * 0.30 + hv * 0.12),
+                    9,
+                );
+
+                let arc_a = if active {
+                    0.34 + hv * 0.24
+                } else {
+                    0.46 * hv
+                };
+                if arc_a > 0.004 {
+                    let arc_col = lerp_color(Color::from_rgb8(148, 163, 184), cobalt, wake);
+                    draw_segmented_arcs(
+                        frame,
+                        cx,
+                        cy,
+                        r * (1.41 + hv * 0.03),
+                        4,
+                        0.40,
+                        -t_sec * 0.36,
+                        with_alpha(arc_col, arc_a),
+                        1.05,
+                    );
+                }
+
+                let orbit_col = lerp_color(Color::from_rgb8(160, 170, 186), cobalt, wake);
+                let track_col = with_alpha(orbit_col, 0.34 + m * 0.06 + hv * 0.18);
+                let spin = 0.35 + t_sec * 1.42;
+                let comet_tail = if active { 1.0 } else { hv * 0.70 };
+                let orbit_star = star_sz * (0.76 + wake * 0.26);
+                draw_comet_orbit_half(
+                    frame,
+                    cx,
+                    cy,
+                    r * 1.35,
+                    -0.35,
+                    0.38,
+                    spin,
+                    true,
+                    track_col,
+                    1.05,
+                    cobalt,
+                    comet_tail,
+                    cobalt_deep,
+                    orbit_star,
+                );
+
+                // Matte Architectural Ceramic Porcelain Sphere
+                let p_rim =
+                    lerp_color(Color::from_rgb8(218, 224, 234), Color::from_rgb8(212, 228, 252), wake);
+                let p_mid =
+                    lerp_color(Color::from_rgb8(240, 243, 248), Color::from_rgb8(240, 246, 255), wake);
+                let p_hi = Color::from_rgb8(255, 255, 255);
+                frame.fill(&Path::circle(Point::new(cx, cy), r), p_rim);
+                frame.fill(
+                    &Path::circle(Point::new(cx - r * 0.07, cy - r * 0.07), r * 0.90),
+                    p_mid,
+                );
+                frame.fill(
+                    &Path::circle(Point::new(cx - r * 0.24, cy - r * 0.24), r * 0.56),
+                    p_hi,
+                );
+
+                // Minimal architectural latitude/longitude hairline drafting grid
+                let wire_col = lerp_color(Color::from_rgb8(186, 194, 208), cobalt_soft, wake);
+                draw_wireframe_3d(
+                    frame,
+                    cx,
+                    cy,
+                    r - 0.5,
+                    rot_y,
+                    tilt_x,
+                    with_alpha(wire_col, 0.50),
+                );
+
+                // Solid 3D Continents: wakes smoothly toward Klein Cobalt on hover
+                let land_col = lerp_color(Color::from_rgb8(146, 157, 174), cobalt, wake);
+                draw_solid_continents_3d(frame, cx, cy, r - 0.35, rot_y, tilt_x, land_col);
+
+                // Architectural contour ring
+                let rim_col = lerp_color(Color::from_rgb8(174, 183, 198), cobalt, wake);
+                frame.stroke(
+                    &Path::circle(Point::new(cx, cy), r),
+                    Stroke::default()
+                        .with_width(1.25)
+                        .with_color(with_alpha(rim_col, 0.74 + m * 0.20 + hv * 0.14)),
+                );
+
+                // Front half of uniform seamless cobalt comet orbit
+                draw_comet_orbit_half(
+                    frame,
+                    cx,
+                    cy,
+                    r * 1.35,
+                    -0.35,
+                    0.38,
+                    spin,
+                    false,
+                    track_col,
+                    1.05,
+                    cobalt,
+                    comet_tail,
+                    cobalt_deep,
+                    orbit_star,
                 );
             }
+        });
 
-            let orbit_col = lerp_color(Color::from_rgb8(160, 170, 186), cobalt, wake);
-            let track_col = with_alpha(orbit_col, 0.34 + m * 0.06 + hv * 0.18);
-            let spin = 0.35 + t_sec * 1.42;
-            let comet_tail = if active { 1.0 } else { hv * 0.62 };
-            draw_comet_orbit_half(
-                &mut frame,
-                cx,
-                cy,
-                r * 1.37,
-                -0.35,
-                0.38,
-                spin,
-                true,
-                track_col,
-                1.05,
-                cobalt,
-                comet_tail,
-                cobalt_deep,
-                if active || hv > 0.05 { star_sz * (0.85 + wake * 0.20) } else { 0.0 },
-            );
-
-            // Matte Architectural Ceramic Porcelain Sphere (clean flat-ceramic shading!)
-            let p_rim = lerp_color(Color::from_rgb8(218, 224, 234), Color::from_rgb8(212, 228, 252), wake);
-            let p_mid = lerp_color(Color::from_rgb8(240, 243, 248), Color::from_rgb8(240, 246, 255), wake);
-            let p_hi = Color::from_rgb8(255, 255, 255);
-            frame.fill(&Path::circle(Point::new(cx, cy), r), p_rim);
-            frame.fill(
-                &Path::circle(Point::new(cx - r * 0.07, cy - r * 0.07), r * 0.90),
-                p_mid,
-            );
-            frame.fill(
-                &Path::circle(Point::new(cx - r * 0.24, cy - r * 0.24), r * 0.56),
-                p_hi,
-            );
-
-            // Minimal architectural latitude/longitude hairline drafting grid
-            let wire_col = lerp_color(Color::from_rgb8(186, 194, 208), cobalt_soft, wake);
-            draw_wireframe_3d(
-                &mut frame,
-                cx,
-                cy,
-                r - 0.5,
-                rot_y,
-                tilt_x,
-                with_alpha(wire_col, 0.50),
-            );
-
-            // Razor-Crisp Solid 3D Continents: wakes smoothly toward Klein Cobalt on hover!
-            let land_col = lerp_color(Color::from_rgb8(146, 157, 174), cobalt, wake);
-            draw_solid_continents_3d(&mut frame, cx, cy, r - 0.35, rot_y, tilt_x, land_col);
-
-            // Architectural contour ring
-            let rim_col = lerp_color(Color::from_rgb8(174, 183, 198), cobalt, wake);
-            frame.stroke(
-                &Path::circle(Point::new(cx, cy), r),
-                Stroke::default()
-                    .with_width(1.25)
-                    .with_color(with_alpha(rim_col, 0.74 + m * 0.20 + hv * 0.14)),
-            );
-
-            // Front half of uniform seamless cobalt comet orbit
-            draw_comet_orbit_half(
-                &mut frame,
-                cx,
-                cy,
-                r * 1.37,
-                -0.35,
-                0.38,
-                spin,
-                false,
-                track_col,
-                1.05,
-                cobalt,
-                comet_tail,
-                cobalt_deep,
-                star_sz * (0.85 + wake * 0.20),
-            );
-        }
-
-        vec![frame.into_geometry()]
+        vec![geom]
     }
 }
 

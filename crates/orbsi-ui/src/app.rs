@@ -193,6 +193,7 @@ pub struct OrbsiApp {
     earth_hover_t: f32,
     tutorial_step: Option<u8>,
     tutorial_cache: canvas::Cache,
+    earth_cache: canvas::Cache,
     world_map_cache: canvas::Cache,
     sparkline_cache: canvas::Cache,
     donut_cache: canvas::Cache,
@@ -310,6 +311,7 @@ impl OrbsiApp {
             earth_hover_t: 0.0,
             tutorial_step,
             tutorial_cache: canvas::Cache::new(),
+            earth_cache: canvas::Cache::new(),
             world_map_cache: canvas::Cache::new(),
             sparkline_cache: canvas::Cache::new(),
             donut_cache: canvas::Cache::new(),
@@ -390,6 +392,7 @@ impl OrbsiApp {
     }
 
     fn clear_hero_caches(&self) {
+        self.earth_cache.clear();
         self.world_map_cache.clear();
         self.sparkline_cache.clear();
         self.donut_cache.clear();
@@ -690,6 +693,10 @@ impl OrbsiApp {
                         self.anim_last_tick = Instant::now();
                     } else {
                         self.earth_hovered = false;
+                        if self.earth_hover_t > 0.0 {
+                            self.earth_hover_t = 0.0;
+                            self.earth_cache.clear();
+                        }
                     }
                 } else if Some(id) == self.mini_window_id && !focused {
                     self.mini_hovered = false;
@@ -789,6 +796,7 @@ impl OrbsiApp {
                 self.tutorial_step = None;
                 self.earth_hovered = false;
                 self.earth_hover_t = 0.0;
+                self.earth_cache.clear();
                 self.mini_wave_cache.clear();
 
                 // Seed physical NIC byte baseline immediately when disconnected so first 1s delta is exact
@@ -1024,11 +1032,17 @@ impl OrbsiApp {
                         self.pane = ActivePane::Nodes;
                         self.tutorial_step = Some(1);
                         self.tutorial_cache.clear();
+                        self.earth_cache.clear();
                         self.anim_last_tick = Instant::now();
                     }
                     _ => {
                         self.tutorial_step = None;
                         self.tutorial_cache.clear();
+                        self.earth_cache.clear();
+                        self.anim_last_tick = Instant::now();
+                        if !self.window_focused {
+                            self.earth_hover_t = 0.0;
+                        }
                         if !self.settings.onboarding_done {
                             self.settings.onboarding_done = true;
                             self.save_settings_quiet();
@@ -1041,12 +1055,22 @@ impl OrbsiApp {
                 if self.tutorial_step == Some(1) {
                     self.tutorial_step = Some(0);
                     self.tutorial_cache.clear();
+                    self.earth_cache.clear();
+                    self.anim_last_tick = Instant::now();
+                    if !self.window_focused {
+                        self.earth_hover_t = 0.0;
+                    }
                 }
                 Task::none()
             }
             Message::TutorialSkip => {
                 self.tutorial_step = None;
                 self.tutorial_cache.clear();
+                self.earth_cache.clear();
+                self.anim_last_tick = Instant::now();
+                if !self.window_focused {
+                    self.earth_hover_t = 0.0;
+                }
                 if !self.settings.onboarding_done {
                     self.settings.onboarding_done = true;
                     self.save_settings_quiet();
@@ -1058,6 +1082,7 @@ impl OrbsiApp {
                 if self.earth_hovered != hovered {
                     self.earth_hovered = hovered;
                     self.anim_last_tick = Instant::now();
+                    self.earth_cache.clear();
                 }
                 Task::none()
             }
@@ -1543,23 +1568,27 @@ impl OrbsiApp {
                     .min(0.05);
                 self.anim_last_tick = now;
 
-                // Smoothly ease hover/spotlight wake progress in (~210ms) and out (~240ms)
+                // Smoothly ease hover/spotlight wake progress in (~220ms) and out (~260ms)
                 let wake_earth = self.earth_hovered || self.tutorial_step == Some(1);
                 if wake_earth {
-                    self.earth_hover_t = (self.earth_hover_t + dt * 4.8).min(1.0);
+                    self.earth_hover_t = (self.earth_hover_t + dt * 4.5).min(1.0);
                 } else if self.earth_hover_t > 0.0 {
-                    self.earth_hover_t = (self.earth_hover_t - dt * 4.2).max(0.0);
+                    let next = self.earth_hover_t - dt * 3.8;
+                    self.earth_hover_t = if next <= 0.002 { 0.0 } else { next };
                 }
 
-                // Continuous smooth phase velocity (60/120fps VSync-locked, coasts smoothly to rest on leave)
+                // Continuous smooth phase velocity (VSync-locked, coasts smoothly to rest on leave)
                 let motion_rate = if self.is_connecting() {
                     2.6
                 } else if self.is_connected() {
                     1.0 + self.earth_hover_t * 0.45
                 } else {
-                    self.earth_hover_t * 0.95
+                    self.earth_hover_t * 0.90
                 };
                 self.anim_phase = (self.anim_phase + dt * motion_rate) % 1000.0;
+                // Invalidate cached Earth geometry so iced_tiny_skia repaints the full 100x100
+                // rect cleanly with zero cardinal stroke residue.
+                self.earth_cache.clear();
                 Task::none()
             }
             Message::TrafficPollTick => {
@@ -1625,6 +1654,8 @@ impl OrbsiApp {
                             self.anim_last_tick = Instant::now();
                         } else {
                             self.earth_hovered = false;
+                            self.earth_hover_t = 0.0;
+                            self.earth_cache.clear();
                             window_win::trim_working_set();
                         }
                     }
@@ -1672,6 +1703,7 @@ impl OrbsiApp {
         self.total_down_bytes = 0;
         self.total_up_bytes = 0;
         self.anim_last_tick = Instant::now();
+        self.earth_cache.clear();
 
         let engine = self.engine.clone();
         let settings = self.settings.clone();
@@ -2701,6 +2733,7 @@ impl OrbsiApp {
         });
 
         let earth_switch = canvas(EarthSwitchCanvas {
+            cache: &self.earth_cache,
             is_dark: pal.is_dark,
             connected,
             connecting,
@@ -3978,7 +4011,9 @@ fn vsync_60fps_stream() -> impl iced::futures::Stream<Item = Message> {
             std::thread::Builder::new()
                 .name("orbsi-vsync".to_string())
                 .spawn(move || {
-                    let min_frame = Duration::from_micros(15_500); // ~60 FPS cap
+                    // 13.5ms floor: solid 60 FPS on 60/120/240Hz without skipping occasional 60Hz frames,
+                    // and exact 1:2 integer cadence (72 FPS, zero judder) on 144Hz monitors.
+                    let min_frame = Duration::from_micros(13_500);
                     let mut last_emit = Instant::now() - min_frame;
                     while !tx.is_closed() {
                         #[cfg(windows)]
@@ -3988,11 +4023,11 @@ fn vsync_60fps_stream() -> impl iced::futures::Stream<Item = Message> {
 
                         let now = Instant::now();
                         let elapsed = now.saturating_duration_since(last_emit);
-                        if !flushed || elapsed < Duration::from_millis(4) {
-                            // Locked desktop or non-DWM fallback: sleep cleanly to 60 FPS
+                        if !flushed || elapsed < Duration::from_micros(1_500) {
+                            // Locked desktop or non-DWM fallback: sleep cleanly to ~60 FPS
                             std::thread::sleep(Duration::from_millis(16));
                         } else if elapsed < min_frame {
-                            // High-refresh monitor (120/165/240Hz): skip intermediate VSyncs to pace 60 FPS
+                            // High-refresh monitor (120/144/165/240Hz): skip intermediate VSyncs cleanly
                             continue;
                         }
                         let emit_at = Instant::now();
