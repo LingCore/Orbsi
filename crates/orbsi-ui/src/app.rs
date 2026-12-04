@@ -2,7 +2,7 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::border::Radius;
 use iced::gradient::Linear;
 use iced::widget::{
-    button, canvas, column, container, image, mouse_area, row, scrollable, stack, text,
+    button, canvas, column, container, image, mouse_area, opaque, row, scrollable, stack, text,
     text_input, tooltip, Space,
 };
 use iced::{
@@ -2969,12 +2969,12 @@ impl OrbsiApp {
             });
 
         if let Some(step) = self.tutorial_step {
-            stack![base, self.view_tutorial_overlay(step, pal)]
+            stack![base, opaque(self.view_tutorial_overlay(step, pal))]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
         } else if self.donate_close_dialog_open {
-            stack![base, self.view_donate_close_dialog(pal)]
+            stack![base, opaque(self.view_donate_close_dialog(pal))]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
@@ -3771,7 +3771,7 @@ impl OrbsiApp {
             })
             .on_press(Message::ExitMiniMode);
 
-            let expand_layer = container(expand_btn)
+            let expand_layer = container(opaque(expand_btn))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .padding(Padding {
@@ -4083,9 +4083,10 @@ impl OrbsiApp {
             ..Default::default()
         });
 
-        // Full 47px-tall hover corridor prevents vertical jitter when moving between gear & pills
+        // Full 47px-tall hover corridor prevents vertical jitter when moving between gear & pills;
+        // `opaque(tools_capsule)` stops clicks/hover on expanded pills from passing through to `drag_area`.
         let title_tools = mouse_area(
-            container(tools_capsule)
+            container(opaque(tools_capsule))
                 .height(Length::Fixed(47.0))
                 .align_y(Vertical::Center),
         )
@@ -6593,10 +6594,12 @@ impl OrbsiApp {
         // so moving the cursor up from `∨` into the menu never drops hover; while closing, omit it
         // so pointer input passes straight through to the underlying pane immediately.
         let interactive_menu: Element<'_, Message> = if self.view_menu_open {
-            mouse_area(clipped_menu)
-                .on_enter(Message::ViewMenuHoverChanged(true))
-                .on_exit(Message::ViewMenuHoverChanged(false))
-                .into()
+            opaque(
+                mouse_area(clipped_menu)
+                    .on_enter(Message::ViewMenuHoverChanged(true))
+                    .on_exit(Message::ViewMenuHoverChanged(false)),
+            )
+            .into()
         } else {
             clipped_menu
         };
@@ -6615,13 +6618,17 @@ impl OrbsiApp {
 
         // Click-away covers ONLY the region above the 48px footer and ONLY while open, so the
         // footer switcher stays interactive and clicks pass through immediately during close glide.
+        // Wrapping `upper_layer` in `opaque(...)` blocks hover, tooltips, wheel & clicks from
+        // penetrating into the node list / hero underneath!
         let upper_layer: Element<'_, Message> = if self.view_menu_open {
             let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
                 .on_press(Message::CloseViewMenu);
-            stack![backdrop, anchored_menu]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+            opaque(
+                stack![backdrop, anchored_menu]
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .into()
         } else {
             anchored_menu.into()
         };
