@@ -2503,10 +2503,14 @@ impl OrbsiApp {
                     self.mode_slider_cache.clear();
                 }
 
-                // 5. Upward ViewMenu rigid-clip slide open (~230ms) & close (~190ms)
-                let view_menu_target = if self.view_menu_open { 1.0 } else { 0.0 };
-                let view_menu_rate = if self.view_menu_open { 22.0 } else { 26.0 };
-                step_exp_toward(&mut self.view_menu_t, view_menu_target, view_menu_rate, dt);
+                // 5. Upward ViewMenu rigid-clip slide (finite linear timeline: 155ms open /
+                // 125ms close; `SlideUpClip` applies ease-out-quad + 2px-aligned steps so there
+                // is zero slow 1px tail-crawl and zero subpixel jitter at the end of opening).
+                if self.view_menu_open && self.view_menu_t < 1.0 {
+                    self.view_menu_t = (self.view_menu_t + dt / 0.155).min(1.0);
+                } else if !self.view_menu_open && self.view_menu_t > 0.0 {
+                    self.view_menu_t = (self.view_menu_t - dt / 0.125).max(0.0);
+                }
 
                 // 6. Settings liquid toggle switch glides (~150ms)
                 let dns_target = if self.settings.override_dns { 1.0 } else { 0.0 };

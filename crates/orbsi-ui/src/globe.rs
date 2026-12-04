@@ -1,6 +1,6 @@
 use iced::mouse;
 use iced::widget::canvas::{
-    self, Action, Cache, Event, Fill, Frame, Geometry, LineCap, LineJoin, Path, Stroke,
+    self, gradient, Action, Cache, Event, Fill, Frame, Geometry, LineCap, LineJoin, Path, Stroke,
 };
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
 use std::f32::consts::{PI, TAU};
@@ -1711,159 +1711,170 @@ impl<Message> canvas::Program<Message> for OrbsiLogoCanvas<'_> {
             let fy = sun_cy - moon_r * 0.74;
 
             if self.is_dark {
-                // Dark theme: pure transparent ground -> luminous cosmic corona + obsidian moon disc
+                // Dark theme: pure transparent ground -> smooth cosmic corona + satin obsidian moon disc
                 let corona_outer = if self.connected {
                     Color::from_rgb8(255, 110, 66)
                 } else {
                     Color::from_rgb8(96, 150, 255)
                 };
                 let corona_mid = if self.connected {
-                    Color::from_rgb8(255, 188, 148)
+                    Color::from_rgb8(255, 196, 156)
                 } else {
-                    Color::from_rgb8(186, 214, 255)
+                    Color::from_rgb8(192, 218, 255)
                 };
 
-                // Soft feathered outer corona bloom (zero hard edge)
-                frame.fill(
-                    &Path::circle(Point::new(sun_cx, sun_cy), s * 0.46),
-                    Fill::from(with_alpha(corona_outer, 0.14)),
-                );
-                frame.fill(
-                    &Path::circle(Point::new(sun_cx, sun_cy), s * 0.415),
-                    Fill::from(with_alpha(corona_outer, 0.24)),
-                );
-                frame.fill(
-                    &Path::circle(Point::new(sun_cx, sun_cy), s * 0.372),
-                    Fill::from(with_alpha(corona_mid, 0.52)),
-                );
+                // Ultra-soft feathered outer corona bloom (8 micro-steps -> Gaussian-like falloff, zero rings)
+                for i in 0..8 {
+                    let frac = i as f32 / 7.0; // 0 = outermost, 1 = inner
+                    let r = s * (0.475 - frac * 0.125);
+                    let a = 0.022 + frac * frac * 0.075;
+                    let col = if frac > 0.65 { corona_mid } else { corona_outer };
+                    frame.fill(&Path::circle(Point::new(sun_cx, sun_cy), r), Fill::from(with_alpha(col, a)));
+                }
 
                 // Luminous solar corona rim hugging the moon disc
                 frame.fill(
-                    &Path::circle(Point::new(sun_cx, sun_cy), moon_r * 1.11),
-                    Fill::from(Color::from_rgba(1.0, 0.99, 0.96, 0.95)),
+                    &Path::circle(Point::new(sun_cx, sun_cy), moon_r * 1.105),
+                    Fill::from(Color::from_rgba(1.0, 0.99, 0.96, 0.94)),
                 );
                 frame.stroke(
-                    &Path::circle(Point::new(cx, cy), moon_r * 1.03),
+                    &Path::circle(Point::new(cx, cy), moon_r * 1.025),
                     Stroke::default()
-                        .with_width((s * 0.045).max(1.2))
-                        .with_color(Color::from_rgba(0.92, 0.96, 1.0, 0.85)),
+                        .with_width((s * 0.040).max(1.1))
+                        .with_color(Color::from_rgba(0.92, 0.96, 1.0, 0.78)),
                 );
 
-                // Deep obsidian moon disc + subtle upper-left velvet sheen
-                frame.fill(
-                    &Path::circle(Point::new(cx, cy), moon_r),
-                    Fill::from(Color::from_rgb8(7, 9, 14)),
-                );
-                frame.fill(
-                    &Path::circle(
-                        Point::new(cx - moon_r * 0.16, cy - moon_r * 0.14),
-                        moon_r * 0.68,
-                    ),
-                    Fill::from(Color::from_rgba(0.14, 0.17, 0.24, 0.45)),
-                );
+                // Smooth satin obsidian moon disc (true linear spherical gradient — zero hard inner highlight)
+                let moon_grad = gradient::Linear::new(
+                    Point::new(cx - moon_r * 0.95, cy - moon_r * 0.95),
+                    Point::new(cx + moon_r * 0.95, cy + moon_r * 0.95),
+                )
+                .add_stop(0.0, Color::from_rgb8(34, 40, 54))
+                .add_stop(0.38, Color::from_rgb8(16, 19, 28))
+                .add_stop(0.76, Color::from_rgb8(9, 11, 17))
+                .add_stop(1.0, Color::from_rgb8(5, 7, 11));
+                frame.fill(&Path::circle(Point::new(cx, cy), moon_r), moon_grad);
 
                 // 2-o'clock diamond-ring bloom & tilted 4-point star flare
-                frame.fill(
-                    &Path::circle(Point::new(fx, fy), s * 0.145),
-                    Fill::from(with_alpha(corona_mid, 0.45)),
-                );
+                for i in 0..5 {
+                    let frac = i as f32 / 4.0;
+                    let r = s * (0.18 - frac * 0.10);
+                    let a = 0.06 + frac * frac * 0.16;
+                    frame.fill(
+                        &Path::circle(Point::new(fx, fy), r),
+                        Fill::from(with_alpha(corona_mid, a)),
+                    );
+                }
                 draw_eclipse_flare(
                     frame,
                     fx,
                     fy,
-                    s * 0.215,
-                    s * 0.042,
+                    s * 0.21,
+                    s * 0.038,
                     -0.24,
-                    Color::from_rgba(0.86, 0.93, 1.0, 0.72),
+                    Color::from_rgba(0.88, 0.94, 1.0, 0.70),
                 );
                 draw_eclipse_flare(
                     frame,
                     fx,
                     fy,
                     s * 0.145,
-                    s * 0.028,
+                    s * 0.024,
                     -0.24,
                     Color::WHITE,
                 );
                 frame.fill(
-                    &Path::circle(Point::new(fx, fy), s * 0.056),
+                    &Path::circle(Point::new(fx, fy), s * 0.050),
                     Fill::from(Color::WHITE),
                 );
             } else {
-                // Light theme: pure transparent ground -> rich Klein-Cobalt spectral corona +
-                // deep midnight-indigo moon disc + crisp cobalt-ringed diamond flare (100% legible on white!)
-                let cobalt = Color::from_rgb8(37, 99, 235);
-                let cobalt_deep = Color::from_rgb8(29, 78, 216);
-                let sky = Color::from_rgb8(56, 189, 248);
+                // Light theme: refined warm solar-amber / champagne-gold corona (natural solar eclipse
+                // radiance on white — soft feathered glow, satin obsidian disc, crisp starlight flare).
+                let gold_outer = Color::from_rgb8(245, 158, 11); // warm solar amber
+                let gold_warm = Color::from_rgb8(251, 191, 36);  // radiant champagne gold
+                let amber_rim = Color::from_rgb8(217, 119, 6);   // burnished amber contrast rim
 
-                // Soft feathered atmospheric cobalt corona (fades gracefully into white, zero square box)
-                frame.fill(
-                    &Path::circle(Point::new(sun_cx, sun_cy), s * 0.46),
-                    Fill::from(with_alpha(cobalt, if self.connected { 0.14 } else { 0.10 })),
-                );
-                frame.fill(
-                    &Path::circle(Point::new(sun_cx, sun_cy), s * 0.412),
-                    Fill::from(with_alpha(cobalt, if self.connected { 0.24 } else { 0.18 })),
-                );
+                // Ultra-soft feathered golden corona bloom (9 micro-steps -> seamless fade into white)
+                let boost = if self.connected { 1.18 } else { 1.0 };
+                for i in 0..9 {
+                    let frac = i as f32 / 8.0;
+                    let r = s * (0.475 - frac * 0.13);
+                    let a = ((0.016 + frac * frac * 0.088) * boost).min(0.18);
+                    let col = if frac < 0.45 { gold_warm } else { gold_outer };
+                    frame.fill(
+                        &Path::circle(Point::new(sun_cx, sun_cy), r),
+                        Fill::from(with_alpha(col, a)),
+                    );
+                }
 
-                // High-contrast vibrant cobalt-to-sky crescent solar corona behind the dark disc
+                // Radiant warm-white-to-solar-gold crescent corona behind the dark disc
+                let corona_grad = gradient::Linear::new(
+                    Point::new(fx, fy),
+                    Point::new(cx - moon_r, cy + moon_r),
+                )
+                .add_stop(0.0, Color::from_rgb8(255, 250, 232))
+                .add_stop(0.32, Color::from_rgb8(252, 206, 84))
+                .add_stop(0.72, gold_outer)
+                .add_stop(1.0, with_alpha(amber_rim, 0.85));
                 frame.fill(
-                    &Path::circle(Point::new(sun_cx, sun_cy), moon_r * 1.155),
-                    Fill::from(cobalt),
+                    &Path::circle(Point::new(sun_cx, sun_cy), moon_r * 1.135),
+                    corona_grad,
                 );
+                // Subtle warm-gold contour hugging the lower-left edge so the full ring reads cleanly
                 frame.stroke(
-                    &Path::circle(Point::new(sun_cx, sun_cy), moon_r * 1.08),
+                    &Path::circle(Point::new(cx, cy), moon_r * 1.035),
                     Stroke::default()
-                        .with_width((s * 0.045).max(1.2))
-                        .with_color(with_alpha(sky, 0.88)),
-                );
-                // Crisp cobalt halo contour encircling the entire disc so bottom-left rim stays defined on white
-                frame.stroke(
-                    &Path::circle(Point::new(cx, cy), moon_r * 1.045),
-                    Stroke::default()
-                        .with_width((s * 0.042).max(1.2))
-                        .with_color(with_alpha(cobalt_deep, 0.82)),
+                        .with_width((s * 0.036).max(1.0))
+                        .with_color(with_alpha(amber_rim, 0.46)),
                 );
 
-                // Midnight-indigo occulting moon disc + subtle navy highlight
-                frame.fill(
-                    &Path::circle(Point::new(cx, cy), moon_r),
-                    Fill::from(Color::from_rgb8(15, 23, 42)),
-                );
-                frame.fill(
-                    &Path::circle(
-                        Point::new(cx - moon_r * 0.16, cy - moon_r * 0.16),
-                        moon_r * 0.64,
-                    ),
-                    Fill::from(Color::from_rgba(0.18, 0.27, 0.48, 0.42)),
-                );
+                // Smooth satin obsidian moon disc (true linear spherical gradient — zero hard inner highlight)
+                let moon_grad = gradient::Linear::new(
+                    Point::new(cx - moon_r * 0.95, cy - moon_r * 0.95),
+                    Point::new(cx + moon_r * 0.95, cy + moon_r * 0.95),
+                )
+                .add_stop(0.0, Color::from_rgb8(48, 54, 68))
+                .add_stop(0.38, Color::from_rgb8(23, 27, 38))
+                .add_stop(0.78, Color::from_rgb8(12, 15, 22))
+                .add_stop(1.0, Color::from_rgb8(7, 9, 14));
+                frame.fill(&Path::circle(Point::new(cx, cy), moon_r), moon_grad);
 
-                // 2-o'clock diamond-ring flare: crisp cobalt outer star blades + pure white diamond center
-                frame.fill(
-                    &Path::circle(Point::new(fx, fy), s * 0.135),
-                    Fill::from(with_alpha(cobalt, 0.32)),
-                );
+                // 2-o'clock diamond-ring flare: soft golden bloom + delicate gold/white 4-point star
+                for i in 0..5 {
+                    let frac = i as f32 / 4.0;
+                    let r = s * (0.185 - frac * 0.105);
+                    let a = 0.05 + frac * frac * 0.18;
+                    frame.fill(
+                        &Path::circle(Point::new(fx, fy), r),
+                        Fill::from(with_alpha(gold_outer, a)),
+                    );
+                }
                 draw_eclipse_flare(
                     frame,
                     fx,
                     fy,
-                    s * 0.215,
-                    s * 0.046,
+                    s * 0.205,
+                    s * 0.034,
                     -0.24,
-                    cobalt_deep,
+                    with_alpha(amber_rim, 0.72),
                 );
                 draw_eclipse_flare(
                     frame,
                     fx,
                     fy,
                     s * 0.155,
-                    s * 0.030,
+                    s * 0.025,
                     -0.24,
-                    sky,
+                    gold_warm,
                 );
-                frame.fill(
-                    &Path::circle(Point::new(fx, fy), s * 0.064),
-                    Fill::from(cobalt),
+                draw_eclipse_flare(
+                    frame,
+                    fx,
+                    fy,
+                    s * 0.115,
+                    s * 0.018,
+                    -0.24,
+                    Color::WHITE,
                 );
                 frame.fill(
                     &Path::circle(Point::new(fx, fy), s * 0.044),
