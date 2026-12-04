@@ -3,7 +3,7 @@ use iced::border::Radius;
 use iced::gradient::Linear;
 use iced::widget::{
     button, canvas, column, container, image, mouse_area, row, scrollable, stack, text,
-    text_input, Space,
+    text_input, tooltip, Space,
 };
 use iced::{
     event, keyboard, mouse, window, Background, Border, Color, Element, Gradient, Length, Padding,
@@ -4250,6 +4250,27 @@ impl OrbsiApp {
         let down_col = if connected { pal.success } else { pal.text_muted };
         let up_col = if connected { pal.accent } else { pal.text_muted };
 
+        let hero_title_el: Element<'_, Message> = {
+            let label = container(
+                text(node_title.clone())
+                    .font(FONT_SEMIBOLD)
+                    .size(16)
+                    .color(pal.text_primary)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .clip(true);
+            if let Some(full) = active_node.map(|n| n.name.as_str()) {
+                if full != node_title {
+                    node_name_tooltip(label, full.to_string(), pal)
+                } else {
+                    label.into()
+                }
+            } else {
+                label.into()
+            }
+        };
+
         let left_stack = container(
             column![
                 // Line 1: Status dot + Node Title (16px even SemiBold, strictly clipped inside left_stack)
@@ -4262,15 +4283,7 @@ impl OrbsiApp {
                         },
                         ..Default::default()
                     }),
-                    container(
-                        text(node_title)
-                            .font(FONT_SEMIBOLD)
-                            .size(16)
-                            .color(pal.text_primary)
-                            .wrapping(text::Wrapping::None),
-                    )
-                    .width(Length::Fill)
-                    .clip(true),
+                    hero_title_el,
                 ]
                 .spacing(6)
                 .align_y(Vertical::Center),
@@ -4820,15 +4833,15 @@ impl OrbsiApp {
                     let geo_badge = container(
                         text(geo_code)
                             .font(FONT_SEMIBOLD)
-                            .size(12)
+                            .size(11)
                             .color(if active {
                                 pal.geo_active_text
                             } else {
                                 pal.geo_text
                             }),
                     )
-                    .width(30)
-                    .height(20)
+                    .width(28)
+                    .height(19)
                     .align_x(iced::alignment::Horizontal::Center)
                     .align_y(Vertical::Center)
                     .style(move |_| container::Style {
@@ -4847,10 +4860,11 @@ impl OrbsiApp {
                     let proto_badge = container(
                         text(node.protocol.as_str())
                             .font(FONT_REGULAR)
-                            .size(12)
+                            .size(10.5)
+                            .line_height(text::LineHeight::Relative(1.4))
                             .color(pal.text_muted),
                     )
-                    .padding([1, 6])
+                    .padding([1, 5])
                     .style(move |_| container::Style {
                         background: Some(Background::Color(pal.pill_bg)),
                         border: Border {
@@ -4860,15 +4874,20 @@ impl OrbsiApp {
                         ..Default::default()
                     });
 
+                    let display_name = truncate_visual(&node.name, 30);
+                    let is_truncated = display_name != node.name;
+                    let full_name_for_tip = is_truncated.then(|| node.name.clone());
+
                     let row_inner = row![
                         accent_bar,
                         Space::new().width(9),
                         geo_badge,
                         Space::new().width(8),
                         container(
-                            text(truncate_visual(&node.name, 26))
+                            text(display_name)
                                 .font(if active { FONT_SEMIBOLD } else { FONT_REGULAR })
-                                .size(14)
+                                .size(12.5)
+                                .line_height(text::LineHeight::Relative(1.4))
                                 .color(if active {
                                     pal.text_primary
                                 } else {
@@ -4902,7 +4921,13 @@ impl OrbsiApp {
                         .style(move |_, status| node_row_style(pal, active, status))
                         .on_press(Message::SelectNode(name_owned));
 
-                    rows_col = rows_col.push(row_btn);
+                    let row_el: Element<'_, Message> = if let Some(full) = full_name_for_tip {
+                        node_name_tooltip(row_btn, full, pal)
+                    } else {
+                        row_btn.into()
+                    };
+
+                    rows_col = rows_col.push(row_el);
                     if idx + 1 < visible_len {
                         rows_col = rows_col.push(hairline(pal.border_subtle));
                     }
@@ -7181,6 +7206,47 @@ fn mode_to_pill_pos(mode: ProxyMode) -> f32 {
 
 /// Critically-damped exponential approach (`0.004` settle snap so finite animations drop to 0% CPU).
 /// Returns `true` if `val` changed during this frame.
+fn node_name_tooltip<'a>(
+    content: impl Into<Element<'a, Message>>,
+    full_name: String,
+    pal: OrbsiPalette,
+) -> Element<'a, Message> {
+    let tip_bg = if pal.is_dark {
+        Color::from_rgb8(26, 31, 42)
+    } else {
+        Color::WHITE
+    };
+    let tip_border = if pal.is_dark {
+        Color::from_rgb8(64, 74, 94)
+    } else {
+        Color::from_rgb8(206, 214, 228)
+    };
+    let tip_card = container(
+        text(full_name)
+            .font(FONT_REGULAR)
+            .size(12)
+            .line_height(text::LineHeight::Relative(1.45))
+            .color(pal.text_primary)
+            .wrapping(text::Wrapping::WordOrGlyph),
+    )
+    .max_width(332.0)
+    .padding([5, 9])
+    .style(move |_| container::Style {
+        background: Some(Background::Color(tip_bg)),
+        border: Border {
+            width: 1.0,
+            color: tip_border,
+            radius: Radius::from(7.0),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    });
+    tooltip(content, tip_card, tooltip::Position::Top)
+        .gap(4.0)
+        .padding(8.0)
+        .into()
+}
+
 fn step_exp_toward(val: &mut f32, target: f32, rate: f32, dt: f32) -> bool {
     if (target - *val).abs() == 0.0 {
         return false;
