@@ -380,6 +380,115 @@ fn is_windows_10_or_older() -> bool {
 }
 
 #[cfg(windows)]
+pub fn get_window_rect(hwnd_raw: isize) -> Option<(i32, i32, i32, i32)> {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return None;
+        }
+        // Reject Windows minimized sentinel coords (~ -32000, -32000)
+        if rc.left < -10_000 && rc.top < -10_000 {
+            return None;
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        Some((rc.left, rc.top, w, h))
+    }
+}
+
+#[cfg(windows)]
+pub fn set_window_topmost(hwnd_raw: isize, topmost: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE};
+    let hwnd = HWND(hwnd_raw as *mut _);
+    let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(insert_after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(windows)]
+pub fn move_window_clamped(hwnd_raw: isize, x: i32, y: i32, target_w: i32, target_h: i32) {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    let m = unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        metrics_from_hmonitor(hmon)
+    }
+    .or_else(|| query_window_monitor_metrics(hwnd_raw))
+    .unwrap_or_else(query_primary_monitor_metrics);
+
+    let max_x = m.work_left + (m.work_w - target_w).max(0);
+    let max_y = m.work_top + (m.work_h - target_h).max(0);
+    let cx = x.clamp(m.work_left, max_x);
+    let cy = y.clamp(m.work_top, max_y);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            cx,
+            cy,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Reads cumulative (in_bytes, out_bytes) across operational physical Ethernet/Wi-Fi adapters
+/// via `GetIfTable2`, excluding loopback, tunnel, and filter drivers to avoid double counting.
+#[cfg(windows)]
+pub fn read_system_nic_totals() -> Option<(u64, u64)> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
+    unsafe {
+        let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table_ptr).is_err() || table_ptr.is_null() {
+            return None;
+        }
+        let num = (*table_ptr).NumEntries as usize;
+        let rows = std::slice::from_raw_parts((*table_ptr).Table.as_ptr() as *const MIB_IF_ROW2, num);
+        let mut rx_total: u64 = 0;
+        let mut tx_total: u64 = 0;
+        for row in rows {
+            if row.OperStatus != IfOperStatusUp {
+                continue;
+            }
+            // MIB_IF_TYPE_ETHERNET_CSMACD = 6, IF_TYPE_IEEE80211 = 71
+            if row.Type != 6 && row.Type != 71 {
+                continue;
+            }
+            let flags = row.InterfaceAndOperStatusFlags._bitfield;
+            let is_hardware = (flags & 0x01) != 0;
+            let is_filter = (flags & 0x02) != 0;
+            if !is_hardware || is_filter {
+                continue;
+            }
+            rx_total = rx_total.saturating_add(row.InOctets);
+            tx_total = tx_total.saturating_add(row.OutOctets);
+        }
+        FreeMibTable(table_ptr as *const _);
+        Some((rx_total, tx_total))
+    }
+}
+
+#[cfg(windows)]
 pub fn hide_window(hwnd_raw: isize) {
     let hwnd = HWND(hwnd_raw as *mut _);
     unsafe {

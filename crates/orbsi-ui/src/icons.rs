@@ -13,10 +13,12 @@ use tiny_skia::{Color as SkColor, FillRule, Paint, Path, PathBuilder, Pixmap, Tr
 /// and `fill` (primary / active / selected) weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PhosphorIcon {
-    // Titlebar & window controls (duotone trio)
+    // Titlebar & mini-strip controls
     QuestionDuotone,
-    MinusDuotone,
-    XDuotone,
+    PictureInPictureDuotone,
+    ArrowsOutSimpleFill,
+    MinusRegular,
+    XRegular,
 
     // Navigation & feedback
     ArrowLeftDuotone,
@@ -65,11 +67,17 @@ impl PhosphorIcon {
             Self::QuestionDuotone => {
                 include_str!("../../../assets/icons/phosphor/duotone/question-duotone.svg")
             }
-            Self::MinusDuotone => {
-                include_str!("../../../assets/icons/phosphor/duotone/minus-duotone.svg")
+            Self::PictureInPictureDuotone => {
+                include_str!("../../../assets/icons/phosphor/duotone/picture-in-picture-duotone.svg")
             }
-            Self::XDuotone => {
-                include_str!("../../../assets/icons/phosphor/duotone/x-duotone.svg")
+            Self::ArrowsOutSimpleFill => {
+                include_str!("../../../assets/icons/phosphor/fill/arrows-out-simple-fill.svg")
+            }
+            Self::MinusRegular => {
+                include_str!("../../../assets/icons/phosphor/regular/minus.svg")
+            }
+            Self::XRegular => {
+                include_str!("../../../assets/icons/phosphor/regular/x.svg")
             }
             Self::ArrowLeftDuotone => {
                 include_str!("../../../assets/icons/phosphor/duotone/arrow-left-duotone.svg")
@@ -698,8 +706,10 @@ mod tests {
 
     const ALL_ICONS: &[PhosphorIcon] = &[
         PhosphorIcon::QuestionDuotone,
-        PhosphorIcon::MinusDuotone,
-        PhosphorIcon::XDuotone,
+        PhosphorIcon::PictureInPictureDuotone,
+        PhosphorIcon::ArrowsOutSimpleFill,
+        PhosphorIcon::MinusRegular,
+        PhosphorIcon::XRegular,
         PhosphorIcon::ArrowLeftDuotone,
         PhosphorIcon::ArrowDownFill,
         PhosphorIcon::ArrowUpFill,

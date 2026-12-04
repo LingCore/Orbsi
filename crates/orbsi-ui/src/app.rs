@@ -40,7 +40,9 @@ use crate::theme::OrbsiPalette;
 use crate::tray::{take_tray_receiver, OrbsiTray, TrayCommand};
 #[cfg(not(windows))]
 use crate::window_plan::MonitorMetrics;
-use crate::window_plan::{plan_for_monitor, DisplayPlan, DESIGN_HEIGHT, DESIGN_WIDTH};
+use crate::window_plan::{
+    plan_for_monitor, DisplayPlan, DESIGN_HEIGHT, DESIGN_WIDTH, MINI_HEIGHT, MINI_WIDTH,
+};
 #[cfg(windows)]
 use crate::window_win;
 
@@ -68,6 +70,10 @@ pub enum Message {
     WindowMoved,
     MonitorRefitTick,
     ApplyWindowResize,
+    EnterMiniMode,
+    ExitMiniMode,
+    PositionWindowAfterMorph(i32, i32, i32, i32),
+    MiniSpeedPollTick,
     DragWindow,
     MinimizeWindow,
     CloseRequested,
@@ -162,6 +168,15 @@ pub struct OrbsiApp {
     total_up_bytes: u64,
     speed_history: VecDeque<u64>,
 
+    mini_mode: bool,
+    saved_main_pos: Option<(i32, i32)>,
+    saved_mini_pos: Option<(i32, i32)>,
+    nic_last_sample: Option<(u64, u64, Instant)>,
+    mini_down_bps: u64,
+    mini_up_bps: u64,
+    mini_history: VecDeque<u64>,
+    mini_spark_cache: canvas::Cache,
+
     anim_phase: f32,
     anim_last_tick: Instant,
     earth_hovered: bool,
@@ -252,7 +267,15 @@ impl OrbsiApp {
             speed_up_bps: 0,
             total_down_bytes: 0,
             total_up_bytes: 0,
-            speed_history: history,
+            speed_history: history.clone(),
+            mini_mode: false,
+            saved_main_pos: None,
+            saved_mini_pos: None,
+            nic_last_sample: None,
+            mini_down_bps: 0,
+            mini_up_bps: 0,
+            mini_history: history,
+            mini_spark_cache: canvas::Cache::new(),
             anim_phase: 0.0,
             anim_last_tick: Instant::now(),
             earth_hovered: false,
@@ -337,6 +360,15 @@ impl OrbsiApp {
         self.sparkline_cache.clear();
         self.donut_cache.clear();
         self.tutorial_cache.clear();
+        self.mini_spark_cache.clear();
+    }
+
+    fn target_design_size(&self) -> Size {
+        if self.mini_mode {
+            Size::new(MINI_WIDTH, MINI_HEIGHT)
+        } else {
+            Size::new(DESIGN_WIDTH, DESIGN_HEIGHT)
+        }
     }
 
     fn apply_win11_theme_frame(&self) {
@@ -381,13 +413,15 @@ impl OrbsiApp {
             }
         }
 
+        let target_logical = self.target_design_size();
+        let target_phys_w = (target_logical.width * next.effective_scale()).round() as u32;
+        let target_phys_h = (target_logical.height * next.effective_scale()).round() as u32;
+
         #[cfg(windows)]
         let size_mismatch = self
             .hwnd
             .and_then(window_win::window_client_physical_size)
-            .map(|(w, h)| {
-                w.abs_diff(next.target_phys_w) > 2 || h.abs_diff(next.target_phys_h) > 2
-            })
+            .map(|(w, h)| w.abs_diff(target_phys_w) > 2 || h.abs_diff(target_phys_h) > 2)
             .unwrap_or(false);
         #[cfg(not(windows))]
         let size_mismatch = false;
@@ -405,7 +439,7 @@ impl OrbsiApp {
                     );
                 }
                 if let Some(id) = self.window_id {
-                    return window::resize(id, Size::new(DESIGN_WIDTH, DESIGN_HEIGHT));
+                    return window::resize(id, target_logical);
                 }
             }
         }
@@ -432,7 +466,24 @@ impl OrbsiApp {
         }
 
         // Keyboard shortcuts (non-capturing fn pointers, only when not captured by text_input!)
-        if self.tutorial_step.is_some() {
+        if self.mini_mode {
+            subs.push(event::listen_with(|ev, status, _| {
+                if status != event::Status::Ignored {
+                    return None;
+                }
+                let event::Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) = ev else {
+                    return None;
+                };
+                use keyboard::key::Named;
+                match key {
+                    keyboard::Key::Named(Named::Escape) | keyboard::Key::Named(Named::F7) => {
+                        Some(Message::ExitMiniMode)
+                    }
+                    keyboard::Key::Named(Named::F4) => Some(Message::ToggleThemeQuick),
+                    _ => None,
+                }
+            }));
+        } else if self.tutorial_step.is_some() {
             subs.push(event::listen_with(|ev, status, _| {
                 if status != event::Status::Ignored {
                     return None;
@@ -467,6 +518,7 @@ impl OrbsiApp {
                     keyboard::Key::Named(Named::F4) => Some(Message::ToggleThemeQuick),
                     keyboard::Key::Named(Named::F5) => Some(Message::CycleMode),
                     keyboard::Key::Named(Named::F6) => Some(Message::CycleUiScale),
+                    keyboard::Key::Named(Named::F7) => Some(Message::EnterMiniMode),
                     keyboard::Key::Named(Named::ArrowDown) => Some(Message::StepNode(1)),
                     keyboard::Key::Named(Named::ArrowUp) => Some(Message::StepNode(-1)),
                     _ => None,
@@ -479,9 +531,9 @@ impl OrbsiApp {
         subs.push(Subscription::run(tray_event_stream));
 
         // Display-VSync 60 FPS animation subscription (Windows DwmFlush kernel VSync, capped to 60Hz):
-        // Subscribed ONLY while connected/connecting, hovering/easing the Earth, or on Tutorial Step 2;
-        // completely dropped at rest -> 0.0% idle CPU & 0 redundant frames!
-        if self.window_focused
+        // Disabled in Mini mode and dropped at rest -> 0.0% idle CPU & 0 redundant frames!
+        if !self.mini_mode
+            && self.window_focused
             && (self.is_connected()
                 || self.is_connecting()
                 || self.earth_hovered
@@ -491,9 +543,12 @@ impl OrbsiApp {
             subs.push(Subscription::run(vsync_60fps_stream));
         }
 
-        // Live Mihomo /traffic polling ONLY while connected
+        // Live Mihomo /traffic polling while connected
         if self.is_connected() {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::TrafficPollTick));
+        } else if self.mini_mode {
+            // In Mini speed strip while TUN is off, sample real Windows NIC throughput once per second
+            subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::MiniSpeedPollTick));
         }
 
         Subscription::batch(subs)
@@ -566,7 +621,139 @@ impl OrbsiApp {
             }
             Message::ApplyWindowResize => {
                 if let Some(id) = self.window_id {
-                    return window::resize(id, Size::new(DESIGN_WIDTH, DESIGN_HEIGHT));
+                    return window::resize(id, self.target_design_size());
+                }
+                Task::none()
+            }
+            Message::EnterMiniMode => {
+                if self.mini_mode {
+                    return Task::none();
+                }
+                let eff = self.display_plan.effective_scale();
+                let mini_w = (MINI_WIDTH * eff).round() as i32;
+                let mini_h = (MINI_HEIGHT * eff).round() as i32;
+
+                #[cfg(windows)]
+                let target_pos = if let Some(h) = self.hwnd {
+                    if let Some((mx, my, mw, _mh)) = window_win::get_window_rect(h) {
+                        self.saved_main_pos = Some((mx, my));
+                        self.saved_mini_pos.unwrap_or((mx + mw - mini_w, my))
+                    } else {
+                        self.saved_mini_pos.unwrap_or((40, 40))
+                    }
+                } else {
+                    self.saved_mini_pos.unwrap_or((40, 40))
+                };
+                #[cfg(not(windows))]
+                let target_pos = (40, 40);
+
+                self.mini_mode = true;
+                self.tutorial_step = None;
+                self.earth_hovered = false;
+                self.earth_hover_t = 0.0;
+                self.mini_spark_cache.clear();
+
+                // Seed system NIC byte baseline immediately when disconnected so first 1s delta is exact
+                #[cfg(windows)]
+                if !self.is_connected() {
+                    if let Some((rx, tx)) = window_win::read_system_nic_totals() {
+                        self.nic_last_sample = Some((rx, tx, Instant::now()));
+                    }
+                }
+
+                #[cfg(windows)]
+                if let Some(h) = self.hwnd {
+                    window_win::set_window_topmost(h, true);
+                }
+
+                let mut tasks = Vec::new();
+                if let Some(id) = self.window_id {
+                    tasks.push(window::resize(id, Size::new(MINI_WIDTH, MINI_HEIGHT)));
+                }
+                tasks.push(Task::perform(
+                    async {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    },
+                    move |_| Message::PositionWindowAfterMorph(target_pos.0, target_pos.1, mini_w, mini_h),
+                ));
+                Task::batch(tasks)
+            }
+            Message::ExitMiniMode => {
+                if !self.mini_mode {
+                    return Task::none();
+                }
+                let eff = self.display_plan.effective_scale();
+                let main_w = (DESIGN_WIDTH * eff).round() as i32;
+                let main_h = (DESIGN_HEIGHT * eff).round() as i32;
+
+                #[cfg(windows)]
+                let target_pos = if let Some(h) = self.hwnd {
+                    if let Some((x, y, w, _h)) = window_win::get_window_rect(h) {
+                        self.saved_mini_pos = Some((x, y));
+                        self.saved_main_pos.unwrap_or((x + w - main_w, y))
+                    } else {
+                        self.saved_main_pos.unwrap_or((100, 100))
+                    }
+                } else {
+                    self.saved_main_pos.unwrap_or((100, 100))
+                };
+                #[cfg(not(windows))]
+                let target_pos = (100, 100);
+
+                self.mini_mode = false;
+                self.nic_last_sample = None;
+                self.mini_down_bps = 0;
+                self.mini_up_bps = 0;
+                self.clear_hero_caches();
+
+                #[cfg(windows)]
+                if let Some(h) = self.hwnd {
+                    window_win::set_window_topmost(h, false);
+                }
+
+                let mut tasks = Vec::new();
+                if let Some(id) = self.window_id {
+                    tasks.push(window::resize(id, Size::new(DESIGN_WIDTH, DESIGN_HEIGHT)));
+                }
+                tasks.push(Task::perform(
+                    async {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    },
+                    move |_| Message::PositionWindowAfterMorph(target_pos.0, target_pos.1, main_w, main_h),
+                ));
+                Task::batch(tasks)
+            }
+            Message::PositionWindowAfterMorph(x, y, w, h) => {
+                #[cfg(windows)]
+                if let Some(hwnd) = self.hwnd {
+                    window_win::move_window_clamped(hwnd, x, y, w, h);
+                }
+                #[cfg(not(windows))]
+                let _ = (x, y, w, h);
+                Task::none()
+            }
+            Message::MiniSpeedPollTick => {
+                if !self.mini_mode || self.is_connected() {
+                    return Task::none();
+                }
+                #[cfg(windows)]
+                if let Some((rx, tx)) = window_win::read_system_nic_totals() {
+                    let now = Instant::now();
+                    if let Some((prev_rx, prev_tx, prev_at)) = self.nic_last_sample {
+                        let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+                        if dt >= 0.2 {
+                            self.mini_down_bps =
+                                ((rx.saturating_sub(prev_rx)) as f64 / dt).round() as u64;
+                            self.mini_up_bps =
+                                ((tx.saturating_sub(prev_tx)) as f64 / dt).round() as u64;
+                            if self.mini_history.len() >= 24 {
+                                self.mini_history.pop_front();
+                            }
+                            self.mini_history.push_back(self.mini_down_bps);
+                            self.mini_spark_cache.clear();
+                        }
+                    }
+                    self.nic_last_sample = Some((rx, tx, now));
                 }
                 Task::none()
             }
@@ -1206,6 +1393,7 @@ impl OrbsiApp {
                     self.speed_history.push_back(sample.down_bytes_per_sec);
                     self.sparkline_cache.clear();
                     self.donut_cache.clear();
+                    self.mini_spark_cache.clear();
                 } else if !alive {
                     self.traffic_miss_count += 1;
                     if self.traffic_miss_count >= 2 {
@@ -1360,6 +1548,10 @@ impl OrbsiApp {
 
     pub fn view(&self) -> Element<'_, Message> {
         let pal = OrbsiPalette::for_mode(self.settings.theme);
+
+        if self.mini_mode {
+            return self.view_mini_strip(pal);
+        }
 
         let body: Element<'_, Message> = match self.pane {
             ActivePane::Nodes => self.view_nodes_pane(pal),
@@ -1602,6 +1794,167 @@ impl OrbsiApp {
             .into()
     }
 
+    /// 276x38 Tokline-style floating always-on-top network speed strip.
+    /// Entire left/speed area drags smoothly; right button expands back to the main window.
+    fn view_mini_strip(&self, pal: OrbsiPalette) -> Element<'_, Message> {
+        let eff = self.display_plan.effective_scale();
+        let connected = self.is_connected();
+        let (down_bps, up_bps, samples): (u64, u64, Vec<u64>) = if connected {
+            (
+                self.speed_down_bps,
+                self.speed_up_bps,
+                self.speed_history.iter().copied().collect(),
+            )
+        } else {
+            (
+                self.mini_down_bps,
+                self.mini_up_bps,
+                self.mini_history.iter().copied().collect(),
+            )
+        };
+
+        let dot_col = if connected {
+            pal.success
+        } else if self.is_connecting() {
+            pal.accent
+        } else if down_bps > 0 || up_bps > 0 {
+            pal.accent
+        } else {
+            pal.text_muted
+        };
+        let spark_active = connected || down_bps > 0 || up_bps > 0;
+        let down_col = if connected {
+            pal.success
+        } else if down_bps > 0 {
+            pal.text_primary
+        } else {
+            pal.text_muted
+        };
+        let up_col = if connected {
+            pal.accent
+        } else if up_bps > 0 {
+            pal.text_secondary
+        } else {
+            pal.text_muted
+        };
+
+        let down_spd = format_speed(down_bps);
+        let up_spd = format_speed(up_bps);
+
+        let drag_strip = mouse_area(
+            row![
+                container(Space::new().width(7).height(7)).style(move |_| container::Style {
+                    background: Some(Background::Color(dot_col)),
+                    border: Border {
+                        radius: Radius::from(99.0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                canvas(SparklineCanvas {
+                    cache: &self.mini_spark_cache,
+                    samples,
+                    connected: spark_active,
+                    accent: if connected { pal.success } else { pal.accent },
+                    muted: pal.text_muted,
+                })
+                .width(26)
+                .height(14),
+                container(Space::new().width(1.0).height(16.0)).style(move |_| container::Style {
+                    background: Some(Background::Color(pal.border_subtle)),
+                    ..Default::default()
+                }),
+                container(
+                    row![
+                        phosphor(PhosphorIcon::ArrowDownFill, 12.0, eff, down_col),
+                        text(down_spd)
+                            .font(FONT_SEMIBOLD)
+                            .size(12)
+                            .color(down_col)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(3)
+                    .align_y(Vertical::Center),
+                )
+                .width(Length::Fixed(82.0))
+                .align_y(Vertical::Center),
+                container(
+                    row![
+                        phosphor(PhosphorIcon::ArrowUpFill, 12.0, eff, up_col),
+                        text(up_spd)
+                            .font(FONT_SEMIBOLD)
+                            .size(12)
+                            .color(up_col)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(3)
+                    .align_y(Vertical::Center),
+                )
+                .width(Length::Fixed(82.0))
+                .align_y(Vertical::Center),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center)
+            .padding(Padding {
+                top: 0.0,
+                right: 4.0,
+                bottom: 0.0,
+                left: 10.0,
+            })
+            .height(Length::Fill)
+            .width(Length::Fill),
+        )
+        .on_press(Message::DragWindow);
+
+        let expand_btn = button(
+            container(phosphor(
+                PhosphorIcon::ArrowsOutSimpleFill,
+                13.0,
+                eff,
+                pal.text_secondary,
+            ))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(Vertical::Center),
+        )
+        .width(26)
+        .height(26)
+        .padding(0)
+        .style(move |_, status| flat_icon_btn_style(pal, status, false))
+        .on_press(Message::ExitMiniMode);
+
+        container(
+            row![
+                drag_strip,
+                container(Space::new().width(1.0).height(16.0)).style(move |_| container::Style {
+                    background: Some(Background::Color(pal.border_subtle)),
+                    ..Default::default()
+                }),
+                container(expand_btn)
+                    .padding([0, 5])
+                    .height(Length::Fill)
+                    .align_y(Vertical::Center),
+            ]
+            .align_y(Vertical::Center)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(pal.window_bg)),
+            text_color: Some(pal.text_primary),
+            border: Border {
+                width: 1.0,
+                color: pal.border,
+                radius: Radius::from(0.0),
+            },
+            ..Default::default()
+        })
+        .into()
+    }
+
     /// 36px frameless custom titlebar (symmetric with 36px footer).
     fn view_titlebar(&self, pal: OrbsiPalette) -> Element<'_, Message> {
         let drag_area = mouse_area(
@@ -1657,10 +2010,10 @@ impl OrbsiApp {
         .style(move |_, status| flat_icon_btn_style(pal, status, false))
         .on_press(Message::OpenTutorial);
 
-        let min_btn = button(
+        let mini_btn = button(
             container(phosphor(
-                PhosphorIcon::MinusDuotone,
-                14.0,
+                PhosphorIcon::PictureInPictureDuotone,
+                15.0,
                 eff,
                 pal.text_secondary,
             ))
@@ -1669,7 +2022,25 @@ impl OrbsiApp {
             .align_x(iced::alignment::Horizontal::Center)
             .align_y(Vertical::Center),
         )
-        .width(28)
+        .width(26)
+        .height(24)
+        .padding(0)
+        .style(move |_, status| flat_icon_btn_style(pal, status, false))
+        .on_press(Message::EnterMiniMode);
+
+        let min_btn = button(
+            container(phosphor(
+                PhosphorIcon::MinusRegular,
+                13.0,
+                eff,
+                pal.text_secondary,
+            ))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(Vertical::Center),
+        )
+        .width(26)
         .height(24)
         .padding(0)
         .style(move |_, status| flat_icon_btn_style(pal, status, false))
@@ -1677,8 +2048,8 @@ impl OrbsiApp {
 
         let close_btn = button(
             container(phosphor(
-                PhosphorIcon::XDuotone,
-                14.0,
+                PhosphorIcon::XRegular,
+                13.0,
                 eff,
                 pal.text_secondary,
             ))
@@ -1687,14 +2058,14 @@ impl OrbsiApp {
             .align_x(iced::alignment::Horizontal::Center)
             .align_y(Vertical::Center),
         )
-        .width(28)
+        .width(26)
         .height(24)
         .padding(0)
         .style(move |_, status| flat_icon_btn_style(pal, status, true))
         .on_press(Message::CloseRequested);
 
-        let content = row![drag_area, help_btn, min_btn, close_btn]
-            .spacing(3)
+        let content = row![drag_area, help_btn, mini_btn, min_btn, close_btn]
+            .spacing(2)
             .align_y(Vertical::Center)
             .padding(Padding {
                 top: 0.0,

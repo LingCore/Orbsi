@@ -9,6 +9,11 @@
 pub const DESIGN_WIDTH: f32 = 376.0;
 pub const DESIGN_HEIGHT: f32 = 528.0;
 
+/// Compact Tokline-style floating speed strip dimensions (design px).
+/// Height >= 31px satisfies Windows SM_CYMIN cleanly across 100%-250% DPI.
+pub const MINI_WIDTH: f32 = 276.0;
+pub const MINI_HEIGHT: f32 = 38.0;
+
 /// Safe work-area envelope ratios so the window never clips behind the Windows taskbar
 /// even on high-DPI small laptops (e.g., 1920x1080 @ 200% or 1366x768 @ 125%).
 const MAX_WORK_WIDTH_RATIO: f32 = 0.72;

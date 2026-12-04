@@ -64,7 +64,7 @@ pub fn banner_box<'a, M: Clone + 'a>(
 
     if let Some(dismiss_msg) = on_dismiss {
         let close_btn = button(
-            container(phosphor(PhosphorIcon::XDuotone, 12.0, effective_scale, fg))
+            container(phosphor(PhosphorIcon::XRegular, 12.0, effective_scale, fg))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(iced::alignment::Horizontal::Center)
