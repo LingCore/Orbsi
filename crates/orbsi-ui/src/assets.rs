@@ -91,3 +91,19 @@ pub fn logo_handle_for_physical_px(phys_px: u32) -> image::Handle {
     };
     image::Handle::from_bytes(bytes)
 }
+
+const GLEANING_AVATAR_PNG: &[u8] = include_bytes!("../../../assets/gleaning/avatar.png");
+const GLEANING_WINSHUN_PNG: &[u8] = include_bytes!("../../../assets/gleaning/winshun.png");
+const GLEANING_MACSHUN_PNG: &[u8] = include_bytes!("../../../assets/gleaning/macshun.png");
+
+pub fn gleaning_avatar_handle() -> image::Handle {
+    image::Handle::from_bytes(GLEANING_AVATAR_PNG)
+}
+
+pub fn gleaning_winshun_handle() -> image::Handle {
+    image::Handle::from_bytes(GLEANING_WINSHUN_PNG)
+}
+
+pub fn gleaning_macshun_handle() -> image::Handle {
+    image::Handle::from_bytes(GLEANING_MACSHUN_PNG)
+}

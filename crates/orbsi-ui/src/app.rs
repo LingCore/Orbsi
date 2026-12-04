@@ -24,7 +24,10 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::assets::{logo_handle_for_physical_px, FONT_REGULAR, FONT_SEMIBOLD};
+use crate::assets::{
+    gleaning_avatar_handle, gleaning_macshun_handle, gleaning_winshun_handle,
+    logo_handle_for_physical_px, FONT_REGULAR, FONT_SEMIBOLD,
+};
 use crate::file_dialog::pick_local_yaml_file;
 use crate::globe::{
     DonateCharmCanvas, DonutCanvas, EarthSwitchCanvas, GlowingDotCanvas, MiniWaveCanvas,
@@ -51,13 +54,19 @@ use crate::window_win;
 
 pub const MAIN_WINDOW_TITLE: &str = "Orbsi";
 pub const MINI_WINDOW_TITLE: &str = "Orbsi · 网速";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DONATE_URL: &str = "https://afdian.com/a/lingcore";
+const SITE_URL: &str = "https://lcstp.com";
+const QQ_GROUP_URL: &str = "https://qm.qq.com/q/btbyWvs5ag";
+const WINSHUN_URL: &str = "https://github.com/LingCore/WinShun";
+const MACSHUN_URL: &str = "https://github.com/LingCore/MacShun";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivePane {
     Nodes,
     Import,
     Settings,
+    About,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +144,9 @@ pub enum Message {
     ToggleShowDonate,
     DonateHoverChanged(bool),
     DonateClicked,
+    TitleToolsHoverChanged(bool),
+    ToggleTitleTools,
+    OpenExternalUrl(&'static str),
     SetTheme(ThemeMode),
     ToggleThemeQuick,
     SetUiScale(Option<u16>),
@@ -157,6 +169,9 @@ pub struct OrbsiApp {
     paths: AppPaths,
     engine: ProxyEngine,
     logo_handle: image::Handle,
+    gleaning_avatar: image::Handle,
+    gleaning_winshun: image::Handle,
+    gleaning_macshun: image::Handle,
 
     settings: AppSettings,
     profiles: Vec<ProfileMeta>,
@@ -201,6 +216,8 @@ pub struct OrbsiApp {
     donate_burst_t: f32,
     donate_thanks_t: f32,
     donate_cache: canvas::Cache,
+    title_tools_hovered: bool,
+    title_tools_t: f32,
     tutorial_step: Option<u8>,
     tutorial_cache: canvas::Cache,
     earth_cache: canvas::Cache,
@@ -286,6 +303,9 @@ impl OrbsiApp {
             paths,
             engine,
             logo_handle: logo_handle_for_physical_px(logo_phys_px),
+            gleaning_avatar: gleaning_avatar_handle(),
+            gleaning_winshun: gleaning_winshun_handle(),
+            gleaning_macshun: gleaning_macshun_handle(),
             settings,
             profiles,
             nodes,
@@ -325,6 +345,8 @@ impl OrbsiApp {
             donate_burst_t: 0.0,
             donate_thanks_t: 0.0,
             donate_cache: canvas::Cache::new(),
+            title_tools_hovered: false,
+            title_tools_t: 0.0,
             tutorial_step,
             tutorial_cache: canvas::Cache::new(),
             earth_cache: canvas::Cache::new(),
@@ -610,6 +632,8 @@ impl OrbsiApp {
                     keyboard::Key::Named(Named::F5) => Some(Message::CycleMode),
                     keyboard::Key::Named(Named::F6) => Some(Message::CycleUiScale),
                     keyboard::Key::Named(Named::F7) => Some(Message::EnterMiniMode(false)),
+                    keyboard::Key::Named(Named::F8) => Some(Message::ToggleTitleTools),
+                    keyboard::Key::Named(Named::F9) => Some(Message::OpenPane(ActivePane::About)),
                     keyboard::Key::Named(Named::ArrowDown) => Some(Message::StepNode(1)),
                     keyboard::Key::Named(Named::ArrowUp) => Some(Message::StepNode(-1)),
                     _ => None,
@@ -623,17 +647,22 @@ impl OrbsiApp {
 
         // Display-VSync animation subscription (Windows DwmFlush kernel VSync):
         // Disabled in Mini mode and dropped at rest -> 0.0% idle CPU & 0 redundant frames!
+        // Note: `title_tools_animating` is a finite ~180ms one-shot slide, so allow it even
+        // when hovering an unfocused Orbsi window (still drops to 0% CPU immediately on settle).
+        let title_tools_animating = (self.title_tools_hovered && self.title_tools_t < 1.0)
+            || (!self.title_tools_hovered && self.title_tools_t > 0.0);
         if !self.is_mini_active()
-            && self.window_focused
-            && (self.is_connected()
-                || self.is_connecting()
-                || self.earth_hovered
-                || self.earth_hover_t > 0.001
-                || self.tutorial_step == Some(1)
-                || self.donate_hovered
-                || self.donate_hover_t > 0.001
-                || self.donate_burst_t > 0.0
-                || self.donate_thanks_t > 0.0)
+            && (title_tools_animating
+                || (self.window_focused
+                    && (self.is_connected()
+                        || self.is_connecting()
+                        || self.earth_hovered
+                        || self.earth_hover_t > 0.001
+                        || self.tutorial_step == Some(1)
+                        || self.donate_hovered
+                        || self.donate_hover_t > 0.001
+                        || self.donate_burst_t > 0.0
+                        || self.donate_thanks_t > 0.0)))
         {
             subs.push(Subscription::run(vsync_60fps_stream));
         }
@@ -725,6 +754,8 @@ impl OrbsiApp {
                             self.donate_thanks_t = 0.0;
                             self.donate_cache.clear();
                         }
+                        self.title_tools_hovered = false;
+                        self.title_tools_t = 0.0;
                     }
                 } else if Some(id) == self.mini_window_id && !focused {
                     self.mini_hovered = false;
@@ -830,6 +861,8 @@ impl OrbsiApp {
                 self.donate_burst_t = 0.0;
                 self.donate_thanks_t = 0.0;
                 self.donate_cache.clear();
+                self.title_tools_hovered = false;
+                self.title_tools_t = 0.0;
                 self.mini_wave_cache.clear();
 
                 // Seed physical NIC byte baseline immediately when disconnected so first 1s delta is exact
@@ -1045,6 +1078,10 @@ impl OrbsiApp {
                     target
                 };
                 self.banner_msg = None;
+                if self.title_tools_hovered {
+                    self.title_tools_hovered = false;
+                    self.anim_last_tick = Instant::now();
+                }
                 if self.pane == ActivePane::Settings {
                     self.helper_state = query_helper_state();
                     self.system_proxy_warning = detect_system_proxy_warning();
@@ -1056,6 +1093,8 @@ impl OrbsiApp {
                 self.pane = ActivePane::Nodes;
                 self.tutorial_step = Some(0);
                 self.tutorial_cache.clear();
+                self.title_tools_hovered = false;
+                self.title_tools_t = 0.0;
                 self.banner_msg = None;
                 Task::none()
             }
@@ -1523,6 +1562,35 @@ impl OrbsiApp {
                 window_win::open_external_url(DONATE_URL);
                 Task::none()
             }
+            Message::TitleToolsHoverChanged(hovered) => {
+                if self.tutorial_step.is_some() && hovered {
+                    return Task::none();
+                }
+                if self.title_tools_hovered != hovered {
+                    self.title_tools_hovered = hovered;
+                    self.anim_last_tick = Instant::now();
+                }
+                Task::none()
+            }
+            Message::ToggleTitleTools => {
+                if self.tutorial_step.is_some() {
+                    return Task::none();
+                }
+                self.title_tools_hovered = !self.title_tools_hovered;
+                self.anim_last_tick = Instant::now();
+                Task::none()
+            }
+            Message::OpenExternalUrl(url) => {
+                if self.title_tools_hovered {
+                    self.title_tools_hovered = false;
+                    self.anim_last_tick = Instant::now();
+                }
+                #[cfg(windows)]
+                window_win::open_external_url(url);
+                #[cfg(not(windows))]
+                let _ = url;
+                Task::none()
+            }
             Message::SetTheme(mode) => {
                 if self.settings.theme != mode {
                     self.settings.theme = mode;
@@ -1678,6 +1746,14 @@ impl OrbsiApp {
                         self.donate_thanks_t = if next <= 0.002 { 0.0 } else { next };
                     }
                     self.donate_cache.clear();
+                }
+
+                // 3. Titlebar hover-expanding tools capsule (one-shot ~180ms slide, 0% CPU once settled)
+                if self.title_tools_hovered && self.title_tools_t < 1.0 {
+                    self.title_tools_t = (self.title_tools_t + dt * 5.8).min(1.0);
+                } else if !self.title_tools_hovered && self.title_tools_t > 0.0 {
+                    let next = self.title_tools_t - dt * 6.5;
+                    self.title_tools_t = if next <= 0.002 { 0.0 } else { next };
                 }
 
                 Task::none()
@@ -1900,6 +1976,7 @@ impl OrbsiApp {
             ActivePane::Nodes => self.view_nodes_pane(pal),
             ActivePane::Import => self.view_import_pane(pal),
             ActivePane::Settings => self.view_settings_pane(pal),
+            ActivePane::About => self.view_about_pane(pal),
         };
 
         let root = column![
@@ -2508,7 +2585,10 @@ impl OrbsiApp {
     }
 
     /// 36px frameless custom titlebar (symmetric with 36px footer).
+    /// Hovering the right-side Settings gear unfolds quick tools (官网 / 引导 / 关于) leftward.
     fn view_titlebar(&self, window_id: window::Id, pal: OrbsiPalette) -> Element<'_, Message> {
+        const TITLE_TRAY_W: f32 = 152.0;
+
         let drag_area = mouse_area(
             row![
                 image(self.logo_handle.clone())
@@ -2518,22 +2598,8 @@ impl OrbsiApp {
                 text("Orbsi")
                     .font(FONT_SEMIBOLD)
                     .size(14)
-                    .color(pal.text_primary),
-                container(
-                    text("TUN · 无系统代理")
-                        .font(FONT_SEMIBOLD)
-                        .size(12)
-                        .color(pal.pill_text)
-                )
-                .padding([1, 6])
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(pal.pill_bg)),
-                    border: Border {
-                        radius: Radius::from(4.0),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
+                    .color(pal.text_primary)
+                    .wrapping(text::Wrapping::None),
                 Space::new().width(Length::Fill),
             ]
             .spacing(7)
@@ -2544,23 +2610,169 @@ impl OrbsiApp {
         .on_press(Message::DragMainWindow);
 
         let eff = self.display_plan.effective_scale();
-        let help_btn = button(
+        let t = self.title_tools_t.clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - t).powi(3);
+        let reveal_w = (TITLE_TRAY_W * ease).round();
+        let gear_pane_active =
+            self.pane == ActivePane::Settings || self.pane == ActivePane::About;
+        let gear_icon_col = if gear_pane_active || self.title_tools_hovered || t > 0.2 {
+            pal.accent
+        } else {
+            pal.text_secondary
+        };
+
+        let gear_btn = button(
             container(phosphor(
-                PhosphorIcon::QuestionDuotone,
+                if gear_pane_active {
+                    PhosphorIcon::GearSixFill
+                } else {
+                    PhosphorIcon::GearSixDuotone
+                },
                 15.0,
                 eff,
-                pal.text_secondary,
+                gear_icon_col,
             ))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(iced::alignment::Horizontal::Center)
             .align_y(Vertical::Center),
         )
-        .width(24)
+        .width(26)
         .height(24)
         .padding(0)
         .style(move |_, status| flat_icon_btn_style(pal, status, false))
-        .on_press(Message::OpenTutorial);
+        .on_press(Message::OpenPane(ActivePane::Settings));
+
+        // Keep `gear_btn` at a stable child slot (index 1 of `row!`) so its press/hover state
+        // never resets mid-click, while omitting off-screen buttons when collapsed (`reveal_w < 1`)
+        // so `Container::clip` never leaks invisible hit targets onto the titlebar drag area!
+        let show_shell = reveal_w >= 1.0;
+        let tray_interactive = t >= 0.45;
+        let tray_slot: Element<'_, Message> = if show_shell {
+            let make_pill = |icon: PhosphorIcon,
+                             label: &'static str,
+                             active: bool,
+                             msg: Message| {
+                let fg = if active { pal.accent } else { pal.text_secondary };
+                button(
+                    container(
+                        row![
+                            phosphor(icon, 12.0, eff, fg),
+                            text(label)
+                                .font(FONT_SEMIBOLD)
+                                .size(12)
+                                .color(fg)
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .spacing(3)
+                        .align_y(Vertical::Center),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+                )
+                .width(Length::Fixed(46.0))
+                .height(Length::Fixed(20.0))
+                .padding(0)
+                .style(move |_, status| {
+                    let bg = match status {
+                        button::Status::Hovered | button::Status::Pressed => {
+                            Some(Background::Color(pal.surface_hover))
+                        }
+                        _ if active => Some(Background::Color(pal.accent_soft)),
+                        _ => None,
+                    };
+                    button::Style {
+                        background: bg,
+                        text_color: fg,
+                        border: Border {
+                            radius: Radius::from(5.0),
+                            ..Default::default()
+                        },
+                        shadow: Shadow::default(),
+                        snap: true,
+                    }
+                })
+                .on_press_maybe(tray_interactive.then_some(msg))
+            };
+
+            let site_pill = make_pill(
+                PhosphorIcon::GlobeSimpleDuotone,
+                "官网",
+                false,
+                Message::OpenExternalUrl(SITE_URL),
+            );
+            let guide_pill = make_pill(
+                PhosphorIcon::QuestionDuotone,
+                "引导",
+                false,
+                Message::OpenTutorial,
+            );
+            let about_pill = make_pill(
+                PhosphorIcon::InfoDuotone,
+                "关于",
+                self.pane == ActivePane::About,
+                Message::OpenPane(ActivePane::About),
+            );
+            let inner_div = container(Space::new().width(1.0).height(12.0)).style(move |_| {
+                container::Style {
+                    background: Some(Background::Color(pal.border)),
+                    ..Default::default()
+                }
+            });
+
+            let tray_inner = row![
+                Space::new().width(3.0),
+                site_pill,
+                guide_pill,
+                about_pill,
+                inner_div,
+            ]
+            .spacing(2)
+            .align_y(Vertical::Center)
+            .width(Length::Fixed(TITLE_TRAY_W))
+            .height(Length::Fixed(24.0));
+
+            container(tray_inner)
+                .width(Length::Fixed(reveal_w))
+                .height(Length::Fixed(24.0))
+                .clip(true)
+                .align_x(Horizontal::Right)
+                .align_y(Vertical::Center)
+                .into()
+        } else {
+            Space::new().width(0.0).height(24.0).into()
+        };
+
+        let capsule_bg = Color {
+            a: ease * if pal.is_dark { 0.92 } else { 0.96 },
+            ..pal.pill_bg
+        };
+        let capsule_border = Color {
+            a: ease,
+            ..pal.border
+        };
+
+        let tools_capsule = container(
+            row![tray_slot, gear_btn]
+                .spacing(0)
+                .align_y(Vertical::Center),
+        )
+        .height(Length::Fixed(24.0))
+        .style(move |_| container::Style {
+            background: show_shell.then_some(Background::Color(capsule_bg)),
+            border: Border {
+                width: if show_shell { 1.0 } else { 0.0 },
+                color: capsule_border,
+                radius: Radius::from(7.0),
+            },
+            ..Default::default()
+        });
+
+        let title_tools = mouse_area(tools_capsule)
+            .on_enter(Message::TitleToolsHoverChanged(true))
+            .on_exit(Message::TitleToolsHoverChanged(false));
 
         let mini_btn = button(
             container(phosphor(
@@ -2616,7 +2828,7 @@ impl OrbsiApp {
         .style(move |_, status| flat_icon_btn_style(pal, status, true))
         .on_press(Message::CloseRequested(window_id));
 
-        let content = row![drag_area, help_btn, mini_btn, min_btn, close_btn]
+        let content = row![drag_area, title_tools, mini_btn, min_btn, close_btn]
             .spacing(2)
             .align_y(Vertical::Center)
             .padding(Padding {
@@ -3943,6 +4155,370 @@ impl OrbsiApp {
         if let Some(warn) = &self.system_proxy_warning {
             body = body.push(banner_box(true, warn, pal, eff, None));
         }
+
+        column![
+            header,
+            scrollable(body)
+                .width(Length::Fill)
+                .height(Length::Fixed(300.0))
+                .direction(thin_v_scroll())
+                .style(move |_, _| thin_scrollbar_style(pal)),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fixed(336.0))
+        .into()
+    }
+
+    /// 336px About & 拾穗计划 Drawer: compact, warm author card + LingCore works catalog.
+    fn view_about_pane(&self, pal: OrbsiPalette) -> Element<'_, Message> {
+        let header = self.view_drawer_header("关于 · 拾穗计划", pal);
+        let eff = self.display_plan.effective_scale();
+
+        let (warm_bg, warm_border, warm_ink, warm_muted, warm_chip_bg, warm_accent) = if pal.is_dark
+        {
+            (
+                Color::from_rgb8(31, 25, 21),
+                Color::from_rgb8(76, 56, 40),
+                Color::from_rgb8(252, 241, 224),
+                Color::from_rgb8(212, 178, 140),
+                Color::from_rgba8(245, 158, 11, 0.16),
+                Color::from_rgb8(245, 166, 62),
+            )
+        } else {
+            (
+                Color::from_rgb8(255, 250, 239),
+                Color::from_rgb8(239, 222, 186),
+                Color::from_rgb8(92, 49, 16),
+                Color::from_rgb8(142, 92, 48),
+                Color::from_rgba8(217, 119, 6, 0.12),
+                Color::from_rgb8(194, 98, 12),
+            )
+        };
+
+        let rose_fg = if pal.is_dark {
+            Color::from_rgb8(253, 164, 175)
+        } else {
+            Color::from_rgb8(225, 29, 72)
+        };
+        let rose_bg = if pal.is_dark {
+            Color::from_rgba8(244, 63, 94, 0.16)
+        } else {
+            Color::from_rgba8(244, 63, 94, 0.10)
+        };
+
+        let make_warm_chip = |icon: PhosphorIcon,
+                              label: &'static str,
+                              fg: Color,
+                              bg: Color,
+                              url: &'static str| {
+            button(
+                container(
+                    row![
+                        phosphor(icon, 12.0, eff, fg),
+                        text(label)
+                            .font(FONT_SEMIBOLD)
+                            .size(12)
+                            .color(fg)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(4)
+                    .align_y(Vertical::Center),
+                )
+                .height(Length::Fill)
+                .align_y(Vertical::Center),
+            )
+            .height(23)
+            .padding([0, 9])
+            .style(move |_, status| {
+                let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                let fill = if hot {
+                    Color {
+                        a: (bg.a + 0.10).min(0.42),
+                        ..bg
+                    }
+                } else {
+                    bg
+                };
+                button::Style {
+                    background: Some(Background::Color(fill)),
+                    text_color: fg,
+                    border: Border {
+                        width: 1.0,
+                        color: if hot {
+                            Color { a: 0.45, ..fg }
+                        } else {
+                            Color { a: 0.20, ..fg }
+                        },
+                        radius: Radius::from(12.0),
+                    },
+                    shadow: Shadow::default(),
+                    snap: true,
+                }
+            })
+            .on_press(Message::OpenExternalUrl(url))
+        };
+
+        let author_tag = container(
+            text("作者")
+                .font(FONT_SEMIBOLD)
+                .size(12)
+                .color(warm_accent)
+                .wrapping(text::Wrapping::None),
+        )
+        .padding([0, 6])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(warm_chip_bg)),
+            border: Border {
+                radius: Radius::from(10.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let author_card = container(
+            column![
+                row![
+                    image(self.gleaning_avatar.clone())
+                        .width(42)
+                        .height(42)
+                        .filter_method(image::FilterMethod::Linear),
+                    column![
+                        row![
+                            text("LingCore")
+                                .font(FONT_SEMIBOLD)
+                                .size(14)
+                                .color(warm_ink),
+                            author_tag,
+                            Space::new().width(Length::Fill),
+                            text(format!("v{APP_VERSION}"))
+                                .font(FONT_REGULAR)
+                                .size(12)
+                                .color(warm_muted),
+                        ]
+                        .spacing(6)
+                        .align_y(Vertical::Center),
+                        text("努力，奋斗 · 拾穗计划")
+                            .font(FONT_REGULAR)
+                            .size(12)
+                            .color(warm_muted),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Vertical::Center),
+                row![
+                    make_warm_chip(
+                        PhosphorIcon::GlobeSimpleDuotone,
+                        "官网",
+                        warm_ink,
+                        warm_chip_bg,
+                        SITE_URL,
+                    ),
+                    make_warm_chip(
+                        PhosphorIcon::HeartDuotone,
+                        "爱发电",
+                        rose_fg,
+                        rose_bg,
+                        DONATE_URL,
+                    ),
+                    make_warm_chip(
+                        PhosphorIcon::ChatsCircleDuotone,
+                        "麦田 QQ 群",
+                        warm_ink,
+                        warm_chip_bg,
+                        QQ_GROUP_URL,
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Vertical::Center),
+            ]
+            .spacing(7),
+        )
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(warm_bg)),
+            border: Border {
+                width: 1.0,
+                color: warm_border,
+                radius: Radius::from(9.0),
+            },
+            ..Default::default()
+        });
+
+        let make_work_card = |icon_handle: image::Handle,
+                              name: &'static str,
+                              tag: &'static str,
+                              is_current: bool,
+                              summary: &'static str,
+                              url: Option<&'static str>|
+         -> Element<'_, Message> {
+            let tile = container(
+                image(icon_handle)
+                    .width(20)
+                    .height(20)
+                    .filter_method(image::FilterMethod::Linear),
+            )
+            .width(30)
+            .height(30)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(pal.pill_bg)),
+                border: Border {
+                    width: 1.0,
+                    color: pal.border_subtle,
+                    radius: Radius::from(7.0),
+                },
+                ..Default::default()
+            });
+
+            let badge = container(
+                text(tag)
+                    .font(FONT_SEMIBOLD)
+                    .size(12)
+                    .color(if is_current {
+                        pal.accent
+                    } else {
+                        pal.pill_text
+                    })
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding([0, 6])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(if is_current {
+                    pal.accent_soft
+                } else {
+                    pal.pill_bg
+                })),
+                border: Border {
+                    radius: Radius::from(10.0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+
+            let mut row_content = row![
+                tile,
+                column![
+                    row![
+                        text(name)
+                            .font(FONT_SEMIBOLD)
+                            .size(14)
+                            .color(pal.text_primary),
+                        badge,
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center),
+                    text(summary)
+                        .font(FONT_REGULAR)
+                        .size(12)
+                        .color(pal.text_muted),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+            ]
+            .spacing(9)
+            .align_y(Vertical::Center);
+
+            if url.is_some() {
+                row_content = row_content.push(phosphor(
+                    PhosphorIcon::ArrowSquareOutDuotone,
+                    14.0,
+                    eff,
+                    pal.text_muted,
+                ));
+            }
+
+            if let Some(link) = url {
+                button(row_content)
+                    .width(Length::Fill)
+                    .padding([5, 9])
+                    .style(move |_, status| {
+                        let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                        button::Style {
+                            background: Some(Background::Color(if hot {
+                                pal.surface_hover
+                            } else {
+                                pal.surface_card
+                            })),
+                            text_color: pal.text_primary,
+                            border: Border {
+                                width: 1.0,
+                                color: if hot { pal.accent } else { pal.border },
+                                radius: Radius::from(8.0),
+                            },
+                            shadow: Shadow::default(),
+                            snap: true,
+                        }
+                    })
+                    .on_press(Message::OpenExternalUrl(link))
+                    .into()
+            } else {
+                container(row_content)
+                    .width(Length::Fill)
+                    .padding([5, 9])
+                    .style(move |_| card_style(pal))
+                    .into()
+            }
+        };
+
+        let section_head = row![
+            text("拾穗计划 · 作品")
+                .font(FONT_SEMIBOLD)
+                .size(12)
+                .color(pal.text_secondary),
+            Space::new().width(Length::Fill),
+            text("共 3 款作品")
+                .font(FONT_REGULAR)
+                .size(12)
+                .color(pal.text_muted),
+        ]
+        .align_y(Vertical::Center);
+
+        let body = column![
+            author_card,
+            section_head,
+            column![
+                make_work_card(
+                    self.logo_handle.clone(),
+                    "Orbsi",
+                    "正在使用",
+                    true,
+                    "纯 TUN 虚拟网卡桌面代理工具",
+                    None,
+                ),
+                make_work_card(
+                    self.gleaning_winshun.clone(),
+                    "Win顺",
+                    "开源",
+                    false,
+                    "让 Windows 用起来更顺手",
+                    Some(WINSHUN_URL),
+                ),
+                make_work_card(
+                    self.gleaning_macshun.clone(),
+                    "Mac顺",
+                    "开源",
+                    false,
+                    "把 Windows 的顺手带到 Mac",
+                    Some(MACSHUN_URL),
+                ),
+            ]
+            .spacing(5),
+            container(
+                text("每一个作品，都是认真生活留下的痕迹")
+                    .font(FONT_REGULAR)
+                    .size(12)
+                    .color(pal.text_muted),
+            )
+            .width(Length::Fill)
+            .align_x(Horizontal::Center),
+        ]
+        .spacing(6)
+        .padding([7, 12])
+        .width(Length::Fill);
 
         column![
             header,

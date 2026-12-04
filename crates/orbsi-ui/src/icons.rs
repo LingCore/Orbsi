@@ -15,6 +15,11 @@ use tiny_skia::{Color as SkColor, FillRule, Paint, Path, PathBuilder, Pixmap, Tr
 pub enum PhosphorIcon {
     // Titlebar & mini-strip controls
     QuestionDuotone,
+    GearSixDuotone,
+    GearSixFill,
+    InfoDuotone,
+    ArrowSquareOutDuotone,
+    ChatsCircleDuotone,
     PictureInPictureDuotone,
     ArrowsOutSimpleFill,
     MinusRegular,
@@ -67,6 +72,21 @@ impl PhosphorIcon {
         match self {
             Self::QuestionDuotone => {
                 include_str!("../../../assets/icons/phosphor/duotone/question-duotone.svg")
+            }
+            Self::GearSixDuotone => {
+                include_str!("../../../assets/icons/phosphor/duotone/gear-six-duotone.svg")
+            }
+            Self::GearSixFill => {
+                include_str!("../../../assets/icons/phosphor/fill/gear-six-fill.svg")
+            }
+            Self::InfoDuotone => {
+                include_str!("../../../assets/icons/phosphor/duotone/info-duotone.svg")
+            }
+            Self::ArrowSquareOutDuotone => {
+                include_str!("../../../assets/icons/phosphor/duotone/arrow-square-out-duotone.svg")
+            }
+            Self::ChatsCircleDuotone => {
+                include_str!("../../../assets/icons/phosphor/duotone/chats-circle-duotone.svg")
             }
             Self::PictureInPictureDuotone => {
                 include_str!("../../../assets/icons/phosphor/duotone/picture-in-picture-duotone.svg")
@@ -710,6 +730,11 @@ mod tests {
 
     const ALL_ICONS: &[PhosphorIcon] = &[
         PhosphorIcon::QuestionDuotone,
+        PhosphorIcon::GearSixDuotone,
+        PhosphorIcon::GearSixFill,
+        PhosphorIcon::InfoDuotone,
+        PhosphorIcon::ArrowSquareOutDuotone,
+        PhosphorIcon::ChatsCircleDuotone,
         PhosphorIcon::PictureInPictureDuotone,
         PhosphorIcon::ArrowsOutSimpleFill,
         PhosphorIcon::MinusRegular,
