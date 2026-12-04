@@ -392,6 +392,11 @@ pub struct OrbsiApp {
     traffic_miss_count: u32,
 }
 
+/// ViewMenu glide timings (seconds) + one-frame head start applied the moment it is triggered.
+const VIEW_MENU_OPEN_S: f32 = 0.18;
+const VIEW_MENU_CLOSE_S: f32 = 0.14;
+const VIEW_MENU_PRIME_S: f32 = 0.016;
+
 impl OrbsiApp {
     pub fn boot() -> (Self, Task<Message>) {
         let paths = AppPaths::default_app().expect("init Orbsi AppPaths");
@@ -632,7 +637,27 @@ impl OrbsiApp {
         self.update_state.skipped_version.as_deref() != Some(info.version.as_str())
     }
 
+    /// Starts (or reverses into) the ViewMenu open glide.
+    ///
+    /// Open uses cubic ease-out (`1-(1-t)^3`) and close uses its mirror (`t^3`), so BOTH directions
+    /// leave at full speed instead of easing in. On a mid-flight reversal the timeline is remapped
+    /// so the card keeps its exact on-screen height (no jump), and it is primed by one frame so the
+    /// very first repaint already shows motion instead of waiting for the VSync ticker to spin up.
+    fn begin_view_menu_open(&mut self) {
+        if self.view_menu_open {
+            return;
+        }
+        let shown = self.view_menu_t.clamp(0.0, 1.0).powi(3);
+        let t = 1.0 - (1.0 - shown).cbrt();
+        self.view_menu_t = (t + VIEW_MENU_PRIME_S / VIEW_MENU_OPEN_S).min(1.0);
+        self.anim_last_tick = Instant::now();
+    }
+
     fn close_view_menu(&mut self, immediate: bool) {
+        if self.view_menu_open && !immediate && self.view_menu_t > 0.0 {
+            let shown = 1.0 - (1.0 - self.view_menu_t.clamp(0.0, 1.0)).powi(3);
+            self.view_menu_t = (shown.cbrt() - VIEW_MENU_PRIME_S / VIEW_MENU_CLOSE_S).max(0.0);
+        }
         self.view_menu_open = false;
         self.view_menu_pinned = false;
         self.view_menu_hovered = false;
@@ -1521,9 +1546,7 @@ impl OrbsiApp {
                 } else {
                     self.close_title_tools(false);
                     self.view_menu_hover_gen = self.view_menu_hover_gen.wrapping_add(1);
-                    if !self.view_menu_open {
-                        self.anim_last_tick = Instant::now();
-                    }
+                    self.begin_view_menu_open();
                     self.view_menu_open = true;
                     self.view_menu_pinned = true;
                 }
@@ -1537,9 +1560,7 @@ impl OrbsiApp {
                 if hovered && self.tutorial_step.is_none() {
                     self.close_title_tools(false);
                     self.view_menu_hover_gen = self.view_menu_hover_gen.wrapping_add(1);
-                    if !self.view_menu_open {
-                        self.anim_last_tick = Instant::now();
-                    }
+                    self.begin_view_menu_open();
                     self.view_menu_open = true;
                 }
                 Task::none()
@@ -2632,12 +2653,12 @@ impl OrbsiApp {
                     self.mode_slider_cache.clear();
                 }
 
-                // 5. Upward ViewMenu rigid-clip slide (60fps DWM VSync linear timeline: 190ms open /
-                // 170ms close; `SlideUpClip` applies symmetric smoothstep + 2px-aligned steps).
+                // 5. Upward ViewMenu rigid-clip slide (linear timeline: 180ms open / 140ms close;
+                // `SlideUpClip` applies direction-aware cubic ease-out, see `begin_view_menu_open`).
                 if self.view_menu_open && self.view_menu_t < 1.0 {
-                    self.view_menu_t = (self.view_menu_t + dt / 0.19).min(1.0);
+                    self.view_menu_t = (self.view_menu_t + dt / VIEW_MENU_OPEN_S).min(1.0);
                 } else if !self.view_menu_open && self.view_menu_t > 0.0 {
-                    self.view_menu_t = (self.view_menu_t - dt / 0.17).max(0.0);
+                    self.view_menu_t = (self.view_menu_t - dt / VIEW_MENU_CLOSE_S).max(0.0);
                 }
 
                 // 6. Settings liquid toggle switch glides (~150ms)
@@ -3001,25 +3022,30 @@ impl OrbsiApp {
         let rose_btn_press = Color::from_rgb8(190, 18, 60);
 
         let highlight_line = row![
-            text("不弹窗、不塞广告，只做")
+            text("无广零打扰，只做")
                 .font(FONT_REGULAR)
-                .size(12.5)
+                .size(12)
+                .wrapping(text::Wrapping::None)
                 .color(pal.text_secondary),
             text("轻快")
                 .font(FONT_SEMIBOLD)
-                .size(12.5)
+                .size(12)
+                .wrapping(text::Wrapping::None)
                 .color(rose_hi),
             text("又")
                 .font(FONT_REGULAR)
-                .size(12.5)
+                .size(12)
+                .wrapping(text::Wrapping::None)
                 .color(pal.text_secondary),
             text("稳当")
                 .font(FONT_SEMIBOLD)
-                .size(12.5)
+                .size(12)
+                .wrapping(text::Wrapping::None)
                 .color(rose_hi),
             text("的工具。")
                 .font(FONT_REGULAR)
-                .size(12.5)
+                .size(12)
+                .wrapping(text::Wrapping::None)
                 .color(pal.text_secondary),
         ]
         .spacing(0)
@@ -3027,8 +3053,8 @@ impl OrbsiApp {
 
         let header_row = row![
             image(self.gleaning_avatar.clone())
-                .width(44)
-                .height(44)
+                .width(40)
+                .height(40)
                 .filter_method(image::FilterMethod::Linear),
             column![
                 text("先把捐赠按钮收起来？")
@@ -3036,26 +3062,27 @@ impl OrbsiApp {
                     .size(15)
                     .color(pal.text_primary),
                 highlight_line,
-                text("如果 Orbsi 替你省下过折腾网络的时间，欢迎请我喝杯咖啡，给下个版本续续电 ~")
+                text("如果 Orbsi 帮到了你，欢迎请作者喝杯咖啡，给下个版本续续电 ~")
                     .font(FONT_REGULAR)
                     .size(12)
-                    .line_height(text::LineHeight::Relative(1.45))
+                    .line_height(text::LineHeight::Relative(1.55))
                     .color(pal.text_secondary)
                     .wrapping(text::Wrapping::WordOrGlyph),
             ]
-            .spacing(4)
+            .spacing(6)
             .width(Length::Fill),
         ]
         .spacing(12)
         .align_y(Vertical::Top);
 
         let hint_line = container(
-            text("点「收起」，它就藏进「关于 · 拾穗计划」，底栏更清爽。")
+            text("点「收起」后会移至「关于」页，底栏更清爽。")
                 .font(FONT_REGULAR)
                 .size(11.5)
                 .color(pal.text_muted),
         )
         .width(Length::Fill)
+        .padding([2, 0])
         .align_x(Horizontal::Center);
 
         let site_link = button(
@@ -3154,11 +3181,11 @@ impl OrbsiApp {
 
         let inner_card = container(
             column![header_row, hint_line, actions]
-                .spacing(12)
+                .spacing(16)
                 .width(Length::Fill),
         )
-        .width(Length::Fixed(334.0))
-        .padding([14, 15])
+        .width(Length::Fixed(340.0))
+        .padding([18, 18])
         .style(move |_| container::Style {
             background: Some(Background::Color(card_bg)),
             border: Border {
