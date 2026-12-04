@@ -4624,13 +4624,6 @@ impl OrbsiApp {
             .style(move |_, status| small_outline_btn_style(pal, status, self.sort_by_delay))
             .on_press(Message::ToggleSortByDelay);
             subhead_row = subhead_row.push(sort_btn);
-        } else {
-            subhead_row = subhead_row.push(
-                text(self.core_version_label.as_str())
-                    .font(FONT_REGULAR)
-                    .size(12)
-                    .color(pal.text_muted),
-            );
         }
         subhead_row = subhead_row.push(test_btn);
 
@@ -5814,10 +5807,19 @@ impl OrbsiApp {
                         ]
                         .spacing(6)
                         .align_y(Vertical::Center),
-                        text("努力，奋斗 · 拾穗计划")
-                            .font(FONT_REGULAR)
-                            .size(12)
-                            .color(warm_muted),
+                        row![
+                            text("努力，奋斗 · 拾穗计划")
+                                .font(FONT_REGULAR)
+                                .size(12)
+                                .color(warm_muted),
+                            Space::new().width(Length::Fill),
+                            text(self.core_version_label.as_str())
+                                .font(FONT_REGULAR)
+                                .size(11.5)
+                                .color(warm_muted),
+                        ]
+                        .spacing(6)
+                        .align_y(Vertical::Center),
                     ]
                     .spacing(2)
                     .width(Length::Fill),
