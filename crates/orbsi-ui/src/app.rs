@@ -3640,6 +3640,7 @@ impl OrbsiApp {
                         text(label)
                             .font(FONT_SEMIBOLD)
                             .size(12)
+                            .line_height(text::LineHeight::Relative(1.5))
                             .wrapping(text::Wrapping::None),
                     )
                     .width(Length::Fill)
@@ -6125,6 +6126,7 @@ impl OrbsiApp {
                 text(view.label_zh())
                     .font(FONT_SEMIBOLD)
                     .size(12)
+                    .line_height(text::LineHeight::Relative(1.5))
                     .wrapping(text::Wrapping::None),
             ]
             .spacing(7)
@@ -6295,6 +6297,7 @@ impl OrbsiApp {
             text(self.pane.label_zh())
                 .font(FONT_SEMIBOLD)
                 .size(12)
+                .line_height(text::LineHeight::Relative(1.5))
                 .wrapping(text::Wrapping::None),
         ]
         .spacing(6)
@@ -6447,6 +6450,7 @@ impl OrbsiApp {
                     text(theme_label)
                         .font(FONT_SEMIBOLD)
                         .size(12)
+                        .line_height(text::LineHeight::Relative(1.5))
                         .wrapping(text::Wrapping::None),
                 ]
                 .spacing(5)
@@ -6527,6 +6531,7 @@ impl OrbsiApp {
                 text(donate_label)
                     .font(FONT_SEMIBOLD)
                     .size(12)
+                    .line_height(text::LineHeight::Relative(1.5))
                     .wrapping(text::Wrapping::None),
             ]
             .spacing(2)
