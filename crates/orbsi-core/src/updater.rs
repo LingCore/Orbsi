@@ -11,7 +11,7 @@
 use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -28,6 +28,8 @@ pub const UNINSTALL_REG_SUBKEY: &str =
 pub const PROJECT_PAGE_URL: &str = "https://lcstp.com/projects/orbsi";
 pub const DOWNLOADS_PAGE_URL: &str = "https://lcstp.com/projects/orbsi#downloads";
 pub const DEFAULT_FEED_BASE: &str = "https://lcstp.com/updates/orbsi/stable.json";
+pub const PROJECTS_API_URL: &str = "https://lcstp.com/api/v1/projects";
+pub const ORBSI_INSTALL_PING_URL: &str = "https://lcstp.com/api/v1/projects/orbsi/installs";
 pub const UPDATING_MUTEX_NAME: &str = "Local\\Orbsi.Updating";
 pub const STAGE_FOLDER_NAME: &str = ".orbsi-update-new";
 pub const BACKUP_FOLDER_NAME: &str = ".orbsi-update-old";
@@ -106,6 +108,12 @@ pub struct UpdateState {
     pub pending_version: Option<String>,
     #[serde(default)]
     pub etag: Option<String>,
+    #[serde(default)]
+    pub install_id: Option<String>,
+    #[serde(default)]
+    pub last_install_ping_secs: u64,
+    #[serde(default)]
+    pub cached_user_counts: HashMap<String, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +145,112 @@ impl UpdateState {
             .map_err(|e| format!("保存更新状态失败: {e}"))?;
         Ok(())
     }
+
+    /// Returns (or generates once) a random anonymous installation identifier matching Win顺's
+    /// `/api/v1/projects/{slug}/installs` counting protocol.
+    pub fn ensure_install_id(&mut self) -> String {
+        if let Some(id) = self.install_id.as_deref() {
+            if id.len() >= 16 {
+                return id.to_string();
+            }
+        }
+        let mut h = Sha256::new();
+        h.update(now_epoch_secs().to_le_bytes());
+        h.update(std::process::id().to_le_bytes());
+        if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            h.update(d.as_nanos().to_le_bytes());
+        }
+        let ptr_addr = (self as *const Self as usize).to_le_bytes();
+        h.update(ptr_addr);
+        let digest = h.finalize();
+        let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+        let formatted = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        );
+        self.install_id = Some(formatted.clone());
+        formatted
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawProjectsResponse {
+    #[serde(default)]
+    projects: Vec<RawProjectItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawProjectItem {
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    stats: Option<RawProjectStats>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawProjectStats {
+    #[serde(default)]
+    users: u64,
+}
+
+pub fn parse_projects_user_counts(raw: &str) -> Result<HashMap<String, u64>, String> {
+    let parsed: RawProjectsResponse =
+        serde_json::from_str(raw).map_err(|e| format!("解析项目用户量失败: {e}"))?;
+    let mut map = HashMap::new();
+    for item in parsed.projects {
+        if !item.slug.is_empty() {
+            let users = item.stats.map(|s| s.users).unwrap_or(0);
+            map.insert(item.slug.to_ascii_lowercase(), users);
+        }
+    }
+    Ok(map)
+}
+
+/// Fetches live per-project user counts from `https://lcstp.com/api/v1/projects`
+/// (same source as Win顺's About / 拾穗计划 page).
+pub async fn fetch_gleaning_user_counts(app_version: &str) -> Result<HashMap<String, u64>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .user_agent(format!("Orbsi/{app_version}"))
+        .build()
+        .map_err(|e| format!("创建网络客户端失败: {e}"))?;
+    let resp = client
+        .get(PROJECTS_API_URL)
+        .send()
+        .await
+        .map_err(|e| format!("获取用户量失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("获取用户量返回状态 {}", resp.status()));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取用户量响应失败: {e}"))?;
+    parse_projects_user_counts(&body)
+}
+
+/// Sends a one-shot anonymous install heartbeat to `lcstp.com` (rate-limited by caller to 24h),
+/// matching Win顺's `/api/v1/projects/{slug}/installs` payload. Errors are ignored silently.
+pub async fn report_anonymous_install(install_id: &str, app_version: &str) {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .user_agent(format!("Orbsi/{app_version}"))
+        .build()
+    else {
+        return;
+    };
+    let payload = serde_json::json!({
+        "installId": install_id,
+        "version": app_version,
+        "platform": "windows",
+        "arch": "x64",
+        "osVersion": windows_os_version_string(),
+    });
+    let _ = client.post(ORBSI_INSTALL_PING_URL).json(&payload).send().await;
 }
 
 /// Detects whether the current executable is running as Portable (`<exe_dir>\data`),
@@ -1473,5 +1587,20 @@ mod tests {
         )
         .unwrap();
         assert!(unpack_portable_zip(&res_zip, &dir.path().join("res_stage")).is_err());
+    }
+
+    #[test]
+    fn parses_lcstp_projects_user_counts() {
+        let sample = r#"{
+            "projects": [
+                { "slug": "winshun", "stats": { "downloads": 4217, "users": 5302 } },
+                { "slug": "macshun", "stats": { "downloads": 255, "users": 77 } },
+                { "slug": "orbsi", "stats": { "downloads": 10, "users": 18 } }
+            ]
+        }"#;
+        let counts = parse_projects_user_counts(sample).expect("parse counts");
+        assert_eq!(counts.get("winshun"), Some(&5302));
+        assert_eq!(counts.get("macshun"), Some(&77));
+        assert_eq!(counts.get("orbsi"), Some(&18));
     }
 }

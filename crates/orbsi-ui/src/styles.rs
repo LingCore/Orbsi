@@ -4,10 +4,11 @@ use iced::advanced::widget::{self, Tree, Widget};
 use iced::advanced::{Clipboard, Shell};
 use iced::alignment::Vertical;
 use iced::border::Radius;
+use iced::gradient::Linear;
 use iced::widget::{button, canvas, column, container, row, scrollable, text, text_input, Space};
 use iced::{
-    mouse, Background, Border, Color, Element, Event, Length, Point, Rectangle, Renderer, Shadow,
-    Size, Theme,
+    mouse, Background, Border, Color, Element, Event, Gradient, Length, Point, Rectangle, Renderer,
+    Shadow, Size, Theme,
 };
 
 use crate::assets::{FONT_REGULAR, FONT_SEMIBOLD};
@@ -407,6 +408,143 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for SlideUpClip<'a, Message> 
             .as_widget_mut()
             .operate(&mut tree.children[0], child_layout, renderer, operation);
     }
+}
+
+/// Height of the top/bottom scroll-edge fade strip in logical pixels (matching Tokline's `scroll_fade.rs`).
+pub const SCROLL_FADE_HEIGHT: f32 = 22.0;
+
+/// Linear edge fade strength (`0.0` at the end of content, `1.0` once `SCROLL_FADE_HEIGHT` is
+/// scrolled out of view) so edge fades emerge smoothly instead of popping on the first pixel.
+pub fn scroll_fade_strength(beyond_px: f32) -> f32 {
+    (beyond_px / SCROLL_FADE_HEIGHT).clamp(0.0, 1.0)
+}
+
+/// Non-interactive vertical edge fade overlay for scrollable lists (matching Tokline `scroll_fade`).
+///
+/// Paints a 22px gradient from `bg` (at `alpha = strength`) to transparent along the top and/or
+/// bottom edges. Captures ZERO pointer/wheel input so clicks and scrolling pass straight through.
+pub struct ScrollFadeOverlay {
+    bg: Color,
+    top_strength: f32,
+    bottom_strength: f32,
+}
+
+pub fn scroll_fade_overlay<'a, Message: 'a>(
+    bg: Color,
+    top_strength: f32,
+    bottom_strength: f32,
+) -> Element<'a, Message> {
+    Element::new(ScrollFadeOverlay {
+        bg,
+        top_strength: top_strength.clamp(0.0, 1.0),
+        bottom_strength: bottom_strength.clamp(0.0, 1.0),
+    })
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for ScrollFadeOverlay {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.max())
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let h = SCROLL_FADE_HEIGHT.min(bounds.height * 0.5);
+        if h < 1.0 || bounds.width < 1.0 {
+            return;
+        }
+        use iced::advanced::Renderer as _;
+
+        if self.top_strength > 0.005 {
+            let top_rect = Rectangle {
+                x: bounds.x,
+                y: bounds.y,
+                width: bounds.width,
+                height: h,
+            };
+            let grad = Gradient::Linear(
+                Linear::new(std::f32::consts::PI)
+                    .add_stop(
+                        0.0,
+                        Color {
+                            a: self.top_strength,
+                            ..self.bg
+                        },
+                    )
+                    .add_stop(0.65, Color { a: self.top_strength * 0.35, ..self.bg })
+                    .add_stop(1.0, Color { a: 0.0, ..self.bg }),
+            );
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: top_rect,
+                    border: Border::default(),
+                    shadow: Shadow::default(),
+                    snap: true,
+                },
+                Background::Gradient(grad),
+            );
+        }
+
+        if self.bottom_strength > 0.005 {
+            let bot_rect = Rectangle {
+                x: bounds.x,
+                y: bounds.y + bounds.height - h,
+                width: bounds.width,
+                height: h,
+            };
+            let grad = Gradient::Linear(
+                Linear::new(0.0)
+                    .add_stop(
+                        0.0,
+                        Color {
+                            a: self.bottom_strength,
+                            ..self.bg
+                        },
+                    )
+                    .add_stop(0.65, Color { a: self.bottom_strength * 0.35, ..self.bg })
+                    .add_stop(1.0, Color { a: 0.0, ..self.bg }),
+            );
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: bot_rect,
+                    border: Border::default(),
+                    shadow: Shadow::default(),
+                    snap: true,
+                },
+                Background::Gradient(grad),
+            );
+        }
+    }
+}
+
+/// Formats an integer with ASCII thousands separators (e.g. `5302` -> `"5,302"`).
+pub fn format_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 pub fn hairline<'a, M: 'a>(col: Color) -> Element<'a, M> {

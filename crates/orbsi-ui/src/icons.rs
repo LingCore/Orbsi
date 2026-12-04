@@ -18,7 +18,6 @@ pub enum PhosphorIcon {
     GearSixFill,
     InfoDuotone,
     ArrowSquareOutDuotone,
-    ChatsCircleDuotone,
     PictureInPictureDuotone,
     ArrowsOutSimpleFill,
     MinusRegular,
@@ -82,9 +81,6 @@ impl PhosphorIcon {
             }
             Self::ArrowSquareOutDuotone => {
                 include_str!("../../../assets/icons/phosphor/duotone/arrow-square-out-duotone.svg")
-            }
-            Self::ChatsCircleDuotone => {
-                include_str!("../../../assets/icons/phosphor/duotone/chats-circle-duotone.svg")
             }
             Self::PictureInPictureDuotone => {
                 include_str!("../../../assets/icons/phosphor/duotone/picture-in-picture-duotone.svg")
@@ -737,7 +733,6 @@ mod tests {
         PhosphorIcon::GearSixFill,
         PhosphorIcon::InfoDuotone,
         PhosphorIcon::ArrowSquareOutDuotone,
-        PhosphorIcon::ChatsCircleDuotone,
         PhosphorIcon::PictureInPictureDuotone,
         PhosphorIcon::ArrowsOutSimpleFill,
         PhosphorIcon::MinusRegular,

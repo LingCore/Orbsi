@@ -17,15 +17,16 @@ use orbsi_core::core_binary::{locate_and_verify_core, locate_helper_exe};
 use orbsi_core::mihomo::{FetchedSubscription, ProxyEngine, TrafficSample};
 use orbsi_core::parser::{looks_like_proxy_uri_list, parse_subscription_content};
 use orbsi_core::updater::{
-    check_for_update, detect_install_kind, download_and_verify_asset, launch_prepared_update,
-    package_target_path, startup_post_update_check, CheckOutcome, InstallKind, ReleaseAsset,
-    ReleaseInfo, UpdateState, DOWNLOADS_PAGE_URL,
+    check_for_update, detect_install_kind, download_and_verify_asset, fetch_gleaning_user_counts,
+    launch_prepared_update, package_target_path, report_anonymous_install,
+    startup_post_update_check, CheckOutcome, InstallKind, ReleaseAsset, ReleaseInfo, UpdateState,
+    DOWNLOADS_PAGE_URL,
 };
 use orbsi_core::win_net::{
     detect_system_proxy_warning, install_helper_via_uac, is_process_elevated, query_helper_state,
     uninstall_helper_via_uac, HelperServiceState,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -42,11 +43,12 @@ use crate::globe::{
 };
 use crate::icons::{phosphor, PhosphorIcon};
 use crate::styles::{
-    banner_box, card_style, custom_input_style, flat_icon_btn_style, format_bytes, format_speed,
-    format_speed_parts, hairline, infer_name_from_url, mode_slider_btn_style, node_row_style,
-    primary_btn_style, secondary_btn_style, seg_btn_style, slide_clip, slide_up_clip,
-    small_outline_btn_style, thin_scrollbar_style, thin_v_scroll, toggle_card,
-    tokline_segment_style, truncate_visual, vline,
+    banner_box, card_style, custom_input_style, flat_icon_btn_style, format_bytes, format_count,
+    format_speed, format_speed_parts, hairline, infer_name_from_url, mode_slider_btn_style,
+    node_row_style, primary_btn_style, scroll_fade_overlay, scroll_fade_strength,
+    secondary_btn_style, seg_btn_style, slide_clip, slide_up_clip, small_outline_btn_style,
+    thin_scrollbar_style, thin_v_scroll, toggle_card, tokline_segment_style, truncate_visual,
+    vline, SCROLL_FADE_HEIGHT,
 };
 use crate::theme::OrbsiPalette;
 #[cfg(windows)]
@@ -65,9 +67,16 @@ pub const MINI_WINDOW_TITLE: &str = "Orbsi · 网速";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DONATE_URL: &str = "https://afdian.com/a/lingcore";
 const SITE_URL: &str = "https://lcstp.com";
-const QQ_GROUP_URL: &str = "https://qm.qq.com/q/btbyWvs5ag";
 const WINSHUN_URL: &str = "https://github.com/LingCore/WinShun";
 const MACSHUN_URL: &str = "https://github.com/LingCore/MacShun";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollArea {
+    Nodes = 0,
+    Subs = 1,
+    Settings = 2,
+    About = 3,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivePane {
@@ -262,6 +271,8 @@ pub enum Message {
     AnimTick(Instant),
     TrafficPollTick,
     TrafficSampleReady(Option<TrafficSample>, bool),
+    ListScrolled(ScrollArea, scrollable::Viewport),
+    GleaningUserCountsLoaded(Result<HashMap<String, u64>, String>),
 
     #[cfg(windows)]
     Tray(TrayCommand),
@@ -274,6 +285,10 @@ pub struct OrbsiApp {
     gleaning_avatar: image::Handle,
     gleaning_winshun: image::Handle,
     gleaning_macshun: image::Handle,
+    gleaning_user_counts: HashMap<String, u64>,
+    gleaning_counts_fetched_at: Option<Instant>,
+    gleaning_counts_fetching: bool,
+    scroll_edges: [Option<(f32, f32)>; 4],
 
     settings: AppSettings,
     profiles: Vec<ProfileMeta>,
@@ -429,9 +444,22 @@ impl OrbsiApp {
 
         let install_kind = detect_install_kind(&paths);
         let post_notice = startup_post_update_check(&paths, APP_VERSION);
-        let update_state = UpdateState::load(&paths);
+        let mut update_state = UpdateState::load(&paths);
         let auto_updates = settings.auto_check_updates;
         let startup_banner = post_notice.map(|n| (n.is_error, n.message));
+
+        // 24h-rate-limited anonymous install checkin (same protocol as Win顺)
+        let now_secs = now_epoch_secs();
+        let ping_install_id = if now_secs.saturating_sub(update_state.last_install_ping_secs)
+            >= 86_400
+        {
+            let id = update_state.ensure_install_id();
+            update_state.last_install_ping_secs = now_secs;
+            let _ = update_state.save(&paths);
+            Some(id)
+        } else {
+            None
+        };
 
         let init_mode_t = mode_to_pill_pos(settings.mode);
         let init_dns_t = if settings.override_dns { 1.0 } else { 0.0 };
@@ -439,12 +467,17 @@ impl OrbsiApp {
         let init_donate_t = if settings.show_donate { 1.0 } else { 0.0 };
         let init_auto_update_t = if settings.auto_check_updates { 1.0 } else { 0.0 };
 
+        let cached_user_counts = update_state.cached_user_counts.clone();
         let app = Self {
             paths,
             engine: engine.clone(),
             gleaning_avatar: gleaning_avatar_handle(),
             gleaning_winshun: gleaning_winshun_handle(),
             gleaning_macshun: gleaning_macshun_handle(),
+            gleaning_user_counts: cached_user_counts,
+            gleaning_counts_fetched_at: None,
+            gleaning_counts_fetching: true,
+            scroll_edges: [None; 4],
             settings,
             profiles,
             nodes,
@@ -542,6 +575,21 @@ impl OrbsiApp {
             |_| Message::Noop,
         );
 
+        let counts_task = Task::perform(
+            async move { fetch_gleaning_user_counts(APP_VERSION).await },
+            Message::GleaningUserCountsLoaded,
+        );
+        let ping_task = if let Some(id) = ping_install_id {
+            Task::perform(
+                async move {
+                    report_anonymous_install(&id, APP_VERSION).await;
+                },
+                |_| Message::Noop,
+            )
+        } else {
+            Task::none()
+        };
+
         let startup_task = if auto_updates {
             let delay = if std::env::var_os("ORBSI_UPDATE_FEED").is_some() {
                 Duration::from_millis(600)
@@ -551,6 +599,8 @@ impl OrbsiApp {
             Task::batch([
                 open_main.discard(),
                 cleanup_task,
+                counts_task,
+                ping_task,
                 Task::perform(
                     async move {
                         tokio::time::sleep(delay).await;
@@ -559,7 +609,7 @@ impl OrbsiApp {
                 ),
             ])
         } else {
-            Task::batch([open_main.discard(), cleanup_task])
+            Task::batch([open_main.discard(), cleanup_task, counts_task, ping_task])
         };
 
         (app, startup_task)
@@ -613,7 +663,25 @@ impl OrbsiApp {
         }
     }
 
-    fn navigate_to_pane(&mut self, next: ActivePane, push_history: bool) {
+    fn maybe_refresh_gleaning_counts(&mut self) -> Task<Message> {
+        if self.gleaning_counts_fetching {
+            return Task::none();
+        }
+        let stale = self
+            .gleaning_counts_fetched_at
+            .map(|t| t.elapsed() >= Duration::from_secs(600))
+            .unwrap_or(true);
+        if !stale && !self.gleaning_user_counts.is_empty() {
+            return Task::none();
+        }
+        self.gleaning_counts_fetching = true;
+        Task::perform(
+            async move { fetch_gleaning_user_counts(APP_VERSION).await },
+            Message::GleaningUserCountsLoaded,
+        )
+    }
+
+    fn navigate_to_pane(&mut self, next: ActivePane, push_history: bool) -> Task<Message> {
         if push_history && self.pane != next {
             if self.pane_history.last().copied() != Some(self.pane) {
                 self.pane_history.push(self.pane);
@@ -630,6 +698,15 @@ impl OrbsiApp {
             self.helper_state = query_helper_state();
             self.system_proxy_warning = detect_system_proxy_warning();
         }
+        if self.pane == ActivePane::About {
+            return self.maybe_refresh_gleaning_counts();
+        }
+        Task::none()
+    }
+
+    fn scroll_fade_strengths(&self, area: ScrollArea, fallback_below: f32) -> (f32, f32) {
+        let (above, below) = self.scroll_edges[area as usize].unwrap_or((0.0, fallback_below));
+        (scroll_fade_strength(above), scroll_fade_strength(below))
     }
 
     pub fn title(&self, window_id: window::Id) -> String {
@@ -1391,23 +1468,19 @@ impl OrbsiApp {
                 } else {
                     target
                 };
-                self.navigate_to_pane(next, true);
-                Task::none()
+                self.navigate_to_pane(next, true)
             }
-            Message::SelectPane(target) => {
-                self.navigate_to_pane(target, true);
-                Task::none()
-            }
+            Message::SelectPane(target) => self.navigate_to_pane(target, true),
             Message::NextPane => {
                 let next = self.pane.next();
-                self.navigate_to_pane(next, true);
-                Task::none()
+                self.navigate_to_pane(next, true)
             }
             Message::GoBackPane => {
                 if let Some(prev) = self.pane_history.pop() {
-                    self.navigate_to_pane(prev, false);
+                    self.navigate_to_pane(prev, false)
+                } else {
+                    Task::none()
                 }
-                Task::none()
             }
             Message::ToggleViewMenu => {
                 if self.tutorial_step.is_some() {
@@ -1465,7 +1538,7 @@ impl OrbsiApp {
                 } else if self.title_tools_open || self.title_tools_hovered {
                     self.close_title_tools(false);
                 } else if self.pane != ActivePane::Nodes {
-                    self.navigate_to_pane(ActivePane::Nodes, true);
+                    return self.navigate_to_pane(ActivePane::Nodes, true);
                 }
                 Task::none()
             }
@@ -2638,6 +2711,23 @@ impl OrbsiApp {
                     Task::batch([close_mini, stop_and_exit])
                 }
             },
+            Message::ListScrolled(area, vp) => {
+                let above = vp.absolute_offset().y.max(0.0);
+                let max_y = (vp.content_bounds().height - vp.bounds().height).max(0.0);
+                let below = (max_y - above).max(0.0);
+                self.scroll_edges[area as usize] = Some((above, below));
+                Task::none()
+            }
+            Message::GleaningUserCountsLoaded(res) => {
+                self.gleaning_counts_fetching = false;
+                if let Ok(counts) = res {
+                    self.gleaning_user_counts = counts.clone();
+                    self.gleaning_counts_fetched_at = Some(Instant::now());
+                    self.update_state.cached_user_counts = counts;
+                    let _ = self.update_state.save(&self.paths);
+                }
+                Task::none()
+            }
             Message::Noop => Task::none(),
         }
     }
@@ -4496,13 +4586,24 @@ impl OrbsiApp {
                     }
                 }
 
+                let (top_s, bot_s) = self.scroll_fade_strengths(
+                    ScrollArea::Nodes,
+                    (visible_len as f32 * 44.0 - 264.0).max(0.0),
+                );
+                let nodes_scroll = scrollable(rows_col)
+                    .id(iced::widget::Id::new("orbsi-node-list"))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .direction(thin_v_scroll())
+                    .style(move |_, _| thin_scrollbar_style(pal))
+                    .on_scroll(|vp| Message::ListScrolled(ScrollArea::Nodes, vp));
                 list_stack = list_stack.push(
-                    scrollable(rows_col)
-                        .id(iced::widget::Id::new("orbsi-node-list"))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .direction(thin_v_scroll())
-                        .style(move |_, _| thin_scrollbar_style(pal)),
+                    stack![
+                        nodes_scroll,
+                        scroll_fade_overlay(pal.window_bg, top_s, bot_s),
+                    ]
+                    .width(Length::Fill)
+                    .height(Length::Fill),
                 );
             }
 
@@ -4766,13 +4867,25 @@ impl OrbsiApp {
             }
         }
 
+        let (top_s, bot_s) = self.scroll_fade_strengths(
+            ScrollArea::Subs,
+            (self.profiles.len() as f32 * 64.0 + 116.0 - 300.0).max(0.0),
+        );
+        let subs_scroll = scrollable(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .direction(thin_v_scroll())
+            .style(move |_, _| thin_scrollbar_style(pal))
+            .on_scroll(|vp| Message::ListScrolled(ScrollArea::Subs, vp));
+
         column![
             header,
-            scrollable(body)
-                .width(Length::Fill)
-                .height(Length::Fixed(300.0))
-                .direction(thin_v_scroll())
-                .style(move |_, _| thin_scrollbar_style(pal)),
+            stack![
+                subs_scroll,
+                scroll_fade_overlay(pal.window_bg, top_s, bot_s),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fixed(300.0)),
         ]
         .width(Length::Fill)
         .height(Length::Fixed(336.0))
@@ -5150,13 +5263,22 @@ impl OrbsiApp {
             body = body.push(banner_box(true, warn, pal, eff, None));
         }
 
+        let (top_s, bot_s) = self.scroll_fade_strengths(ScrollArea::Settings, SCROLL_FADE_HEIGHT);
+        let settings_scroll = scrollable(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .direction(thin_v_scroll())
+            .style(move |_, _| thin_scrollbar_style(pal))
+            .on_scroll(|vp| Message::ListScrolled(ScrollArea::Settings, vp));
+
         column![
             header,
-            scrollable(body)
-                .width(Length::Fill)
-                .height(Length::Fixed(300.0))
-                .direction(thin_v_scroll())
-                .style(move |_, _| thin_scrollbar_style(pal)),
+            stack![
+                settings_scroll,
+                scroll_fade_overlay(pal.window_bg, top_s, bot_s),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fixed(300.0)),
         ]
         .width(Length::Fill)
         .height(Length::Fixed(336.0))
@@ -5387,13 +5509,6 @@ impl OrbsiApp {
                         rose_fg,
                         rose_bg,
                         DONATE_URL,
-                    ),
-                    make_warm_chip(
-                        PhosphorIcon::ChatsCircleDuotone,
-                        "QQ 群",
-                        warm_ink,
-                        warm_chip_bg,
-                        QQ_GROUP_URL,
                     ),
                     Space::new().width(Length::Fill),
                     check_btn,
@@ -5659,6 +5774,7 @@ impl OrbsiApp {
         };
 
         let make_work_card = |icon_handle: Option<image::Handle>,
+                              slug: &'static str,
                               name: &'static str,
                               tag: &'static str,
                               is_current: bool,
@@ -5727,18 +5843,32 @@ impl OrbsiApp {
                 ..Default::default()
             });
 
+            let mut title_row = row![
+                text(name)
+                    .font(FONT_SEMIBOLD)
+                    .size(14)
+                    .color(pal.text_primary),
+                badge,
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center);
+
+            if let Some(&users) = self.gleaning_user_counts.get(slug) {
+                if users > 0 {
+                    title_row = title_row.push(
+                        text(format!("{} 人使用", format_count(users)))
+                            .font(FONT_REGULAR)
+                            .size(12)
+                            .color(pal.text_muted)
+                            .wrapping(text::Wrapping::None),
+                    );
+                }
+            }
+
             let mut row_content = row![
                 tile,
                 column![
-                    row![
-                        text(name)
-                            .font(FONT_SEMIBOLD)
-                            .size(14)
-                            .color(pal.text_primary),
-                        badge,
-                    ]
-                    .spacing(6)
-                    .align_y(Vertical::Center),
+                    title_row,
                     text(summary)
                         .font(FONT_REGULAR)
                         .size(12)
@@ -5818,6 +5948,7 @@ impl OrbsiApp {
                 column![
                     make_work_card(
                         None,
+                        "orbsi",
                         "Orbsi",
                         "正在使用",
                         true,
@@ -5826,6 +5957,7 @@ impl OrbsiApp {
                     ),
                     make_work_card(
                         Some(self.gleaning_winshun.clone()),
+                        "winshun",
                         "Win顺",
                         "开源",
                         false,
@@ -5834,6 +5966,7 @@ impl OrbsiApp {
                     ),
                     make_work_card(
                         Some(self.gleaning_macshun.clone()),
+                        "macshun",
                         "Mac顺",
                         "开源",
                         false,
@@ -5854,13 +5987,30 @@ impl OrbsiApp {
                 .align_x(Horizontal::Center),
             );
 
+        let about_overflow = if self.update_available.is_some()
+            || self.update_error.is_some()
+            || self.update_status_msg.is_some()
+        {
+            SCROLL_FADE_HEIGHT
+        } else {
+            0.0
+        };
+        let (top_s, bot_s) = self.scroll_fade_strengths(ScrollArea::About, about_overflow);
+        let about_scroll = scrollable(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .direction(thin_v_scroll())
+            .style(move |_, _| thin_scrollbar_style(pal))
+            .on_scroll(|vp| Message::ListScrolled(ScrollArea::About, vp));
+
         column![
             header,
-            scrollable(body)
-                .width(Length::Fill)
-                .height(Length::Fixed(300.0))
-                .direction(thin_v_scroll())
-                .style(move |_, _| thin_scrollbar_style(pal)),
+            stack![
+                about_scroll,
+                scroll_fade_overlay(pal.window_bg, top_s, bot_s),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fixed(300.0)),
         ]
         .width(Length::Fill)
         .height(Length::Fixed(336.0))
