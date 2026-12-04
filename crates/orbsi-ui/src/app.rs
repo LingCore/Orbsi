@@ -225,6 +225,7 @@ pub enum Message {
     ToggleOverrideDns,
     ToggleIpv6,
     ToggleShowDonate,
+    HideDonate,
     ToggleAutoCheckUpdates,
     DonateHoverChanged(bool),
     DonateClicked,
@@ -2037,6 +2038,20 @@ impl OrbsiApp {
                 }
                 self.tutorial_cache.clear();
                 self.save_settings_quiet();
+                Task::none()
+            }
+            Message::HideDonate => {
+                if self.settings.show_donate {
+                    self.settings.show_donate = false;
+                    self.toggle_donate_t = 0.0;
+                    self.donate_hovered = false;
+                    self.donate_hover_t = 0.0;
+                    self.donate_burst_t = 0.0;
+                    self.donate_thanks_t = 0.0;
+                    self.donate_cache.clear();
+                    self.tutorial_cache.clear();
+                    self.save_settings_quiet();
+                }
                 Task::none()
             }
             Message::ToggleAutoCheckUpdates => {
@@ -6328,69 +6343,54 @@ impl OrbsiApp {
                 text(donate_label)
                     .font(FONT_SEMIBOLD)
                     .size(12)
-                    .color(donate_fg)
                     .wrapping(text::Wrapping::None),
             ]
             .spacing(2)
             .align_y(Vertical::Center);
 
-            let donate_pill = button(
+            let donate_main_btn = button(
                 container(pill_content)
                     .height(Length::Fill)
                     .padding(Padding {
                         top: 0.0,
-                        right: 10.0,
+                        right: 4.0,
                         bottom: 0.0,
                         left: 5.0,
                     })
                     .align_x(Horizontal::Center)
                     .align_y(Vertical::Center),
             )
-            .height(Length::Fixed(28.0))
+            .height(Length::Fill)
             .padding(0)
             .style(move |_, status| {
-                let hot = matches!(status, button::Status::Hovered | button::Status::Pressed)
-                    || donate_hovered
-                    || donate_thanks;
-                let (c0, c1, border_col) = if is_dark {
-                    if hot {
-                        (
-                            Color::from_rgb8(66, 28, 44),
-                            Color::from_rgb8(88, 34, 54),
-                            Color::from_rgb8(244, 114, 146),
-                        )
-                    } else {
-                        (
-                            Color::from_rgb8(42, 22, 31),
-                            Color::from_rgb8(54, 25, 38),
-                            Color::from_rgb8(116, 48, 72),
-                        )
-                    }
-                } else if hot {
-                    (
-                        Color::from_rgb8(255, 226, 234),
-                        Color::from_rgb8(255, 206, 220),
-                        Color::from_rgb8(244, 63, 94),
-                    )
-                } else {
-                    (
-                        Color::from_rgb8(255, 241, 244),
-                        Color::from_rgb8(255, 228, 235),
-                        Color::from_rgb8(253, 164, 175),
-                    )
+                let (bg, fg) = match status {
+                    button::Status::Pressed => (
+                        Some(Background::Color(Color {
+                            a: if is_dark { 0.24 } else { 0.14 },
+                            ..donate_fg
+                        })),
+                        donate_fg,
+                    ),
+                    button::Status::Hovered => (
+                        Some(Background::Color(Color {
+                            a: if is_dark { 0.12 } else { 0.07 },
+                            ..donate_fg
+                        })),
+                        donate_fg,
+                    ),
+                    _ => (None, donate_fg),
                 };
-                let grad = Gradient::Linear(
-                    Linear::new(std::f32::consts::FRAC_PI_4)
-                        .add_stop(0.0, c0)
-                        .add_stop(1.0, c1),
-                );
                 button::Style {
-                    background: Some(Background::Gradient(grad)),
-                    text_color: donate_fg,
+                    background: bg,
+                    text_color: fg,
                     border: Border {
-                        width: 1.0,
-                        color: border_col,
-                        radius: Radius::from(14.0),
+                        radius: Radius {
+                            top_left: 13.0,
+                            top_right: 0.0,
+                            bottom_right: 0.0,
+                            bottom_left: 13.0,
+                        },
+                        ..Default::default()
                     },
                     shadow: Shadow::default(),
                     snap: true,
@@ -6398,8 +6398,104 @@ impl OrbsiApp {
             })
             .on_press(Message::DonateClicked);
 
+            let close_x_col = Color {
+                a: if donate_hovered { 0.92 } else { 0.62 },
+                ..donate_fg
+            };
+            let close_donate_btn = button(
+                container(phosphor(PhosphorIcon::XRegular, 10.0, eff, close_x_col))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .width(Length::Fixed(18.0))
+            .height(Length::Fixed(18.0))
+            .padding(0)
+            .style(move |_, status| {
+                let bg = match status {
+                    button::Status::Pressed => Some(Background::Color(Color {
+                        a: if is_dark { 0.34 } else { 0.24 },
+                        ..donate_fg
+                    })),
+                    button::Status::Hovered => Some(Background::Color(Color {
+                        a: if is_dark { 0.22 } else { 0.16 },
+                        ..donate_fg
+                    })),
+                    _ => None,
+                };
+                button::Style {
+                    background: bg,
+                    text_color: donate_fg,
+                    border: Border {
+                        radius: Radius::from(9.0),
+                        ..Default::default()
+                    },
+                    shadow: Shadow::default(),
+                    snap: true,
+                }
+            })
+            .on_press(Message::HideDonate);
+
+            let hot = donate_hovered || donate_thanks;
+            let (c0, c1, border_col) = if is_dark {
+                if hot {
+                    (
+                        Color::from_rgb8(66, 28, 44),
+                        Color::from_rgb8(88, 34, 54),
+                        Color::from_rgb8(244, 114, 146),
+                    )
+                } else {
+                    (
+                        Color::from_rgb8(42, 22, 31),
+                        Color::from_rgb8(54, 25, 38),
+                        Color::from_rgb8(116, 48, 72),
+                    )
+                }
+            } else if hot {
+                (
+                    Color::from_rgb8(255, 226, 234),
+                    Color::from_rgb8(255, 206, 220),
+                    Color::from_rgb8(244, 63, 94),
+                )
+            } else {
+                (
+                    Color::from_rgb8(255, 241, 244),
+                    Color::from_rgb8(255, 228, 235),
+                    Color::from_rgb8(253, 164, 175),
+                )
+            };
+
+            let donate_capsule = container(
+                row![
+                    donate_main_btn,
+                    close_donate_btn,
+                    Space::new().width(4.0),
+                ]
+                .spacing(1)
+                .align_y(Vertical::Center)
+                .height(Length::Fill),
+            )
+            .height(Length::Fixed(28.0))
+            .style(move |_| {
+                let grad = Gradient::Linear(
+                    Linear::new(std::f32::consts::FRAC_PI_4)
+                        .add_stop(0.0, c0)
+                        .add_stop(1.0, c1),
+                );
+                container::Style {
+                    background: Some(Background::Gradient(grad)),
+                    border: Border {
+                        width: 1.0,
+                        color: border_col,
+                        radius: Radius::from(14.0),
+                    },
+                    ..Default::default()
+                }
+            });
+
             right_group = right_group.push(
-                mouse_area(donate_pill)
+                mouse_area(donate_capsule)
                     .on_enter(Message::DonateHoverChanged(true))
                     .on_exit(Message::DonateHoverChanged(false)),
             );
