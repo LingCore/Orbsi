@@ -28,7 +28,14 @@ fn main() -> iced::Result {
     window_win::enable_per_monitor_dpi_awareness();
 
     #[cfg(windows)]
-    let _single_instance = match window_win::acquire_single_instance(MAIN_WINDOW_TITLE, MINI_WINDOW_TITLE) {
+    let silent_autostart = std::env::args().any(|a| a.eq_ignore_ascii_case("--autostart"));
+
+    #[cfg(windows)]
+    let _single_instance = match window_win::acquire_single_instance(
+        MAIN_WINDOW_TITLE,
+        MINI_WINDOW_TITLE,
+        silent_autostart,
+    ) {
         Some(guard) => guard,
         None => return Ok(()),
     };

@@ -95,7 +95,10 @@ pub struct AppSettings {
     /// Whether the 2-step onboarding tutorial has been completed or skipped.
     #[serde(default)]
     pub onboarding_done: bool,
-    /// Whether Orbsi checks 拾穗发布服务 automatically for newer releases.
+    /// Whether Orbsi launches silently to the system tray on Windows sign-in (`--autostart`).
+    #[serde(default)]
+    pub launch_on_startup: bool,
+    /// Whether Orbsi checks for newer releases automatically.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default)]
@@ -120,6 +123,7 @@ impl Default for AppSettings {
             ui_scale_percent: None,
             disclaimer_accepted: false,
             onboarding_done: false,
+            launch_on_startup: false,
             auto_check_updates: true,
             active_profile_id: None,
             selected_node: None,

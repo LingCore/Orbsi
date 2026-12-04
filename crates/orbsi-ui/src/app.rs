@@ -239,6 +239,7 @@ pub enum Message {
     DeclineDisclaimer,
     OpenDisclaimerPreview,
     CloseDisclaimerPreview,
+    ToggleLaunchOnStartup,
     ToggleAutoCheckUpdates,
     TitleToolsHoverChanged(bool),
     TitleToolsHoverGraceTick(u64),
@@ -310,6 +311,7 @@ pub struct OrbsiApp {
     toggle_rules_t: f32,
     toggle_dns_t: f32,
     toggle_ipv6_t: f32,
+    toggle_autostart_t: f32,
     toggle_auto_update_t: f32,
     testing_delays: bool,
     importing_busy: bool,
@@ -364,6 +366,7 @@ pub struct OrbsiApp {
     display_plan: DisplayPlan,
     pending_monitor_refit: bool,
     initial_centered: bool,
+    started_silently: bool,
     #[cfg(windows)]
     main_hwnd: Option<isize>,
     #[cfg(windows)]
@@ -383,6 +386,12 @@ impl OrbsiApp {
         let paths = AppPaths::default_app().expect("init Orbsi AppPaths");
         let engine = ProxyEngine::new(paths.clone());
         let mut settings = paths.load_settings();
+        #[cfg(windows)]
+        {
+            settings.launch_on_startup = window_win::is_autostart_enabled();
+        }
+        let silent_autostart = std::env::args().any(|a| a.eq_ignore_ascii_case("--autostart"))
+            && settings.disclaimer_accepted;
         let profiles = paths.load_profiles();
         let (active_raw_yaml, nodes) =
             load_active_profile_state(&paths, &profiles, &mut settings);
@@ -428,6 +437,7 @@ impl OrbsiApp {
                 DESIGN_HEIGHT * display_plan.app_scale_factor,
             ),
             position: window::Position::Centered,
+            visible: !silent_autostart,
             resizable: false,
             decorations: false,
             transparent: false,
@@ -448,6 +458,7 @@ impl OrbsiApp {
         let init_rules_t = if settings.use_global_rules { 1.0 } else { 0.0 };
         let init_dns_t = if settings.override_dns { 1.0 } else { 0.0 };
         let init_ipv6_t = if settings.ipv6 { 1.0 } else { 0.0 };
+        let init_autostart_t = if settings.launch_on_startup { 1.0 } else { 0.0 };
         let init_auto_update_t = if settings.auto_check_updates { 1.0 } else { 0.0 };
 
         let app = Self {
@@ -478,6 +489,7 @@ impl OrbsiApp {
             toggle_rules_t: init_rules_t,
             toggle_dns_t: init_dns_t,
             toggle_ipv6_t: init_ipv6_t,
+            toggle_autostart_t: init_autostart_t,
             toggle_auto_update_t: init_auto_update_t,
             testing_delays: false,
             importing_busy: false,
@@ -523,12 +535,13 @@ impl OrbsiApp {
             world_map_cache: canvas::Cache::new(),
             sparkline_cache: canvas::Cache::new(),
             donut_cache: canvas::Cache::new(),
-            window_focused: true,
+            window_focused: !silent_autostart,
             main_window_id: Some(main_id),
             mini_window_id: None,
             display_plan,
             pending_monitor_refit: false,
             initial_centered: false,
+            started_silently: silent_autostart,
             #[cfg(windows)]
             main_hwnd: None,
             #[cfg(windows)]
@@ -982,6 +995,11 @@ impl OrbsiApp {
         let rules_target = if self.settings.use_global_rules { 1.0_f32 } else { 0.0_f32 };
         let dns_target = if self.settings.override_dns { 1.0_f32 } else { 0.0_f32 };
         let ipv6_target = if self.settings.ipv6 { 1.0_f32 } else { 0.0_f32 };
+        let autostart_target = if self.settings.launch_on_startup {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
         let auto_upd_target = if self.settings.auto_check_updates {
             1.0_f32
         } else {
@@ -996,6 +1014,7 @@ impl OrbsiApp {
             || (rules_target - self.toggle_rules_t).abs() > 0.0
             || (dns_target - self.toggle_dns_t).abs() > 0.0
             || (ipv6_target - self.toggle_ipv6_t).abs() > 0.0
+            || (autostart_target - self.toggle_autostart_t).abs() > 0.0
             || (auto_upd_target - self.toggle_auto_update_t).abs() > 0.0;
         let continuous_animating = self.window_focused
             && (self.is_connected()
@@ -1073,6 +1092,9 @@ impl OrbsiApp {
                         if !self.initial_centered {
                             self.initial_centered = true;
                             window_win::center_window_in_monitor_work_area(h);
+                            if self.started_silently {
+                                window_win::trim_working_set();
+                            }
                         }
                         return task;
                     }
@@ -2097,6 +2119,29 @@ impl OrbsiApp {
                 self.disclaimer_preview_open = false;
                 Task::none()
             }
+            Message::ToggleLaunchOnStartup => {
+                let next = !self.settings.launch_on_startup;
+                #[cfg(windows)]
+                {
+                    match window_win::set_autostart_enabled(next) {
+                        Ok(()) => {
+                            self.settings.launch_on_startup = next;
+                            self.anim_last_tick = Instant::now();
+                            self.save_settings_quiet();
+                        }
+                        Err(e) => {
+                            self.banner_msg = Some((true, e));
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    self.settings.launch_on_startup = next;
+                    self.anim_last_tick = Instant::now();
+                    self.save_settings_quiet();
+                }
+                Task::none()
+            }
             Message::ToggleAutoCheckUpdates => {
                 self.settings.auto_check_updates = !self.settings.auto_check_updates;
                 self.anim_last_tick = Instant::now();
@@ -2512,10 +2557,12 @@ impl OrbsiApp {
                 let rules_target = if self.settings.use_global_rules { 1.0 } else { 0.0 };
                 let dns_target = if self.settings.override_dns { 1.0 } else { 0.0 };
                 let ipv6_target = if self.settings.ipv6 { 1.0 } else { 0.0 };
+                let autostart_target = if self.settings.launch_on_startup { 1.0 } else { 0.0 };
                 let auto_upd_target = if self.settings.auto_check_updates { 1.0 } else { 0.0 };
                 step_exp_toward(&mut self.toggle_rules_t, rules_target, 22.0, dt);
                 step_exp_toward(&mut self.toggle_dns_t, dns_target, 22.0, dt);
                 step_exp_toward(&mut self.toggle_ipv6_t, ipv6_target, 22.0, dt);
+                step_exp_toward(&mut self.toggle_autostart_t, autostart_target, 22.0, dt);
                 step_exp_toward(&mut self.toggle_auto_update_t, auto_upd_target, 22.0, dt);
 
                 Task::none()
@@ -5354,7 +5401,23 @@ impl OrbsiApp {
 
         body = body.push(scale_card);
 
-        // 4b. Auto check updates toggle (Win顺-compatible 拾穗发布服务)
+        // 4b. Launch silently on Windows sign-in (`--autostart`, tray-only)
+        body = body.push(toggle_card(
+            if self.settings.launch_on_startup {
+                PhosphorIcon::PlugsConnectedFill
+            } else {
+                PhosphorIcon::PlugsConnectedDuotone
+            },
+            "开机静默自启",
+            "随 Windows 登录后台启动到托盘，不弹出主窗口",
+            self.settings.launch_on_startup,
+            self.toggle_autostart_t,
+            pal,
+            eff,
+            Message::ToggleLaunchOnStartup,
+        ));
+
+        // 4c. Auto check updates toggle
         body = body.push(toggle_card(
             if self.settings.auto_check_updates {
                 PhosphorIcon::CloudArrowDownFill

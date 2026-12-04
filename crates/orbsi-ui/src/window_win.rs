@@ -811,7 +811,11 @@ pub fn wait_for_quit_event_blocking() -> bool {
 }
 
 #[cfg(windows)]
-pub fn acquire_single_instance(main_title: &str, mini_title: &str) -> Option<SingleInstanceGuard> {
+pub fn acquire_single_instance(
+    main_title: &str,
+    mini_title: &str,
+    silent: bool,
+) -> Option<SingleInstanceGuard> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
@@ -826,6 +830,10 @@ pub fn acquire_single_instance(main_title: &str, mini_title: &str) -> Option<Sin
             return None;
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if silent {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+                return None;
+            }
             // If the mini bar is currently open, sending WM_CLOSE expands the main window cleanly
             // (matching Tokline: a second launch while mini is active expands instead of showing hidden main).
             let mini_w: Vec<u16> = mini_title.encode_utf16().chain(std::iter::once(0)).collect();
@@ -856,5 +864,118 @@ pub fn acquire_single_instance(main_title: &str, mini_title: &str) -> Option<Sin
             return None;
         }
         Some(SingleInstanceGuard { handle })
+    }
+}
+
+#[cfg(windows)]
+const AUTOSTART_RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+#[cfg(windows)]
+const AUTOSTART_VALUE_NAME: &str = "Orbsi";
+
+/// Returns whether `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Orbsi` is registered.
+#[cfg(windows)]
+pub fn is_autostart_enabled() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
+        REG_VALUE_TYPE,
+    };
+
+    let subkey: Vec<u16> = AUTOSTART_RUN_SUBKEY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_name: Vec<u16> = AUTOSTART_VALUE_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut val_type = REG_VALUE_TYPE(0);
+        let mut byte_len: u32 = 0;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut val_type),
+            None,
+            Some(&mut byte_len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        ok && val_type == REG_SZ && byte_len > 2
+    }
+}
+
+/// Registers or removes silent background autostart (`"<exe>" --autostart`) under HKCU Run.
+#[cfg(windows)]
+pub fn set_autostart_enabled(enable: bool) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_SZ,
+    };
+
+    let subkey: Vec<u16> = AUTOSTART_RUN_SUBKEY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_name: Vec<u16> = AUTOSTART_VALUE_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut hkey = HKEY::default();
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .ok()
+        .map_err(|e| format!("打开开机自启注册表项失败: {e}"))?;
+
+        let result = if enable {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("定位当前程序路径失败: {e}"))?;
+            let cmd = format!("\"{}\" --autostart", exe.display());
+            let data_w: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = std::slice::from_raw_parts(
+                data_w.as_ptr() as *const u8,
+                data_w.len() * std::mem::size_of::<u16>(),
+            );
+            RegSetValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                Some(0),
+                REG_SZ,
+                Some(bytes),
+            )
+            .ok()
+            .map_err(|e| format!("写入开机自启项失败: {e}"))
+        } else {
+            let err = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
+            if err.is_ok() || err == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(format!("移除开机自启项失败: {err:?}"))
+            }
+        };
+
+        let _ = RegCloseKey(hkey);
+        result
     }
 }

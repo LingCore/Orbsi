@@ -129,6 +129,7 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     StopRunningOrbsi(ExpandConstant('{app}'));
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Orbsi');
     if IsAdminInstallMode then
     begin
       Exec(ExpandConstant('{sys}\sc.exe'), 'delete OrbsiTunHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
