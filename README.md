@@ -47,3 +47,4 @@ cargo build --release --workspace
 
 - Orbsi source code: [MIT](LICENSE)
 - Bundled font (`Sarasa UI SC`): [SIL Open Font License 1.1](assets/fonts/SarasaUiSC-LICENSE.txt)
+- UI icons (`Phosphor Icons` fill & duotone): [MIT](assets/icons/phosphor/LICENSE)

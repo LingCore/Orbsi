@@ -4,6 +4,7 @@ use iced::widget::{button, column, container, row, scrollable, text, text_input,
 use iced::{Background, Border, Color, Element, Length, Shadow};
 
 use crate::assets::{FONT_REGULAR, FONT_SEMIBOLD};
+use crate::icons::{phosphor, PhosphorIcon};
 use crate::theme::OrbsiPalette;
 
 pub fn hairline<'a, M: 'a>(col: Color) -> Element<'a, M> {
@@ -40,21 +41,30 @@ pub fn banner_box<'a, M: Clone + 'a>(
     is_err: bool,
     msg: &'a str,
     pal: OrbsiPalette,
+    effective_scale: f32,
     on_dismiss: Option<M>,
 ) -> Element<'a, M> {
     let fg = if is_err { pal.danger } else { pal.success };
-    let mut content = row![text(msg)
-        .font(FONT_REGULAR)
-        .size(12)
-        .color(fg)
-        .wrapping(text::Wrapping::WordOrGlyph)
-        .width(Length::Fill)]
+    let lead_icon = if is_err {
+        PhosphorIcon::WarningCircleFill
+    } else {
+        PhosphorIcon::CheckCircleFill
+    };
+    let mut content = row![
+        phosphor(lead_icon, 14.0, effective_scale, fg),
+        text(msg)
+            .font(FONT_REGULAR)
+            .size(12)
+            .color(fg)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .width(Length::Fill),
+    ]
     .spacing(6)
     .align_y(Vertical::Center);
 
     if let Some(dismiss_msg) = on_dismiss {
         let close_btn = button(
-            container(text("×").font(FONT_SEMIBOLD).size(12).color(fg))
+            container(phosphor(PhosphorIcon::XDuotone, 12.0, effective_scale, fg))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(iced::alignment::Horizontal::Center)
@@ -65,12 +75,9 @@ pub fn banner_box<'a, M: Clone + 'a>(
         .padding(0)
         .style(move |_, status| {
             let bg = match status {
-                button::Status::Hovered | button::Status::Pressed => Some(Background::Color(
-                    Color {
-                        a: 0.14,
-                        ..fg
-                    },
-                )),
+                button::Status::Hovered | button::Status::Pressed => {
+                    Some(Background::Color(Color { a: 0.14, ..fg }))
+                }
                 _ => None,
             };
             button::Style {
@@ -107,12 +114,15 @@ pub fn banner_box<'a, M: Clone + 'a>(
 }
 
 pub fn toggle_card<'a, M: Clone + 'a>(
+    icon: PhosphorIcon,
     title: &'a str,
     subtitle: &'a str,
     on: bool,
     pal: OrbsiPalette,
+    effective_scale: f32,
     msg: M,
 ) -> Element<'a, M> {
+    let icon_col = if on { pal.accent } else { pal.text_secondary };
     let thumb = container(Space::new().width(14).height(14)).style(move |_| container::Style {
         background: Some(Background::Color(Color::WHITE)),
         border: Border {
@@ -152,10 +162,15 @@ pub fn toggle_card<'a, M: Clone + 'a>(
     button(
         row![
             column![
-                text(title)
-                    .font(FONT_SEMIBOLD)
-                    .size(14)
-                    .color(pal.text_primary),
+                row![
+                    phosphor(icon, 15.0, effective_scale, icon_col),
+                    text(title)
+                        .font(FONT_SEMIBOLD)
+                        .size(14)
+                        .color(pal.text_primary),
+                ]
+                .spacing(5)
+                .align_y(Vertical::Center),
                 text(subtitle)
                     .font(FONT_REGULAR)
                     .size(12)

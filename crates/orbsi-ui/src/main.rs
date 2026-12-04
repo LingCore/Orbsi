@@ -4,6 +4,7 @@ mod app;
 mod assets;
 mod file_dialog;
 mod globe;
+mod icons;
 mod styles;
 mod theme;
 mod tray;

@@ -21,6 +21,7 @@ iced = { version = "0.14.0", default-features = false, features = [
   "tokio",
 ] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 orbsi-core = { path = "../orbsi-core" }
 serde_json = "1"
 tokio = { version = "1.43", features = ["rt-multi-thread", "sync", "time"] }

@@ -2393,6 +2393,7 @@ dependencies = [
  "raw-window-handle",
  "serde_json",
  "tauri-winres",
+ "tiny-skia",
  "tokio",
  "tray-icon",
  "url",
