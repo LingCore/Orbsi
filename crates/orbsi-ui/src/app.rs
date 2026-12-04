@@ -4213,10 +4213,13 @@ impl OrbsiApp {
         let region_code = active_node
             .map(|n| n.region_code.clone())
             .unwrap_or_else(|| "JP".to_string());
-        let delay_text = active_node
-            .and_then(|n| n.delay_ms)
-            .map(|d| format!("{d}ms"))
-            .unwrap_or_else(|| "—".to_string());
+        let (delay_text, hero_delay_col) = match active_node.and_then(|n| n.delay_ms) {
+            Some(d) => (format!("{d}ms"), delay_color(d, pal)),
+            None if active_node.map(|n| n.delay_failed).unwrap_or(false) => {
+                ("超时".to_string(), pal.danger)
+            }
+            None => ("—".to_string(), pal.text_muted),
+        };
 
         let (dot_col, status_text, status_col) = match &self.conn {
             ConnState::Connected { .. } => (pal.success, "已连接".to_string(), pal.success),
@@ -4293,7 +4296,7 @@ impl OrbsiApp {
                     text(delay_text)
                         .font(FONT_SEMIBOLD)
                         .size(12)
-                        .color(if connected { pal.success } else { pal.text_muted }),
+                        .color(hero_delay_col),
                     text("·").size(12).color(pal.text_muted),
                     text(proto)
                         .font(FONT_REGULAR)
@@ -4806,14 +4809,7 @@ impl OrbsiApp {
                         node.region_code.clone()
                     };
                     let (delay_str, delay_col) = if let Some(ms) = node.delay_ms {
-                        let c = if ms <= 120 {
-                            pal.success
-                        } else if ms <= 240 {
-                            pal.warning
-                        } else {
-                            pal.danger
-                        };
-                        (format!("{ms}ms"), c)
+                        (format!("{ms}ms"), delay_color(ms, pal))
                     } else if node.delay_failed {
                         ("超时".to_string(), pal.danger)
                     } else {
@@ -7253,6 +7249,20 @@ fn node_name_tooltip<'a>(
         .gap(4.0)
         .padding(8.0)
         .into()
+}
+
+/// Calibrated HTTP-204 URL-test latency color thresholds (matching Clash Verge / FlClash):
+/// - `<= 300ms`: green (fast — HK/JP/SG/TW & low-latency US)
+/// - `301..=600ms`: amber/yellow (usable — standard US/EU TLS+HTTP round-trip)
+/// - `> 600ms`: red (slow / congested)
+fn delay_color(ms: u32, pal: OrbsiPalette) -> Color {
+    if ms <= 300 {
+        pal.success
+    } else if ms <= 600 {
+        pal.warning
+    } else {
+        pal.danger
+    }
 }
 
 fn step_exp_toward(val: &mut f32, target: f32, rate: f32, dt: f32) -> bool {
