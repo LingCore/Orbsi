@@ -32,20 +32,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::assets::{
-    gleaning_avatar_handle, gleaning_macshun_handle, gleaning_winshun_handle,
-    logo_handle_for_physical_px, FONT_REGULAR, FONT_SEMIBOLD,
+    gleaning_avatar_handle, gleaning_macshun_handle, gleaning_winshun_handle, FONT_REGULAR,
+    FONT_SEMIBOLD,
 };
 use crate::file_dialog::pick_local_yaml_file;
 use crate::globe::{
     DonateCharmCanvas, DonutCanvas, EarthSwitchCanvas, GlowingDotCanvas, MiniWaveCanvas,
-    SparklineCanvas, TutorialSpotlightCanvas, WorldMapCanvas,
+    ModeSliderCanvas, OrbsiLogoCanvas, SparklineCanvas, TutorialSpotlightCanvas, WorldMapCanvas,
 };
 use crate::icons::{phosphor, PhosphorIcon};
 use crate::styles::{
     banner_box, card_style, custom_input_style, flat_icon_btn_style, format_bytes, format_speed,
-    format_speed_parts, hairline, infer_name_from_url, node_row_style, primary_btn_style,
-    secondary_btn_style, seg_btn_style, small_outline_btn_style, thin_scrollbar_style,
-    thin_v_scroll, toggle_card, tokline_segment_style, truncate_visual, vline,
+    format_speed_parts, hairline, infer_name_from_url, mode_slider_btn_style, node_row_style,
+    primary_btn_style, secondary_btn_style, seg_btn_style, small_outline_btn_style,
+    thin_scrollbar_style, thin_v_scroll, toggle_card, tokline_segment_style, truncate_visual,
+    vline,
 };
 use crate::theme::OrbsiPalette;
 #[cfg(windows)]
@@ -180,7 +181,15 @@ pub enum Message {
     TutorialSkip,
     ToggleConnect,
     EarthHoverChanged(bool),
-    ConnectDone(Result<String, String>),
+    ConnectDone {
+        gen_id: u64,
+        result: Result<String, String>,
+    },
+    ActiveNodeProbeDone {
+        gen_id: u64,
+        node_name: String,
+        delay_ms: Option<u32>,
+    },
     DisconnectDone,
 
     SelectMode(ProxyMode),
@@ -261,7 +270,6 @@ pub enum Message {
 pub struct OrbsiApp {
     paths: AppPaths,
     engine: ProxyEngine,
-    logo_handle: image::Handle,
     gleaning_avatar: image::Handle,
     gleaning_winshun: image::Handle,
     gleaning_macshun: image::Handle,
@@ -281,7 +289,17 @@ pub struct OrbsiApp {
     view_switcher_hovered: bool,
     view_menu_hovered: bool,
     view_menu_hover_gen: u64,
+    view_menu_t: f32,
     conn: ConnState,
+    connect_gen: u64,
+    conn_morph_t: f32,
+    mode_pill_t: f32,
+    mode_slider_cache: canvas::Cache,
+    logo_cache: canvas::Cache,
+    toggle_dns_t: f32,
+    toggle_ipv6_t: f32,
+    toggle_donate_t: f32,
+    toggle_auto_update_t: f32,
     testing_delays: bool,
     importing_busy: bool,
     helper_busy: bool,
@@ -378,7 +396,6 @@ impl OrbsiApp {
             initial_text_scale,
             settings.ui_scale_percent,
         );
-        let logo_phys_px = (32.0 * display_plan.effective_scale()).round() as u32;
 
         #[cfg(windows)]
         let tray = OrbsiTray::create().ok();
@@ -415,10 +432,15 @@ impl OrbsiApp {
         let auto_updates = settings.auto_check_updates;
         let startup_banner = post_notice.map(|n| (n.is_error, n.message));
 
+        let init_mode_t = mode_to_pill_pos(settings.mode);
+        let init_dns_t = if settings.override_dns { 1.0 } else { 0.0 };
+        let init_ipv6_t = if settings.ipv6 { 1.0 } else { 0.0 };
+        let init_donate_t = if settings.show_donate { 1.0 } else { 0.0 };
+        let init_auto_update_t = if settings.auto_check_updates { 1.0 } else { 0.0 };
+
         let app = Self {
             paths,
-            engine,
-            logo_handle: logo_handle_for_physical_px(logo_phys_px),
+            engine: engine.clone(),
             gleaning_avatar: gleaning_avatar_handle(),
             gleaning_winshun: gleaning_winshun_handle(),
             gleaning_macshun: gleaning_macshun_handle(),
@@ -436,7 +458,17 @@ impl OrbsiApp {
             view_switcher_hovered: false,
             view_menu_hovered: false,
             view_menu_hover_gen: 0,
+            view_menu_t: 0.0,
             conn: ConnState::Disconnected,
+            connect_gen: 0,
+            conn_morph_t: 0.0,
+            mode_pill_t: init_mode_t,
+            mode_slider_cache: canvas::Cache::new(),
+            logo_cache: canvas::Cache::new(),
+            toggle_dns_t: init_dns_t,
+            toggle_ipv6_t: init_ipv6_t,
+            toggle_donate_t: init_donate_t,
+            toggle_auto_update_t: init_auto_update_t,
             testing_delays: false,
             importing_busy: false,
             helper_busy: false,
@@ -502,6 +534,13 @@ impl OrbsiApp {
         };
         app.sync_tray();
 
+        let cleanup_task = Task::perform(
+            async move {
+                engine.cleanup_orphan_helper_core().await;
+            },
+            |_| Message::Noop,
+        );
+
         let startup_task = if auto_updates {
             let delay = if std::env::var_os("ORBSI_UPDATE_FEED").is_some() {
                 Duration::from_millis(600)
@@ -510,6 +549,7 @@ impl OrbsiApp {
             };
             Task::batch([
                 open_main.discard(),
+                cleanup_task,
                 Task::perform(
                     async move {
                         tokio::time::sleep(delay).await;
@@ -518,7 +558,7 @@ impl OrbsiApp {
                 ),
             ])
         } else {
-            open_main.discard()
+            Task::batch([open_main.discard(), cleanup_task])
         };
 
         (app, startup_task)
@@ -535,6 +575,7 @@ impl OrbsiApp {
         self.view_menu_open = false;
         self.view_menu_pinned = false;
         self.view_menu_hovered = false;
+        self.view_menu_t = 0.0;
     }
 
     fn schedule_view_menu_hover_grace(&mut self) -> Task<Message> {
@@ -643,6 +684,8 @@ impl OrbsiApp {
     }
 
     fn clear_hero_caches(&self) {
+        self.logo_cache.clear();
+        self.mode_slider_cache.clear();
         self.earth_cache.clear();
         self.donate_cache.clear();
         self.world_map_cache.clear();
@@ -691,10 +734,6 @@ impl OrbsiApp {
             (next.app_scale_factor - self.display_plan.app_scale_factor).abs() > 0.001;
         let dpi_changed = next.monitor.dpi != self.display_plan.monitor.dpi;
         self.display_plan = next;
-
-        // Refresh DPI-bucketed titlebar logo PNG so GPU sampling stays crisp ~1:1
-        let logo_phys_px = (32.0 * next.effective_scale()).round() as u32;
-        self.logo_handle = logo_handle_for_physical_px(logo_phys_px);
         if scale_changed || dpi_changed {
             self.clear_hero_caches();
         }
@@ -879,11 +918,33 @@ impl OrbsiApp {
         }
 
         // Animation VSync subscription:
-        // - Titlebar gear drawer is a finite ~190ms one-shot glide -> use native `window::frames()`
-        //   (zero OS thread-spawn latency, full native 60/120/144/240Hz silk, drops to 0% CPU on settle).
+        // - Short finite micro-transitions (~150-220ms: titlebar gear drawer, mode slider pill,
+        //   Settings toggle thumbs, ViewMenu lift-in, Earth connect morph) use native `window::frames()`
+        //   for instant native-Hz silk and immediately drop to strictly 0.000% CPU upon settle.
         // - Longer Earth / Donate animations use the 60fps-capped `vsync_60fps_stream` (energy-efficient).
-        let title_tools_animating = (self.title_tools_open && self.title_tools_t < 1.0)
-            || (!self.title_tools_open && self.title_tools_t > 0.0);
+        let mode_target = mode_to_pill_pos(self.settings.mode);
+        let conn_target = if self.is_connected() || self.is_connecting() {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let dns_target = if self.settings.override_dns { 1.0_f32 } else { 0.0_f32 };
+        let ipv6_target = if self.settings.ipv6 { 1.0_f32 } else { 0.0_f32 };
+        let donate_target = if self.settings.show_donate { 1.0_f32 } else { 0.0_f32 };
+        let auto_upd_target = if self.settings.auto_check_updates {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let finite_ui_animating = (self.title_tools_open && self.title_tools_t < 1.0)
+            || (!self.title_tools_open && self.title_tools_t > 0.0)
+            || (self.view_menu_open && self.view_menu_t < 1.0)
+            || (mode_target - self.mode_pill_t).abs() > 0.0
+            || (conn_target - self.conn_morph_t).abs() > 0.0
+            || (dns_target - self.toggle_dns_t).abs() > 0.0
+            || (ipv6_target - self.toggle_ipv6_t).abs() > 0.0
+            || (donate_target - self.toggle_donate_t).abs() > 0.0
+            || (auto_upd_target - self.toggle_auto_update_t).abs() > 0.0;
         let continuous_animating = self.window_focused
             && (self.is_connected()
                 || self.is_connecting()
@@ -895,7 +956,7 @@ impl OrbsiApp {
                 || self.donate_burst_t > 0.0
                 || self.donate_thanks_t > 0.0);
         if !self.is_mini_active() {
-            if title_tools_animating {
+            if finite_ui_animating {
                 subs.push(window::frames().map(Message::AnimTick));
             } else if continuous_animating {
                 subs.push(Subscription::run(vsync_60fps_stream));
@@ -1351,6 +1412,10 @@ impl OrbsiApp {
                     self.close_view_menu();
                 } else {
                     self.close_title_tools(false);
+                    if !self.view_menu_open {
+                        self.view_menu_t = 0.06;
+                        self.anim_last_tick = Instant::now();
+                    }
                     self.view_menu_open = true;
                     self.view_menu_pinned = true;
                 }
@@ -1363,6 +1428,10 @@ impl OrbsiApp {
             Message::ViewCaretHoverChanged(hovered) => {
                 if hovered && self.tutorial_step.is_none() {
                     self.close_title_tools(false);
+                    if !self.view_menu_open {
+                        self.view_menu_t = 0.06;
+                        self.anim_last_tick = Instant::now();
+                    }
                     self.view_menu_open = true;
                 }
                 Task::none()
@@ -1466,10 +1535,8 @@ impl OrbsiApp {
                 Task::none()
             }
             Message::ToggleConnect => {
-                if self.is_connecting() {
-                    return Task::none();
-                }
-                if self.is_connected() {
+                // Clicking Earth while connecting cancels cleanly instead of stranding the user!
+                if self.is_connecting() || self.is_connected() {
                     return self.start_disconnect();
                 }
                 let Some(raw_yaml) = self.active_raw_yaml.clone() else {
@@ -1483,23 +1550,94 @@ impl OrbsiApp {
                 self.start_connect(raw_yaml)
             }
 
-            Message::ConnectDone(Ok(ver)) => {
-                self.core_version_label = format!("Mihomo {ver}");
-                self.helper_state = query_helper_state();
-                self.conn = ConnState::Connected { core_version: ver };
-                self.banner_msg = None;
-                self.traffic_miss_count = 0;
-                self.anim_last_tick = Instant::now();
-                self.clear_hero_caches();
-                self.sync_tray();
-                Task::none()
+            Message::ConnectDone { gen_id, result } => {
+                // Discard stale async connect results (e.g. user clicked cancel or switched profile mid-connect)
+                if gen_id != self.connect_gen {
+                    if result.is_ok() {
+                        let engine = self.engine.clone();
+                        return Task::perform(
+                            async move {
+                                engine.stop_tun().await;
+                            },
+                            |_| Message::DisconnectDone,
+                        );
+                    }
+                    return Task::none();
+                }
+                match result {
+                    Ok(ver) => {
+                        self.core_version_label = format!("Mihomo {ver}");
+                        self.helper_state = query_helper_state();
+                        self.conn = ConnState::Connected { core_version: ver };
+                        self.banner_msg = None;
+                        self.traffic_miss_count = 0;
+                        self.anim_last_tick = Instant::now();
+                        self.clear_hero_caches();
+                        self.sync_tray();
+                        // Immediately probe the active node through the live controller (~250ms,
+                        // zero extra processes) so the Hero card shows real latency OR immediately
+                        // alerts the user if their chosen node is unresponsive!
+                        if self.settings.mode != ProxyMode::Direct {
+                            if let Some(node_name) =
+                                self.active_node().map(|n| n.name.clone())
+                            {
+                                let engine = self.engine.clone();
+                                return Task::perform(
+                                    async move {
+                                        let delay = engine.test_single_node_delay(&node_name).await;
+                                        (node_name, delay)
+                                    },
+                                    move |(node_name, delay_ms)| Message::ActiveNodeProbeDone {
+                                        gen_id,
+                                        node_name,
+                                        delay_ms,
+                                    },
+                                );
+                            }
+                        }
+                        Task::none()
+                    }
+                    Err(err) => {
+                        self.helper_state = query_helper_state();
+                        self.banner_msg = Some((true, err.clone()));
+                        self.conn = ConnState::Error(err);
+                        self.anim_last_tick = Instant::now();
+                        self.clear_hero_caches();
+                        self.sync_tray();
+                        Task::none()
+                    }
+                }
             }
-            Message::ConnectDone(Err(err)) => {
-                self.helper_state = query_helper_state();
-                self.banner_msg = Some((true, err.clone()));
-                self.conn = ConnState::Error(err);
-                self.clear_hero_caches();
-                self.sync_tray();
+            Message::ActiveNodeProbeDone {
+                gen_id,
+                node_name,
+                delay_ms,
+            } => {
+                if gen_id != self.connect_gen || !self.is_connected() {
+                    return Task::none();
+                }
+                if let Some(node) = self.nodes.iter_mut().find(|n| n.name == node_name) {
+                    node.delay_ms = delay_ms;
+                    node.delay_failed = delay_ms.is_none();
+                }
+                let still_selected = self
+                    .active_node()
+                    .is_some_and(|n| n.name == node_name);
+                if still_selected && delay_ms.is_none() && self.settings.mode != ProxyMode::Direct {
+                    self.banner_msg = Some((
+                        true,
+                        "已开启 TUN，但当前节点无响应，请点击下方其他节点切换或先测速".to_string(),
+                    ));
+                } else if still_selected && delay_ms.is_some() {
+                    // Clear any previous dead-node alert once the newly active node responds cleanly
+                    if self
+                        .banner_msg
+                        .as_ref()
+                        .is_some_and(|(is_err, m)| *is_err && m.contains("当前节点"))
+                    {
+                        self.banner_msg = None;
+                    }
+                }
                 Task::none()
             }
             Message::DisconnectDone => {
@@ -1512,6 +1650,8 @@ impl OrbsiApp {
                     return Task::none();
                 }
                 self.settings.mode = mode;
+                self.anim_last_tick = Instant::now();
+                self.mode_slider_cache.clear();
                 self.save_settings_quiet();
                 self.sync_tray();
                 if self.is_connected() {
@@ -1565,10 +1705,29 @@ impl OrbsiApp {
                 self.sync_tray();
                 if self.is_connected() {
                     let engine = self.engine.clone();
+                    let gen_id = self.connect_gen;
+                    let should_probe = self.settings.mode != ProxyMode::Direct;
                     return Task::perform(
-                        async move { engine.select_node(&name).await },
-                        |res| match res {
-                            Ok(()) => Message::Noop,
+                        async move {
+                            match engine.select_node(&name).await {
+                                Ok(()) => {
+                                    let delay = if should_probe {
+                                        Some(engine.test_single_node_delay(&name).await)
+                                    } else {
+                                        None
+                                    };
+                                    Ok((name, delay))
+                                }
+                                Err(e) => Err(e),
+                            }
+                        },
+                        move |res| match res {
+                            Ok((node_name, Some(delay_ms))) => Message::ActiveNodeProbeDone {
+                                gen_id,
+                                node_name,
+                                delay_ms,
+                            },
+                            Ok((_, None)) => Message::Noop,
                             Err(e) => Message::NodeSyncErr(e),
                         },
                     );
@@ -1665,7 +1824,7 @@ impl OrbsiApp {
                             return Task::none();
                         }
                     };
-                    self.commit_imported_profile(
+                    return self.commit_imported_profile(
                         None,
                         label,
                         ProfileSource::LocalFile {
@@ -1673,7 +1832,6 @@ impl OrbsiApp {
                         },
                         &raw_input,
                     );
-                    return Task::none();
                 }
                 self.importing_busy = true;
                 self.banner_msg = Some((false, "正在拉取并解析订阅配置…".to_string()));
@@ -1693,7 +1851,7 @@ impl OrbsiApp {
                         let name = fetched
                             .suggested_name
                             .unwrap_or_else(|| infer_name_from_url(&url));
-                        self.commit_imported_profile(
+                        return self.commit_imported_profile(
                             None,
                             name,
                             ProfileSource::Url { url },
@@ -1734,7 +1892,7 @@ impl OrbsiApp {
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or("本地配置")
                             .to_string();
-                        self.commit_imported_profile(
+                        return self.commit_imported_profile(
                             None,
                             name,
                             ProfileSource::LocalFile {
@@ -1800,7 +1958,7 @@ impl OrbsiApp {
                             self.profiles.iter().find(|p| p.id == profile_id).cloned()
                         {
                             let name = fetched.suggested_name.unwrap_or(existing.name);
-                            self.commit_imported_profile(
+                            return self.commit_imported_profile(
                                 Some(existing.id),
                                 name,
                                 existing.source,
@@ -1830,7 +1988,10 @@ impl OrbsiApp {
                             self.nodes = nodes;
                             self.save_settings_quiet();
                             self.sync_tray();
-                            if self.active_raw_yaml.is_none() && self.is_connected() {
+                            if self.is_connected() || self.is_connecting() {
+                                if let Some(next_raw) = self.active_raw_yaml.clone() {
+                                    return self.start_connect(next_raw);
+                                }
                                 return self.start_disconnect();
                             }
                         }
@@ -1844,6 +2005,7 @@ impl OrbsiApp {
 
             Message::ToggleOverrideDns => {
                 self.settings.override_dns = !self.settings.override_dns;
+                self.anim_last_tick = Instant::now();
                 self.save_settings_quiet();
                 if self.is_connected() {
                     if let Some(raw) = self.active_raw_yaml.clone() {
@@ -1854,6 +2016,7 @@ impl OrbsiApp {
             }
             Message::ToggleIpv6 => {
                 self.settings.ipv6 = !self.settings.ipv6;
+                self.anim_last_tick = Instant::now();
                 self.save_settings_quiet();
                 if self.is_connected() {
                     if let Some(raw) = self.active_raw_yaml.clone() {
@@ -1864,6 +2027,7 @@ impl OrbsiApp {
             }
             Message::ToggleShowDonate => {
                 self.settings.show_donate = !self.settings.show_donate;
+                self.anim_last_tick = Instant::now();
                 if !self.settings.show_donate {
                     self.donate_hovered = false;
                     self.donate_hover_t = 0.0;
@@ -1877,6 +2041,7 @@ impl OrbsiApp {
             }
             Message::ToggleAutoCheckUpdates => {
                 self.settings.auto_check_updates = !self.settings.auto_check_updates;
+                self.anim_last_tick = Instant::now();
                 self.save_settings_quiet();
                 Task::none()
             }
@@ -2258,12 +2423,19 @@ impl OrbsiApp {
                     .min(0.05);
                 self.anim_last_tick = now;
 
-                // 1. Earth switch animation (only invalidates earth_cache when Earth is actually moving)
+                // 1. Earth switch animation + smooth connect/disconnect state morph (~220ms)
                 let wake_earth = self.earth_hovered || self.tutorial_step == Some(1);
+                let conn_target = if self.is_connected() || self.is_connecting() {
+                    1.0_f32
+                } else {
+                    0.0_f32
+                };
+                let conn_morph_moving = step_exp_toward(&mut self.conn_morph_t, conn_target, 16.0, dt);
                 let earth_active = self.is_connected()
                     || self.is_connecting()
                     || wake_earth
-                    || self.earth_hover_t > 0.0;
+                    || self.earth_hover_t > 0.0
+                    || conn_morph_moving;
                 if earth_active {
                     if wake_earth {
                         self.earth_hover_t = (self.earth_hover_t + dt * 4.5).min(1.0);
@@ -2276,7 +2448,7 @@ impl OrbsiApp {
                     } else if self.is_connected() {
                         1.0 + self.earth_hover_t * 0.45
                     } else {
-                        self.earth_hover_t * 0.90
+                        self.earth_hover_t * 0.90 + self.conn_morph_t * 0.55
                     };
                     self.anim_phase = (self.anim_phase + dt * motion_rate) % 1000.0;
                     self.earth_cache.clear();
@@ -2310,16 +2482,29 @@ impl OrbsiApp {
                 // 3. Titlebar hover-expanding tools capsule (critically-damped exponential glide,
                 // symmetric ease-out on open & close, C1-smooth reversal, 0% CPU once settled).
                 let target_tools = if self.title_tools_open { 1.0_f32 } else { 0.0_f32 };
-                if (target_tools - self.title_tools_t).abs() > 0.0 {
-                    let rate = if self.title_tools_open { 20.0_f32 } else { 22.0_f32 };
-                    let factor = 1.0 - (-rate * dt).exp();
-                    let next = self.title_tools_t + (target_tools - self.title_tools_t) * factor;
-                    self.title_tools_t = if (target_tools - next).abs() < 0.004 {
-                        target_tools
-                    } else {
-                        next
-                    };
+                let rate_tools = if self.title_tools_open { 20.0_f32 } else { 22.0_f32 };
+                step_exp_toward(&mut self.title_tools_t, target_tools, rate_tools, dt);
+
+                // 4. Mode segmented control sliding pill (`规则 | 全局 | 直连`, ~160ms glide)
+                let mode_target = mode_to_pill_pos(self.settings.mode);
+                if step_exp_toward(&mut self.mode_pill_t, mode_target, 22.0, dt) {
+                    self.mode_slider_cache.clear();
                 }
+
+                // 5. Upward ViewMenu smooth lift-in (~150ms)
+                if self.view_menu_open {
+                    step_exp_toward(&mut self.view_menu_t, 1.0, 24.0, dt);
+                }
+
+                // 6. Settings liquid toggle switch glides (~150ms)
+                let dns_target = if self.settings.override_dns { 1.0 } else { 0.0 };
+                let ipv6_target = if self.settings.ipv6 { 1.0 } else { 0.0 };
+                let donate_target = if self.settings.show_donate { 1.0 } else { 0.0 };
+                let auto_upd_target = if self.settings.auto_check_updates { 1.0 } else { 0.0 };
+                step_exp_toward(&mut self.toggle_dns_t, dns_target, 22.0, dt);
+                step_exp_toward(&mut self.toggle_ipv6_t, ipv6_target, 22.0, dt);
+                step_exp_toward(&mut self.toggle_donate_t, donate_target, 22.0, dt);
+                step_exp_toward(&mut self.toggle_auto_update_t, auto_upd_target, 22.0, dt);
 
                 Task::none()
             }
@@ -2362,11 +2547,26 @@ impl OrbsiApp {
                     self.mini_wave_cache.clear();
                 } else if !alive {
                     self.traffic_miss_count += 1;
-                    if self.traffic_miss_count >= 2 {
+                    if self.traffic_miss_count >= 3 {
+                        self.connect_gen = self.connect_gen.wrapping_add(1);
                         self.conn =
-                            ConnState::Error("Mihomo 内核意外退出，已释放 TUN 网卡".to_string());
+                            ConnState::Error("Mihomo 内核意外退出，已清理并释放 TUN 网卡".to_string());
+                        self.speed_down_bps = 0;
+                        self.speed_up_bps = 0;
+                        for v in self.speed_history.iter_mut() {
+                            *v = 0;
+                        }
+                        self.anim_last_tick = Instant::now();
                         self.clear_hero_caches();
                         self.sync_tray();
+                        // Actively tear down any hung core/Wintun & flush Windows DNS cache!
+                        let engine = self.engine.clone();
+                        return Task::perform(
+                            async move {
+                                engine.stop_tun().await;
+                            },
+                            |_| Message::DisconnectDone,
+                        );
                     }
                 }
                 Task::none()
@@ -2427,6 +2627,8 @@ impl OrbsiApp {
     }
 
     fn start_connect(&mut self, raw_yaml: String) -> Task<Message> {
+        self.connect_gen = self.connect_gen.wrapping_add(1);
+        let gen_id = self.connect_gen;
         self.system_proxy_warning = detect_system_proxy_warning();
         self.conn = ConnState::Connecting;
         self.banner_msg = None;
@@ -2435,7 +2637,7 @@ impl OrbsiApp {
         self.total_down_bytes = 0;
         self.total_up_bytes = 0;
         self.anim_last_tick = Instant::now();
-        self.earth_cache.clear();
+        self.clear_hero_caches();
 
         let engine = self.engine.clone();
         let settings = self.settings.clone();
@@ -2446,17 +2648,19 @@ impl OrbsiApp {
                     .await
                     .map(|s| s.core_version)
             },
-            Message::ConnectDone,
+            move |result| Message::ConnectDone { gen_id, result },
         )
     }
 
     fn start_disconnect(&mut self) -> Task<Message> {
+        self.connect_gen = self.connect_gen.wrapping_add(1);
         self.conn = ConnState::Disconnected;
         self.speed_down_bps = 0;
         self.speed_up_bps = 0;
         for v in self.speed_history.iter_mut() {
             *v = 0;
         }
+        self.anim_last_tick = Instant::now();
         self.sync_tray();
         self.clear_hero_caches();
         let engine = self.engine.clone();
@@ -2474,19 +2678,19 @@ impl OrbsiApp {
         name: String,
         source: ProfileSource,
         raw_content: &str,
-    ) {
+    ) -> Task<Message> {
         let parsed = match parse_subscription_content(raw_content) {
             Ok(p) => p,
             Err(e) => {
                 self.banner_msg = Some((true, e));
-                return;
+                return Task::none();
             }
         };
 
         let id = existing_id.unwrap_or_else(new_profile_id);
         if let Err(e) = self.paths.save_profile_yaml(&id, &parsed.normalized_yaml) {
             self.banner_msg = Some((true, e));
-            return;
+            return Task::none();
         }
 
         let meta = ProfileMeta {
@@ -2505,25 +2709,40 @@ impl OrbsiApp {
         }
         let _ = self.paths.save_profiles_index(&self.profiles);
 
+        let was_connected = self.is_connected() || self.is_connecting();
         self.settings.active_profile_id = Some(id);
         let prev_sel = self.settings.selected_node.clone();
         self.settings.selected_node = prev_sel
             .filter(|n| parsed.nodes.iter().any(|item| &item.name == n))
             .or_else(|| parsed.nodes.first().map(|n| n.name.clone()));
         self.nodes = parsed.nodes;
-        self.active_raw_yaml = Some(parsed.normalized_yaml);
+        let fresh_yaml = parsed.normalized_yaml;
+        self.active_raw_yaml = Some(fresh_yaml.clone());
         self.node_query.clear();
         self.sort_by_delay = false;
         self.save_settings_quiet();
 
         self.url_draft.clear();
+        self.pane = ActivePane::Nodes;
+        self.clear_hero_caches();
+        self.sync_tray();
+
+        // If TUN is already running, immediately reload Mihomo with the updated subscription so
+        // new/updated nodes take effect seamlessly instead of throwing stale HTTP 404 errors.
+        if was_connected {
+            let task = self.start_connect(fresh_yaml);
+            self.banner_msg = Some((
+                false,
+                format!("已更新「{}」（{} 个节点），正在重载连接…", name, self.nodes.len()),
+            ));
+            return task;
+        }
+
         self.banner_msg = Some((
             false,
             format!("已导入「{}」，共 {} 个节点", name, self.nodes.len()),
         ));
-        self.pane = ActivePane::Nodes;
-        self.clear_hero_caches();
-        self.sync_tray();
+        Task::none()
     }
 
     /* =========================================================================
@@ -3158,12 +3377,17 @@ impl OrbsiApp {
     fn view_titlebar(&self, window_id: window::Id, pal: OrbsiPalette) -> Element<'_, Message> {
         const TITLE_TRAY_W: f32 = 134.0;
 
+        let logo_mark = canvas(OrbsiLogoCanvas {
+            cache: &self.logo_cache,
+            is_dark: pal.is_dark,
+            connected: self.is_connected(),
+        })
+        .width(32)
+        .height(32);
+
         let drag_area = mouse_area(
             row![
-                image(self.logo_handle.clone())
-                    .width(32)
-                    .height(32)
-                    .filter_method(image::FilterMethod::Linear),
+                logo_mark,
                 text("Orbsi")
                     .font(FONT_SEMIBOLD)
                     .size(18)
@@ -3737,6 +3961,7 @@ impl OrbsiApp {
             hovered: self.earth_hovered,
             phase: self.anim_phase,
             hover_t: self.earth_hover_t,
+            conn_morph_t: self.conn_morph_t,
             on_click: Message::ToggleConnect,
             on_hover_enter: Message::EarthHoverChanged(true),
             on_hover_leave: Message::EarthHoverChanged(false),
@@ -3777,7 +4002,7 @@ impl OrbsiApp {
             .map(|p| truncate_visual(&p.name, 16))
             .unwrap_or_else(|| "未导入配置".to_string());
 
-        // 1. Mode segmented row (40px)
+        // 1. Mode segmented row (40px) with smooth gliding active pill (`ModeSliderCanvas`)
         let seg_buttons = [ProxyMode::Rule, ProxyMode::Global, ProxyMode::Direct]
             .into_iter()
             .fold(row![].spacing(2), |r, m| {
@@ -3796,22 +4021,29 @@ impl OrbsiApp {
                 .width(42)
                 .height(24)
                 .padding(0)
-                .style(move |_, status| seg_btn_style(pal, active, status))
+                .style(move |_, status| mode_slider_btn_style(pal, active, status))
                 .on_press(Message::SelectMode(m));
                 r.push(btn)
             });
 
-        let seg_track = container(seg_buttons)
-            .padding(2)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(pal.seg_track)),
-                border: Border {
-                    radius: Radius::from(6.0),
-                    width: if pal.is_dark { 1.0 } else { 0.0 },
-                    color: pal.border,
-                },
-                ..Default::default()
-            });
+        // 3 * 42px buttons + 2 * 2px gaps + 4px padding = 134px x 28px
+        let seg_slider_bg = canvas(ModeSliderCanvas {
+            cache: &self.mode_slider_cache,
+            palette: pal,
+            pill_pos: self.mode_pill_t,
+        })
+        .width(Length::Fixed(134.0))
+        .height(Length::Fixed(28.0));
+
+        let seg_track = stack![
+            seg_slider_bg,
+            container(seg_buttons)
+                .padding(2)
+                .width(Length::Fixed(134.0))
+                .height(Length::Fixed(28.0)),
+        ]
+        .width(Length::Fixed(134.0))
+        .height(Length::Fixed(28.0));
 
         let mode_row = column![
             container(
@@ -4539,6 +4771,7 @@ impl OrbsiApp {
             "覆写 DNS",
             "默认关 · 开启加密 DoH（默认已防 Fake-IP 抽风）",
             self.settings.override_dns,
+            self.toggle_dns_t,
             pal,
             eff,
             Message::ToggleOverrideDns,
@@ -4554,6 +4787,7 @@ impl OrbsiApp {
             "启用 IPv6",
             "默认关 · 仅走 IPv4 防解析超时",
             self.settings.ipv6,
+            self.toggle_ipv6_t,
             pal,
             eff,
             Message::ToggleIpv6,
@@ -4749,6 +4983,7 @@ impl OrbsiApp {
             "底部捐赠按钮",
             "在底部栏显示爱发电支持入口（可随时关闭）",
             self.settings.show_donate,
+            self.toggle_donate_t,
             pal,
             eff,
             Message::ToggleShowDonate,
@@ -4764,6 +4999,7 @@ impl OrbsiApp {
             "自动检查更新",
             "启动时静默检查新版本 · 校验 SHA-256 后更新",
             self.settings.auto_check_updates,
+            self.toggle_auto_update_t,
             pal,
             eff,
             Message::ToggleAutoCheckUpdates,
@@ -5353,34 +5589,41 @@ impl OrbsiApp {
             None
         };
 
-        let make_work_card = |icon_handle: image::Handle,
+        let make_work_card = |icon_handle: Option<image::Handle>,
                               name: &'static str,
                               tag: &'static str,
                               is_current: bool,
                               summary: &'static str,
                               url: Option<&'static str>|
          -> Element<'_, Message> {
-            // Orbsi's icon already carries its own rounded dark eclipse badge -> render flush 30x30
-            // without a redundant double-box; transparent icons (Win顺/Mac顺) sit inside a 30x30 tile.
-            let tile: Element<'_, Message> = if is_current {
-                image(icon_handle)
-                    .width(30)
-                    .height(30)
+            // Orbsi uses our background-free theme-adaptive eclipse mark; Win顺/Mac顺 use their transparent icons.
+            let inner_icon: Element<'_, Message> = if let Some(handle) = icon_handle {
+                image(handle)
+                    .width(20)
+                    .height(20)
                     .filter_method(image::FilterMethod::Linear)
                     .into()
             } else {
-                container(
-                    image(icon_handle)
-                        .width(20)
-                        .height(20)
-                        .filter_method(image::FilterMethod::Linear),
-                )
+                canvas(OrbsiLogoCanvas {
+                    cache: &self.logo_cache,
+                    is_dark: pal.is_dark,
+                    connected: self.is_connected(),
+                })
+                .width(26)
+                .height(26)
+                .into()
+            };
+            let tile: Element<'_, Message> = container(inner_icon)
                 .width(30)
                 .height(30)
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Center)
                 .style(move |_| container::Style {
-                    background: Some(Background::Color(pal.pill_bg)),
+                    background: Some(Background::Color(if is_current {
+                        pal.window_bg
+                    } else {
+                        pal.pill_bg
+                    })),
                     border: Border {
                         width: 1.0,
                         color: pal.border_subtle,
@@ -5388,8 +5631,7 @@ impl OrbsiApp {
                     },
                     ..Default::default()
                 })
-                .into()
-            };
+                .into();
 
             let badge = container(
                 text(tag)
@@ -5506,7 +5748,7 @@ impl OrbsiApp {
             .push(
                 column![
                     make_work_card(
-                        self.logo_handle.clone(),
+                        None,
                         "Orbsi",
                         "正在使用",
                         true,
@@ -5514,7 +5756,7 @@ impl OrbsiApp {
                         None,
                     ),
                     make_work_card(
-                        self.gleaning_winshun.clone(),
+                        Some(self.gleaning_winshun.clone()),
                         "Win顺",
                         "开源",
                         false,
@@ -5522,7 +5764,7 @@ impl OrbsiApp {
                         Some(WINSHUN_URL),
                     ),
                     make_work_card(
-                        self.gleaning_macshun.clone(),
+                        Some(self.gleaning_macshun.clone()),
                         "Mac顺",
                         "开源",
                         false,
@@ -5761,13 +6003,15 @@ impl OrbsiApp {
         let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
             .on_press(Message::CloseViewMenu);
 
+        let lift_t = self.view_menu_t.clamp(0.0, 1.0);
+        let ease_lift = 1.0 - (1.0 - lift_t).powi(3);
         let anchored_menu = container(menu_card)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(Padding {
                 top: 0.0,
                 right: 0.0,
-                bottom: 4.0,
+                bottom: 4.0 * ease_lift,
                 left: 11.0,
             })
             .align_x(Horizontal::Left)
@@ -5794,16 +6038,13 @@ impl OrbsiApp {
         let menu_open = self.view_menu_open;
         let has_update = self.has_unskipped_update();
 
-        let ctrl_bg = if is_dark {
-            Color::from_rgb8(24, 27, 34)
-        } else {
-            pal.surface_card
-        };
-        let ctrl_border = pal.border;
+        let ctrl_bg = pal.footer_btn_bg;
+        let ctrl_border = pal.footer_btn_border;
+        let ctrl_div = pal.footer_btn_div;
 
-        // Segment 1: current view (click -> cycles to next view cleanly, exact Tokline on_next)
+        // Segment 1: current view (accent icon + crisp primary label for clear hierarchy on footer dock)
         let mut cur_row = row![
-            phosphor(self.pane.icon(false), 14.0, eff, pal.text_secondary),
+            phosphor(self.pane.icon(true), 14.0, eff, pal.accent),
             text(self.pane.label_zh())
                 .font(FONT_SEMIBOLD)
                 .size(12)
@@ -5877,10 +6118,10 @@ impl OrbsiApp {
 
         // Segment 3: back `<` (dimmed when history is empty, pops history when available)
         let back_fg = if can_go_back {
-            pal.text_secondary
+            pal.text_primary
         } else {
             Color {
-                a: 0.34,
+                a: if is_dark { 0.36 } else { 0.45 },
                 ..pal.text_muted
             }
         };
@@ -5914,9 +6155,9 @@ impl OrbsiApp {
             container(
                 row![
                     seg_current,
-                    vline(ctrl_border),
+                    vline(ctrl_div),
                     seg_caret,
-                    vline(ctrl_border),
+                    vline(ctrl_div),
                     seg_back,
                 ]
                 .height(Length::Fill)
@@ -5927,7 +6168,7 @@ impl OrbsiApp {
                 background: Some(Background::Color(ctrl_bg)),
                 border: Border {
                     width: 1.0,
-                    color: ctrl_border,
+                    color: if menu_open { pal.accent } else { ctrl_border },
                     radius: Radius::from(8.0),
                 },
                 ..Default::default()
@@ -5936,7 +6177,12 @@ impl OrbsiApp {
         .on_enter(Message::ViewSwitcherHoverChanged(true))
         .on_exit(Message::ViewSwitcherHoverChanged(false));
 
-        // Right-side Theme pill (matching 28px Tokline height & radius)
+        // Right-side Theme pill (crisp elevated control with intentional indigo-moon / solar-sun accent)
+        let theme_icon_col = if is_dark {
+            Color::from_rgb8(251, 191, 36) // warm solar amber sun
+        } else {
+            Color::from_rgb8(79, 70, 229) // crisp deep indigo moon
+        };
         let btn_theme = button(
             container(
                 row![
@@ -5948,7 +6194,7 @@ impl OrbsiApp {
                         },
                         14.0,
                         eff,
-                        pal.text_secondary,
+                        theme_icon_col,
                     ),
                     text(theme_label)
                         .font(FONT_SEMIBOLD)
@@ -5967,16 +6213,24 @@ impl OrbsiApp {
         .style(move |_, status| {
             let (bg, border_c, fg) = match status {
                 button::Status::Pressed => (
-                    Color { a: 0.16, ..pal.accent },
-                    Color { a: 0.36, ..pal.accent },
+                    if is_dark {
+                        Color::from_rgb8(36, 42, 56)
+                    } else {
+                        Color::from_rgb8(232, 238, 252)
+                    },
+                    pal.accent,
                     pal.text_primary,
                 ),
                 button::Status::Hovered => (
-                    Color { a: 0.08, ..pal.accent },
-                    Color { a: 0.28, ..pal.accent },
+                    if is_dark {
+                        Color::from_rgb8(30, 36, 48)
+                    } else {
+                        Color::from_rgb8(242, 246, 255)
+                    },
+                    Color { a: 0.65, ..pal.accent },
                     pal.text_primary,
                 ),
-                _ => (ctrl_bg, ctrl_border, pal.text_secondary),
+                _ => (ctrl_bg, ctrl_border, pal.text_primary),
             };
             button::Style {
                 background: Some(Background::Color(bg)),
@@ -6113,7 +6367,7 @@ impl OrbsiApp {
         .width(Length::Fill);
 
         column![
-            hairline(pal.border_subtle),
+            hairline(pal.footer_border),
             container(footer_row)
                 .width(Length::Fill)
                 .height(Length::Fixed(39.0))
@@ -6249,4 +6503,28 @@ fn load_active_profile_state(
         }
         Err(_) => (None, Vec::new()),
     }
+}
+
+fn mode_to_pill_pos(mode: ProxyMode) -> f32 {
+    match mode {
+        ProxyMode::Rule => 0.0,
+        ProxyMode::Global => 1.0,
+        ProxyMode::Direct => 2.0,
+    }
+}
+
+/// Critically-damped exponential approach (`0.004` settle snap so finite animations drop to 0% CPU).
+/// Returns `true` if `val` changed during this frame.
+fn step_exp_toward(val: &mut f32, target: f32, rate: f32, dt: f32) -> bool {
+    if (target - *val).abs() == 0.0 {
+        return false;
+    }
+    let factor = 1.0 - (-rate * dt).exp();
+    let next = *val + (target - *val) * factor;
+    *val = if (target - next).abs() < 0.004 {
+        target
+    } else {
+        next
+    };
+    true
 }

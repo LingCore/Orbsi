@@ -1,9 +1,10 @@
 use iced::alignment::Vertical;
 use iced::border::Radius;
-use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
+use iced::widget::{button, canvas, column, container, row, scrollable, text, text_input, Space};
 use iced::{Background, Border, Color, Element, Length, Shadow};
 
 use crate::assets::{FONT_REGULAR, FONT_SEMIBOLD};
+use crate::globe::ToggleSwitchCanvas;
 use crate::icons::{phosphor, PhosphorIcon};
 use crate::theme::OrbsiPalette;
 
@@ -118,46 +119,20 @@ pub fn toggle_card<'a, M: Clone + 'a>(
     title: &'a str,
     subtitle: &'a str,
     on: bool,
+    anim_t: f32,
     pal: OrbsiPalette,
     effective_scale: f32,
     msg: M,
 ) -> Element<'a, M> {
     let icon_col = if on { pal.accent } else { pal.text_secondary };
-    let thumb = container(Space::new().width(14).height(14)).style(move |_| container::Style {
-        background: Some(Background::Color(Color::WHITE)),
-        border: Border {
-            radius: Radius::from(3.0),
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-
-    let switch_pill = container(
-        row![
-            Space::new().width(if on {
-                Length::Fill
-            } else {
-                Length::Fixed(0.0)
-            }),
-            thumb,
-        ]
-        .align_y(Vertical::Center),
-    )
+    let switch_pill = canvas(ToggleSwitchCanvas {
+        progress: anim_t,
+        off_bg: pal.toggle_off_bg,
+        on_bg: pal.accent,
+        is_dark: pal.is_dark,
+    })
     .width(36)
-    .height(20)
-    .padding(3)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(if on {
-            pal.accent
-        } else {
-            pal.toggle_off_bg
-        })),
-        border: Border {
-            radius: Radius::from(5.0),
-            ..Default::default()
-        },
-        ..Default::default()
-    });
+    .height(20);
 
     button(
         row![
@@ -253,6 +228,39 @@ pub fn seg_btn_style(pal: OrbsiPalette, active: bool, status: button::Status) ->
         text_color: fg,
         border: Border {
             radius: Radius::from(4.0),
+            ..Default::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Transparent-active button style paired with `ModeSliderCanvas` (which glides the active pill underneath).
+pub fn mode_slider_btn_style(
+    pal: OrbsiPalette,
+    active: bool,
+    status: button::Status,
+) -> button::Style {
+    let (bg, fg) = if active {
+        (None, pal.seg_active_text)
+    } else {
+        match status {
+            button::Status::Hovered | button::Status::Pressed => (
+                Some(Background::Color(Color {
+                    a: if pal.is_dark { 0.08 } else { 0.06 },
+                    ..pal.text_primary
+                })),
+                pal.text_primary,
+            ),
+            button::Status::Disabled => (None, pal.text_muted),
+            button::Status::Active => (None, pal.text_secondary),
+        }
+    };
+    button::Style {
+        background: bg,
+        text_color: fg,
+        border: Border {
+            radius: Radius::from(4.5),
             ..Default::default()
         },
         shadow: Shadow::default(),
@@ -365,20 +373,38 @@ pub fn tokline_segment_style(
     status: button::Status,
 ) -> button::Style {
     let (bg, fg) = if !enabled {
-        (None, Color { a: 0.34, ..pal.text_muted })
+        (
+            None,
+            Color {
+                a: if pal.is_dark { 0.36 } else { 0.42 },
+                ..pal.text_muted
+            },
+        )
     } else if active {
-        (Some(Background::Color(Color { a: 0.10, ..pal.accent })), pal.accent)
+        (
+            Some(Background::Color(Color {
+                a: if pal.is_dark { 0.18 } else { 0.12 },
+                ..pal.accent
+            })),
+            pal.accent,
+        )
     } else {
         match status {
             button::Status::Pressed => (
-                Some(Background::Color(Color { a: 0.16, ..pal.accent })),
+                Some(Background::Color(Color {
+                    a: if pal.is_dark { 0.22 } else { 0.15 },
+                    ..pal.accent
+                })),
                 pal.text_primary,
             ),
             button::Status::Hovered => (
-                Some(Background::Color(Color { a: 0.08, ..pal.accent })),
+                Some(Background::Color(Color {
+                    a: if pal.is_dark { 0.12 } else { 0.08 },
+                    ..pal.accent
+                })),
                 pal.text_primary,
             ),
-            _ => (None, pal.text_secondary),
+            _ => (None, pal.text_primary),
         }
     };
     button::Style {

@@ -288,6 +288,8 @@ pub struct EarthSwitchCanvas<'a, Message> {
     pub phase: f32,
     /// Smoothly eased hover progress in 0.0..=1.0 driven by OrbsiApp (stops ticking at 0.0 -> 0% idle CPU).
     pub hover_t: f32,
+    /// Smoothly eased connect/disconnect state morph in 0.0..=1.0 (~220ms transition).
+    pub conn_morph_t: f32,
     pub on_click: Message,
     pub on_hover_enter: Message,
     pub on_hover_leave: Message,
@@ -389,19 +391,16 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
             let h = bounds.height;
             let cx = w * 0.5;
             let cy = h * 0.5;
-            let active = self.connected || self.connecting;
             let hv = ease_in_out_cubic(self.hover_t);
-            let m = if active { 1.0_f32 } else { 0.0_f32 };
+            let m = ease_in_out_cubic(self.conn_morph_t);
             let wake = (m + hv * 0.62).min(1.0);
-            let scale = if active {
-                1.0 + hv * 0.045
-            } else {
-                0.96 + hv * 0.055
-            };
+            let scale = 0.96 + m * 0.04 + hv * (0.055 - m * 0.010);
             // Keep all outer arcs, ripples, ticks & orbital star strictly <= 45.5px inside 100x100
             let r = w.min(h) * 0.275 * scale;
             let t_sec = self.phase;
             let star_sz = (r * 0.115).max(2.4);
+            let ripple_period = if self.connecting { 1.55 } else { 2.85 };
+            let ripple_boost = if self.connected { 1.0 } else if self.connecting { 1.15 } else { 0.85 };
 
             // Smooth continuous rotation driven by app-managed anim_phase (coasts smoothly to rest on leave)
             let rot_y = -1.75 - t_sec * 0.42;
@@ -415,8 +414,17 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                 let muted_major = Color::from_rgb8(125, 134, 150);
                 let muted_minor = Color::from_rgb8(72, 78, 92);
 
-                if active {
-                    draw_breathing_ripple(frame, cx, cy, r, t_sec, 2.8, hot_rgb, 0.42);
+                if m > 0.01 {
+                    draw_breathing_ripple(
+                        frame,
+                        cx,
+                        cy,
+                        r,
+                        t_sec,
+                        ripple_period,
+                        hot_rgb,
+                        (0.42 * m * ripple_boost).min(0.54),
+                    );
                 }
 
                 let tick_angle = t_sec * 0.24;
@@ -434,11 +442,7 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                     9,
                 );
 
-                let arc_a = if active {
-                    0.32 + hv * 0.26
-                } else {
-                    0.46 * hv
-                };
+                let arc_a = (0.32 * m + hv * (0.46 - 0.20 * m)).clamp(0.0, 0.72);
                 if arc_a > 0.004 {
                     let arc_col = lerp_color(Color::from_rgb8(148, 156, 174), hot_rgb, wake);
                     draw_segmented_arcs(
@@ -458,7 +462,7 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                     lerp_color(Color::from_rgb8(118, 126, 142), Color::from_rgb8(255, 92, 54), wake);
                 let track_col = with_alpha(orbit_col, 0.24 + m * 0.18 + hv * 0.16);
                 let spin = 0.35 + t_sec * 1.45;
-                let comet_tail = if active { 1.0 } else { hv * 0.72 };
+                let comet_tail = m.max(hv * 0.72);
                 let orbit_star = star_sz * (0.76 + wake * 0.26);
                 draw_comet_orbit_half(
                     frame,
@@ -527,8 +531,17 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                 let cobalt_deep = Color::from_rgb8(29, 78, 216);
                 let cobalt_soft = Color::from_rgb8(147, 197, 253);
 
-                if active {
-                    draw_breathing_ripple(frame, cx, cy, r, t_sec, 2.9, cobalt, 0.34);
+                if m > 0.01 {
+                    draw_breathing_ripple(
+                        frame,
+                        cx,
+                        cy,
+                        r,
+                        t_sec,
+                        ripple_period,
+                        cobalt,
+                        (0.34 * m * ripple_boost).min(0.44),
+                    );
                 }
 
                 let tick_angle = t_sec * 0.24;
@@ -546,11 +559,7 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                     9,
                 );
 
-                let arc_a = if active {
-                    0.34 + hv * 0.24
-                } else {
-                    0.46 * hv
-                };
+                let arc_a = (0.34 * m + hv * (0.46 - 0.22 * m)).clamp(0.0, 0.72);
                 if arc_a > 0.004 {
                     let arc_col = lerp_color(Color::from_rgb8(148, 163, 184), cobalt, wake);
                     draw_segmented_arcs(
@@ -569,7 +578,7 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                 let orbit_col = lerp_color(Color::from_rgb8(160, 170, 186), cobalt, wake);
                 let track_col = with_alpha(orbit_col, 0.34 + m * 0.06 + hv * 0.18);
                 let spin = 0.35 + t_sec * 1.42;
-                let comet_tail = if active { 1.0 } else { hv * 0.70 };
+                let comet_tail = m.max(hv * 0.70);
                 let orbit_star = star_sz * (0.76 + wake * 0.26);
                 draw_comet_orbit_half(
                     frame,
@@ -1664,4 +1673,357 @@ fn draw_tiny_spark(frame: &mut Frame, cx: f32, cy: f32, r: f32, col: Color) {
         b.close();
     });
     frame.fill(&star, Fill::from(col));
+}
+
+/* ============================================================================
+   9. BACKGROUND-FREE THEME-ADAPTIVE ORBSI SOLAR-ECLIPSE LOGO (0% idle cost!)
+   ============================================================================ */
+
+/// Renders the Orbsi total-solar-eclipse ("日冕") mark directly without any opaque dark
+/// square tile, adapting its corona palette so every detail (crescent corona + occulted disc +
+/// 2-o'clock diamond-ring star flare) stays razor-sharp on BOTH pure-white Light and Obsidian Dark.
+pub struct OrbsiLogoCanvas<'a> {
+    pub cache: &'a Cache,
+    pub is_dark: bool,
+    pub connected: bool,
+}
+
+impl<Message> canvas::Program<Message> for OrbsiLogoCanvas<'_> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+            let s = bounds.width.min(bounds.height);
+            let cx = bounds.width * 0.5 - s * 0.025;
+            let cy = bounds.height * 0.5 + s * 0.025;
+            let moon_r = s * 0.305;
+            let sun_cx = cx + s * 0.028;
+            let sun_cy = cy - s * 0.028;
+            // Signature 2-o'clock diamond-ring flare perched right on the upper-right eclipse limb
+            let fx = sun_cx + moon_r * 0.78;
+            let fy = sun_cy - moon_r * 0.74;
+
+            if self.is_dark {
+                // Dark theme: pure transparent ground -> luminous cosmic corona + obsidian moon disc
+                let corona_outer = if self.connected {
+                    Color::from_rgb8(255, 110, 66)
+                } else {
+                    Color::from_rgb8(96, 150, 255)
+                };
+                let corona_mid = if self.connected {
+                    Color::from_rgb8(255, 188, 148)
+                } else {
+                    Color::from_rgb8(186, 214, 255)
+                };
+
+                // Soft feathered outer corona bloom (zero hard edge)
+                frame.fill(
+                    &Path::circle(Point::new(sun_cx, sun_cy), s * 0.46),
+                    Fill::from(with_alpha(corona_outer, 0.14)),
+                );
+                frame.fill(
+                    &Path::circle(Point::new(sun_cx, sun_cy), s * 0.415),
+                    Fill::from(with_alpha(corona_outer, 0.24)),
+                );
+                frame.fill(
+                    &Path::circle(Point::new(sun_cx, sun_cy), s * 0.372),
+                    Fill::from(with_alpha(corona_mid, 0.52)),
+                );
+
+                // Luminous solar corona rim hugging the moon disc
+                frame.fill(
+                    &Path::circle(Point::new(sun_cx, sun_cy), moon_r * 1.11),
+                    Fill::from(Color::from_rgba(1.0, 0.99, 0.96, 0.95)),
+                );
+                frame.stroke(
+                    &Path::circle(Point::new(cx, cy), moon_r * 1.03),
+                    Stroke::default()
+                        .with_width((s * 0.045).max(1.2))
+                        .with_color(Color::from_rgba(0.92, 0.96, 1.0, 0.85)),
+                );
+
+                // Deep obsidian moon disc + subtle upper-left velvet sheen
+                frame.fill(
+                    &Path::circle(Point::new(cx, cy), moon_r),
+                    Fill::from(Color::from_rgb8(7, 9, 14)),
+                );
+                frame.fill(
+                    &Path::circle(
+                        Point::new(cx - moon_r * 0.16, cy - moon_r * 0.14),
+                        moon_r * 0.68,
+                    ),
+                    Fill::from(Color::from_rgba(0.14, 0.17, 0.24, 0.45)),
+                );
+
+                // 2-o'clock diamond-ring bloom & tilted 4-point star flare
+                frame.fill(
+                    &Path::circle(Point::new(fx, fy), s * 0.145),
+                    Fill::from(with_alpha(corona_mid, 0.45)),
+                );
+                draw_eclipse_flare(
+                    frame,
+                    fx,
+                    fy,
+                    s * 0.215,
+                    s * 0.042,
+                    -0.24,
+                    Color::from_rgba(0.86, 0.93, 1.0, 0.72),
+                );
+                draw_eclipse_flare(
+                    frame,
+                    fx,
+                    fy,
+                    s * 0.145,
+                    s * 0.028,
+                    -0.24,
+                    Color::WHITE,
+                );
+                frame.fill(
+                    &Path::circle(Point::new(fx, fy), s * 0.056),
+                    Fill::from(Color::WHITE),
+                );
+            } else {
+                // Light theme: pure transparent ground -> rich Klein-Cobalt spectral corona +
+                // deep midnight-indigo moon disc + crisp cobalt-ringed diamond flare (100% legible on white!)
+                let cobalt = Color::from_rgb8(37, 99, 235);
+                let cobalt_deep = Color::from_rgb8(29, 78, 216);
+                let sky = Color::from_rgb8(56, 189, 248);
+
+                // Soft feathered atmospheric cobalt corona (fades gracefully into white, zero square box)
+                frame.fill(
+                    &Path::circle(Point::new(sun_cx, sun_cy), s * 0.46),
+                    Fill::from(with_alpha(cobalt, if self.connected { 0.14 } else { 0.10 })),
+                );
+                frame.fill(
+                    &Path::circle(Point::new(sun_cx, sun_cy), s * 0.412),
+                    Fill::from(with_alpha(cobalt, if self.connected { 0.24 } else { 0.18 })),
+                );
+
+                // High-contrast vibrant cobalt-to-sky crescent solar corona behind the dark disc
+                frame.fill(
+                    &Path::circle(Point::new(sun_cx, sun_cy), moon_r * 1.155),
+                    Fill::from(cobalt),
+                );
+                frame.stroke(
+                    &Path::circle(Point::new(sun_cx, sun_cy), moon_r * 1.08),
+                    Stroke::default()
+                        .with_width((s * 0.045).max(1.2))
+                        .with_color(with_alpha(sky, 0.88)),
+                );
+                // Crisp cobalt halo contour encircling the entire disc so bottom-left rim stays defined on white
+                frame.stroke(
+                    &Path::circle(Point::new(cx, cy), moon_r * 1.045),
+                    Stroke::default()
+                        .with_width((s * 0.042).max(1.2))
+                        .with_color(with_alpha(cobalt_deep, 0.82)),
+                );
+
+                // Midnight-indigo occulting moon disc + subtle navy highlight
+                frame.fill(
+                    &Path::circle(Point::new(cx, cy), moon_r),
+                    Fill::from(Color::from_rgb8(15, 23, 42)),
+                );
+                frame.fill(
+                    &Path::circle(
+                        Point::new(cx - moon_r * 0.16, cy - moon_r * 0.16),
+                        moon_r * 0.64,
+                    ),
+                    Fill::from(Color::from_rgba(0.18, 0.27, 0.48, 0.42)),
+                );
+
+                // 2-o'clock diamond-ring flare: crisp cobalt outer star blades + pure white diamond center
+                frame.fill(
+                    &Path::circle(Point::new(fx, fy), s * 0.135),
+                    Fill::from(with_alpha(cobalt, 0.32)),
+                );
+                draw_eclipse_flare(
+                    frame,
+                    fx,
+                    fy,
+                    s * 0.215,
+                    s * 0.046,
+                    -0.24,
+                    cobalt_deep,
+                );
+                draw_eclipse_flare(
+                    frame,
+                    fx,
+                    fy,
+                    s * 0.155,
+                    s * 0.030,
+                    -0.24,
+                    sky,
+                );
+                frame.fill(
+                    &Path::circle(Point::new(fx, fy), s * 0.064),
+                    Fill::from(cobalt),
+                );
+                frame.fill(
+                    &Path::circle(Point::new(fx, fy), s * 0.044),
+                    Fill::from(Color::WHITE),
+                );
+            }
+        });
+        vec![geom]
+    }
+}
+
+fn draw_eclipse_flare(
+    frame: &mut Frame,
+    cx: f32,
+    cy: f32,
+    arm: f32,
+    waist: f32,
+    tilt: f32,
+    col: Color,
+) {
+    let (ct, st) = (tilt.cos(), tilt.sin());
+    let rot = |x: f32, y: f32| -> Point {
+        Point::new(cx + x * ct - y * st, cy + x * st + y * ct)
+    };
+    let star = Path::new(|b| {
+        b.move_to(rot(arm, 0.0));
+        b.quadratic_curve_to(rot(waist, -waist), rot(0.0, -arm));
+        b.quadratic_curve_to(rot(-waist, -waist), rot(-arm, 0.0));
+        b.quadratic_curve_to(rot(-waist, waist), rot(0.0, arm));
+        b.quadratic_curve_to(rot(waist, waist), rot(arm, 0.0));
+        b.close();
+    });
+    frame.fill(&star, Fill::from(col));
+}
+
+/* ============================================================================
+   10. SMOOTH SLIDING MODE SEGMENT TRACK (`规则 | 全局 | 直连`, ~160ms ease)
+   ============================================================================ */
+
+pub struct ModeSliderCanvas<'a> {
+    pub cache: &'a Cache,
+    pub palette: OrbsiPalette,
+    /// Continuous pill index in `0.0..=2.0` (0=Rule, 1=Global, 2=Direct).
+    pub pill_pos: f32,
+}
+
+impl<Message> canvas::Program<Message> for ModeSliderCanvas<'_> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+            let pal = self.palette;
+            let w = bounds.width;
+            let h = bounds.height;
+            // Track background
+            let track = Path::rounded_rectangle(
+                Point::ORIGIN,
+                Size::new(w, h),
+                iced::border::Radius::from(6.0),
+            );
+            frame.fill(&track, Fill::from(pal.seg_track));
+            if pal.is_dark {
+                frame.stroke(
+                    &Path::rounded_rectangle(
+                        Point::new(0.5, 0.5),
+                        Size::new((w - 1.0).max(0.0), (h - 1.0).max(0.0)),
+                        iced::border::Radius::from(6.0),
+                    ),
+                    Stroke::default().with_width(1.0).with_color(pal.border),
+                );
+            }
+
+            // Sliding active pill (3 slots x 42px width + 2px spacing inside 2px track padding)
+            let pad = 2.0_f32;
+            let slot_w = 42.0_f32;
+            let gap = 2.0_f32;
+            let pos = self.pill_pos.clamp(0.0, 2.0);
+            let pill_x = pad + pos * (slot_w + gap);
+            let pill_h = (h - pad * 2.0).max(0.0);
+            let pill = Path::rounded_rectangle(
+                Point::new(pill_x, pad),
+                Size::new(slot_w, pill_h),
+                iced::border::Radius::from(4.5),
+            );
+            frame.fill(&pill, Fill::from(pal.seg_active_bg));
+        });
+        vec![geom]
+    }
+}
+
+/* ============================================================================
+   11. LIQUID-SMOOTH ANIMATED SETTINGS TOGGLE SWITCH (~150ms glide)
+   ============================================================================ */
+
+pub struct ToggleSwitchCanvas {
+    pub progress: f32,
+    pub off_bg: Color,
+    pub on_bg: Color,
+    pub is_dark: bool,
+}
+
+impl<Message> canvas::Program<Message> for ToggleSwitchCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        let t = ease_in_out_cubic(self.progress);
+
+        // Track with smooth color crossfade
+        let track_col = lerp_color(self.off_bg, self.on_bg, t);
+        let track = Path::rounded_rectangle(
+            Point::ORIGIN,
+            Size::new(w, h),
+            iced::border::Radius::from(h * 0.5),
+        );
+        frame.fill(&track, Fill::from(track_col));
+
+        // Subtle mid-flight pill stretch (Apple/Linear tactile spring feel, 0 stretch at rest)
+        let pad = 3.0_f32;
+        let base_d = (h - pad * 2.0).max(8.0);
+        let stretch = (self.progress.clamp(0.0, 1.0) * PI).sin() * 2.4;
+        let thumb_w = base_d + stretch;
+        let travel = (w - pad * 2.0 - thumb_w).max(0.0);
+        let thumb_x = pad + travel * t;
+
+        // Crisp subtle outline around white thumb on light off-track for tactile depth
+        if !self.is_dark {
+            frame.fill(
+                &Path::rounded_rectangle(
+                    Point::new(thumb_x, pad + 0.6),
+                    Size::new(thumb_w, base_d),
+                    iced::border::Radius::from(base_d * 0.5),
+                ),
+                Fill::from(Color::from_rgba(0.06, 0.09, 0.16, 0.12)),
+            );
+        }
+
+        let thumb = Path::rounded_rectangle(
+            Point::new(thumb_x, pad),
+            Size::new(thumb_w, base_d),
+            iced::border::Radius::from(base_d * 0.5),
+        );
+        frame.fill(&thumb, Fill::from(Color::WHITE));
+
+        vec![frame.into_geometry()]
+    }
 }

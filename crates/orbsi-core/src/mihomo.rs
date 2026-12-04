@@ -3,10 +3,12 @@ use std::fs::{self, OpenOptions};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
+use tokio::task::AbortHandle;
 
 use crate::config::{AppPaths, AppSettings, NodeItem, ProxyMode};
 use crate::core_binary::{locate_and_verify_core, locate_helper_exe};
@@ -89,11 +91,33 @@ pub struct ProxyEngine {
     inner: Arc<Mutex<EngineInner>>,
 }
 
+struct TrafficStreamShared {
+    up_bps: AtomicU64,
+    down_bps: AtomicU64,
+    /// Epoch milliseconds of the last valid traffic tick (or stream start).
+    last_seen_ms: AtomicU64,
+    /// Set to `false` if the persistent `/traffic` stream disconnects and cannot reconnect.
+    alive: AtomicBool,
+}
+
+impl TrafficStreamShared {
+    fn new() -> Self {
+        Self {
+            up_bps: AtomicU64::new(0),
+            down_bps: AtomicU64::new(0),
+            last_seen_ms: AtomicU64::new(now_epoch_ms()),
+            alive: AtomicBool::new(true),
+        }
+    }
+}
+
 struct EngineInner {
     session: Option<ActiveSession>,
     direct_child: Option<Child>,
     #[cfg(windows)]
     direct_job: Option<WinJobHandle>,
+    traffic_shared: Option<Arc<TrafficStreamShared>>,
+    traffic_abort: Option<AbortHandle>,
 }
 
 #[cfg(windows)]
@@ -129,6 +153,8 @@ impl ProxyEngine {
                 direct_child: None,
                 #[cfg(windows)]
                 direct_job: None,
+                traffic_shared: None,
+                traffic_abort: None,
             })),
         }
     }
@@ -208,12 +234,16 @@ impl ProxyEngine {
         // Decide launch strategy: Helper Service (preferred) -> Direct if already Admin -> One-time UAC helper install
         let helper_port = self.ensure_helper_if_needed(&core.path).await?;
 
-        // When using the LocalSystem helper service from Portable mode (or a custom ORBSI_DATA_DIR),
-        // stage ONLY the ephemeral runtime dir inside `%LOCALAPPDATA%\Orbsi\runtime` so the helper's
-        // strict LocalSystem path allowlist stays airtight while user profiles/settings stay portable.
-        let (launch_home_dir, launch_cfg_path, launch_log_path) = if helper_port.is_some()
-            && self.paths.is_portable
-        {
+        // When using the LocalSystem helper service from Portable mode OR a custom ORBSI_DATA_DIR
+        // outside `%LOCALAPPDATA%\Orbsi`, stage ONLY the ephemeral runtime dir inside
+        // `%LOCALAPPDATA%\Orbsi\runtime` so the helper's strict allowlist stays airtight while
+        // user profiles/settings stay portable.
+        let needs_local_stage = helper_port.is_some()
+            && dirs::data_local_dir().is_some_and(|local_base| {
+                let allowed = local_base.join("Orbsi");
+                !path_starts_with_ci(&self.paths.runtime_dir, &allowed)
+            });
+        let (launch_home_dir, launch_cfg_path, launch_log_path) = if needs_local_stage {
             if let Some(local_base) = dirs::data_local_dir() {
                 let staged_rt = local_base.join("Orbsi").join("runtime");
                 fs::create_dir_all(&staged_rt)
@@ -259,13 +289,18 @@ impl ProxyEngine {
         };
 
         // Wait until Mihomo REST controller answers `/version` (20s ceiling covers cold remote
-        // rule-provider downloads; warm starts still return in ~200-600ms via 120ms polling).
+        // rule-provider downloads; warm starts still return in ~200-600ms via 160ms polling).
         let core_version = match self
             .wait_controller_ready(&controller_addr, &controller_secret, Duration::from_secs(20))
             .await
         {
             Ok(ver) => ver,
             Err(err) => {
+                if using_helper {
+                    if let Some(hport) = helper_port {
+                        let _ = self.helper_stop(hport).await;
+                    }
+                }
                 self.stop_tun().await;
                 let tail = read_log_tail(&launch_log_path, 8);
                 return Err(if tail.is_empty() {
@@ -285,8 +320,22 @@ impl ProxyEngine {
             helper_port,
         };
 
+        // Start a single persistent `/traffic` stream for this session (zero per-second TCP
+        // handshakes or TIME_WAIT socket buildup!).
+        let traffic_shared = Arc::new(TrafficStreamShared::new());
+        let traffic_task = spawn_persistent_traffic_reader(
+            controller_addr.clone(),
+            controller_secret.clone(),
+            Arc::clone(&traffic_shared),
+        );
+
         {
             let mut guard = self.inner.lock().await;
+            if let Some(prev_abort) = guard.traffic_abort.take() {
+                prev_abort.abort();
+            }
+            guard.traffic_shared = Some(traffic_shared);
+            guard.traffic_abort = Some(traffic_task);
             guard.session = Some(session.clone());
         }
 
@@ -304,7 +353,14 @@ impl ProxyEngine {
     /// Gracefully disables TUN via controller first (so Windows releases the Wintun adapter instantly),
     /// then stops the Mihomo core process cleanly.
     pub async fn stop_tun(&self) {
-        let session = { self.inner.lock().await.session.take() };
+        let session = {
+            let mut guard = self.inner.lock().await;
+            if let Some(abort) = guard.traffic_abort.take() {
+                abort.abort();
+            }
+            guard.traffic_shared = None;
+            guard.session.take()
+        };
 
         if let Some(sess) = &session {
             // Ask Mihomo to cleanly tear down TUN adapter first
@@ -340,6 +396,22 @@ impl ProxyEngine {
         if session.is_some() {
             // Flush Windows DNS cache after TUN teardown so browsers immediately resume direct DNS
             flush_windows_dns_cache();
+        }
+    }
+
+    /// Stops any orphaned core process still held by `OrbsiTunHelper` on fresh app startup
+    /// (defense-in-depth alongside helper's own `client_pid` watcher).
+    pub async fn cleanup_orphan_helper_core(&self) {
+        if self.active_session().await.is_some() {
+            return;
+        }
+        if let HelperServiceState::Running { port } = query_helper_state() {
+            if let Ok(ping) = self.helper_ping(port).await {
+                if ping.core_running {
+                    let _ = self.helper_stop(port).await;
+                    flush_windows_dns_cache();
+                }
+            }
         }
     }
 
@@ -525,60 +597,49 @@ impl ProxyEngine {
         out
     }
 
-    /// Reads one live traffic sample (`up`, `down` bytes/s) from Mihomo `/traffic` stream.
-    pub async fn read_one_traffic_sample(&self) -> Option<TrafficSample> {
+    /// Probes latency for a single node through the already-running live Mihomo controller
+    /// (zero extra processes; ~200-400ms turnaround). Returns `None` if disconnected or timed out.
+    pub async fn test_single_node_delay(&self, node_name: &str) -> Option<u32> {
         let sess = self.active_session().await?;
-        let url = format!("http://{}/traffic", sess.controller_addr);
-        // Use a dedicated short-lived TCP HTTP GET to read the very first JSON line from /traffic
-        let mut stream = tokio::time::timeout(
-            Duration::from_millis(1200),
-            tokio::net::TcpStream::connect(&sess.controller_addr),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        let req = format!(
-            "GET /traffic HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-            sess.controller_addr, sess.controller_secret
+        let enc = urlencoding_path_segment(node_name);
+        let url = format!(
+            "http://{}/proxies/{enc}/delay?url=https://www.gstatic.com/generate_204&timeout=3500",
+            sess.controller_addr
         );
-        let _ = url;
-        use tokio::io::AsyncWriteExt;
-        stream.write_all(req.as_bytes()).await.ok()?;
+        match self
+            .http
+            .get(&url)
+            .bearer_auth(&sess.controller_secret)
+            .timeout(Duration::from_millis(4200))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<MihomoDelayResp>()
+                .await
+                .ok()
+                .and_then(|r| r.delay)
+                .filter(|&d| d > 0),
+            _ => None,
+        }
+    }
 
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        // Skip HTTP headers
-        loop {
-            line.clear();
-            let n = tokio::time::timeout(Duration::from_millis(1500), reader.read_line(&mut line))
-                .await
-                .ok()?
-                .ok()?;
-            if n == 0 || line == "\r\n" || line == "\n" {
-                break;
-            }
+    /// Reads the latest live traffic sample (`up`, `down` bytes/s) from the session's single
+    /// persistent `/traffic` stream (zero per-second TCP handshakes or `TIME_WAIT` sockets).
+    pub async fn read_one_traffic_sample(&self) -> Option<TrafficSample> {
+        let shared = { self.inner.lock().await.traffic_shared.clone() }?;
+        if !shared.alive.load(Ordering::Acquire) {
+            return None;
         }
-        // Read lines until we find a JSON payload `{...}` (handles chunked transfer encoding too)
-        for _ in 0..4 {
-            line.clear();
-            let n = tokio::time::timeout(Duration::from_millis(1800), reader.read_line(&mut line))
-                .await
-                .ok()?
-                .ok()?;
-            if n == 0 {
-                break;
-            }
-            let t = line.trim();
-            if t.starts_with('{') {
-                if let Ok(parsed) = serde_json::from_str::<MihomoTrafficResp>(t) {
-                    return Some(TrafficSample {
-                        up_bytes_per_sec: parsed.up,
-                        down_bytes_per_sec: parsed.down,
-                    });
-                }
-            }
+        let last = shared.last_seen_ms.load(Ordering::Acquire);
+        let now = now_epoch_ms();
+        if now.saturating_sub(last) > 4500 {
+            return None;
         }
-        None
+        Some(TrafficSample {
+            up_bytes_per_sec: shared.up_bps.load(Ordering::Relaxed),
+            down_bytes_per_sec: shared.down_bps.load(Ordering::Relaxed),
+        })
     }
 
     /// Checks whether the active Mihomo controller is still alive.
@@ -735,6 +796,122 @@ impl ProxyEngine {
         let _ = resp.json::<HelperStopResponse>().await;
         Ok(())
     }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn path_starts_with_ci(path: &Path, base: &Path) -> bool {
+    let p_parts: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let b_parts: Vec<String> = base
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    p_parts.len() >= b_parts.len() && p_parts[..b_parts.len()] == b_parts[..]
+}
+
+/// Keeps a single persistent HTTP stream open to Mihomo's `/traffic` endpoint for the whole
+/// TUN session, updating atomic speed counters once per second without per-second TCP socket churn.
+fn spawn_persistent_traffic_reader(
+    addr: String,
+    secret: String,
+    shared: Arc<TrafficStreamShared>,
+) -> AbortHandle {
+    let handle = tokio::spawn(async move {
+        let mut consecutive_failures = 0u32;
+        loop {
+            let connected = tokio::time::timeout(
+                Duration::from_millis(1500),
+                tokio::net::TcpStream::connect(&addr),
+            )
+            .await;
+
+            let Ok(Ok(mut stream)) = connected else {
+                consecutive_failures += 1;
+                if consecutive_failures >= 2 {
+                    shared.alive.store(false, Ordering::Release);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                continue;
+            };
+
+            let req = format!(
+                "GET /traffic HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {secret}\r\nConnection: keep-alive\r\n\r\n"
+            );
+            if stream.write_all(req.as_bytes()).await.is_err() {
+                consecutive_failures += 1;
+                if consecutive_failures >= 2 {
+                    shared.alive.store(false, Ordering::Release);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                continue;
+            }
+
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            // Drain HTTP response headers
+            let mut headers_ok = false;
+            for _ in 0..32 {
+                line.clear();
+                match tokio::time::timeout(Duration::from_millis(2000), reader.read_line(&mut line))
+                    .await
+                {
+                    Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+                    Ok(Ok(_)) => {
+                        if line == "\r\n" || line == "\n" {
+                            headers_ok = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !headers_ok {
+                consecutive_failures += 1;
+                if consecutive_failures >= 2 {
+                    shared.alive.store(false, Ordering::Release);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                continue;
+            }
+
+            consecutive_failures = 0;
+            shared.alive.store(true, Ordering::Release);
+            shared.last_seen_ms.store(now_epoch_ms(), Ordering::Release);
+
+            // Continuously read newline-delimited (or chunked) `{ "up": ..., "down": ... }` JSON frames
+            loop {
+                line.clear();
+                match tokio::time::timeout(Duration::from_millis(3500), reader.read_line(&mut line))
+                    .await
+                {
+                    Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+                    Ok(Ok(_)) => {
+                        let t = line.trim();
+                        if t.starts_with('{') {
+                            if let Ok(parsed) = serde_json::from_str::<MihomoTrafficResp>(t) {
+                                shared.up_bps.store(parsed.up, Ordering::Relaxed);
+                                shared.down_bps.store(parsed.down, Ordering::Relaxed);
+                                shared.last_seen_ms.store(now_epoch_ms(), Ordering::Release);
+                            }
+                        }
+                    }
+                }
+            }
+            // Stream ended unexpectedly; retry once after short pause before marking dead
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    });
+    handle.abort_handle()
 }
 
 async fn close_non_direct_connections(http: &reqwest::Client, addr: &str, secret: &str) {
@@ -1003,5 +1180,21 @@ mod tests {
             HeaderValue::from_static("attachment; filename*=UTF-8''Orbsi%20Pro.yaml"),
         );
         assert_eq!(extract_subscription_title(&h2).as_deref(), Some("Orbsi Pro"));
+    }
+
+    #[test]
+    fn path_starts_with_ci_handles_windows_casing_and_boundary() {
+        assert!(path_starts_with_ci(
+            Path::new(r"C:\Users\Demo\AppData\Local\Orbsi\runtime"),
+            Path::new(r"c:\users\demo\appdata\local\orbsi")
+        ));
+        assert!(!path_starts_with_ci(
+            Path::new(r"C:\Users\Demo\AppData\Local\OrbsiBackup\runtime"),
+            Path::new(r"C:\Users\Demo\AppData\Local\Orbsi")
+        ));
+        assert!(!path_starts_with_ci(
+            Path::new(r"D:\Portable\Orbsi\data\runtime"),
+            Path::new(r"C:\Users\Demo\AppData\Local\Orbsi")
+        ));
     }
 }
