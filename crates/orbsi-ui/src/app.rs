@@ -3393,7 +3393,7 @@ impl OrbsiApp {
     /// Hovering the Settings gear glides quick tools (官网 / 引导 / 关于) leftward in an isolated
     /// overlay layer with 180ms leave grace and zero sibling re-layout.
     fn view_titlebar(&self, window_id: window::Id, pal: OrbsiPalette) -> Element<'_, Message> {
-        const TITLE_TRAY_W: f32 = 126.0;
+        const TITLE_TRAY_W: f32 = 114.0;
 
         let logo_mark = canvas(OrbsiLogoCanvas {
             cache: &self.logo_cache,
@@ -3540,29 +3540,20 @@ impl OrbsiApp {
         // Rigid-layout `SlideClip`: always lays out `tray_inner` at fixed `TITLE_TRAY_W` so pills
         // NEVER squish, reflow, or jitter during expand/collapse, sliding cleanly on integer pixels.
         let tray_slot: Element<'_, Message> = if show_shell {
-            let make_pill = |icon: PhosphorIcon,
-                             label: &'static str,
-                             active: bool,
-                             msg: Message| {
-                let icon_col = if active { pal.accent } else { pal.text_secondary };
+            let make_pill = |label: &'static str, active: bool, msg: Message| {
                 button(
                     container(
-                        row![
-                            phosphor(icon, 12.0, eff, icon_col),
-                            text(label)
-                                .font(FONT_SEMIBOLD)
-                                .size(12)
-                                .wrapping(text::Wrapping::None),
-                        ]
-                        .spacing(2)
-                        .align_y(Vertical::Center),
+                        text(label)
+                            .font(FONT_SEMIBOLD)
+                            .size(12)
+                            .wrapping(text::Wrapping::None),
                     )
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .align_x(Horizontal::Center)
                     .align_y(Vertical::Center),
                 )
-                .width(Length::Fixed(39.0))
+                .width(Length::Fixed(34.0))
                 .height(Length::Fixed(26.0))
                 .padding(0)
                 .style(move |_, status| {
@@ -3607,20 +3598,9 @@ impl OrbsiApp {
                 .on_press(msg)
             };
 
-            let site_pill = make_pill(
-                PhosphorIcon::GlobeSimpleDuotone,
-                "官网",
-                false,
-                Message::OpenExternalUrl(SITE_URL),
-            );
-            let guide_pill = make_pill(
-                PhosphorIcon::QuestionDuotone,
-                "引导",
-                false,
-                Message::OpenTutorial,
-            );
+            let site_pill = make_pill("官网", false, Message::OpenExternalUrl(SITE_URL));
+            let guide_pill = make_pill("引导", false, Message::OpenTutorial);
             let about_pill = make_pill(
-                PhosphorIcon::InfoDuotone,
                 "关于",
                 self.pane == ActivePane::About || has_update_badge,
                 Message::OpenPane(ActivePane::About),
@@ -3632,7 +3612,7 @@ impl OrbsiApp {
                 }
             });
 
-            // 3 + 39 + 2 + 39 + 2 + 39 + 1 + 1 = 126px exact
+            // 2 + 2 + 34 + 2 + 34 + 2 + 34 + 2 + 1 = 113px (+1px right air = 114px exact)
             let tray_inner = row![
                 Space::new().width(2.0),
                 site_pill,

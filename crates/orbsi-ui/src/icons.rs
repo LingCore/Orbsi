@@ -14,7 +14,6 @@ use tiny_skia::{Color as SkColor, FillRule, Paint, Path, PathBuilder, Pixmap, Tr
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PhosphorIcon {
     // Titlebar & mini-strip controls
-    QuestionDuotone,
     GearSixDuotone,
     GearSixFill,
     InfoDuotone,
@@ -72,9 +71,6 @@ pub enum PhosphorIcon {
 impl PhosphorIcon {
     fn svg_source(self) -> &'static str {
         match self {
-            Self::QuestionDuotone => {
-                include_str!("../../../assets/icons/phosphor/duotone/question-duotone.svg")
-            }
             Self::GearSixDuotone => {
                 include_str!("../../../assets/icons/phosphor/duotone/gear-six-duotone.svg")
             }
@@ -737,7 +733,6 @@ mod tests {
     use super::*;
 
     const ALL_ICONS: &[PhosphorIcon] = &[
-        PhosphorIcon::QuestionDuotone,
         PhosphorIcon::GearSixDuotone,
         PhosphorIcon::GearSixFill,
         PhosphorIcon::InfoDuotone,
