@@ -1286,3 +1286,113 @@ fn segment_circle_hit(
     };
     Some((a.0 + dx * t, a.1 + dy * t))
 }
+
+/// Crisp Tokline-style presence/status dot with a soft concentric translucent halo ring.
+pub struct GlowingDotCanvas {
+    pub color: Color,
+    pub glow: bool,
+}
+
+impl<M> canvas::Program<M> for GlowingDotCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let cx = bounds.width * 0.5;
+        let cy = bounds.height * 0.5;
+        if self.glow {
+            let halo = Color {
+                a: 0.22,
+                ..self.color
+            };
+            frame.fill(&Path::circle(Point::new(cx, cy), 5.2), Fill::from(halo));
+        }
+        frame.fill(&Path::circle(Point::new(cx, cy), 3.3), Fill::from(self.color));
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Tokline `MiniStyle::Meter`-inspired translucent area sparkline rendered behind stacked speed figures.
+pub struct MiniWaveCanvas<'a> {
+    pub cache: &'a canvas::Cache,
+    pub samples: Vec<u64>,
+    pub color: Color,
+    pub active: bool,
+}
+
+impl<'a, M> canvas::Program<M> for MiniWaveCanvas<'a> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+            let w = bounds.width;
+            let h = bounds.height;
+            if w < 4.0 || h < 4.0 || !self.active || self.samples.len() < 2 {
+                return;
+            }
+            let max_v = self.samples.iter().copied().max().unwrap_or(0);
+            if max_v == 0 {
+                return;
+            }
+            let top = (max_v as f32) * 1.25;
+            let last = (self.samples.len() - 1) as f32;
+            let pts: Vec<Point> = self
+                .samples
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    let x = (i as f32 / last) * w;
+                    let y = h - ((v as f32 / top).clamp(0.0, 0.92)) * (h - 2.0);
+                    Point::new(x, y)
+                })
+                .collect();
+
+            let area = Path::new(|b| {
+                b.move_to(Point::new(0.0, h));
+                for p in &pts {
+                    b.line_to(*p);
+                }
+                b.line_to(Point::new(w, h));
+                b.close();
+            });
+            frame.fill(
+                &area,
+                Fill::from(Color {
+                    a: 0.14,
+                    ..self.color
+                }),
+            );
+
+            let line = Path::new(|b| {
+                b.move_to(pts[0]);
+                for p in &pts[1..] {
+                    b.line_to(*p);
+                }
+            });
+            frame.stroke(
+                &line,
+                Stroke::default()
+                    .with_width(1.15)
+                    .with_color(Color {
+                        a: 0.58,
+                        ..self.color
+                    }),
+            );
+        });
+        vec![geom]
+    }
+}

@@ -1,16 +1,17 @@
-use iced::alignment::Vertical;
+use iced::alignment::{Horizontal, Vertical};
 use iced::border::Radius;
+use iced::gradient::Linear;
 use iced::widget::{
     button, canvas, column, container, image, mouse_area, row, scrollable, stack, text,
     text_input, Space,
 };
 use iced::{
-    event, keyboard, window, Background, Border, Color, Element, Length, Padding, Rectangle,
-    Shadow, Size, Subscription, Task, Theme,
+    event, keyboard, mouse, window, Background, Border, Color, Element, Gradient, Length, Padding,
+    Rectangle, Shadow, Size, Subscription, Task, Theme,
 };
 use orbsi_core::config::{
-    new_profile_id, now_epoch_secs, AppPaths, AppSettings, NodeItem, ProfileMeta, ProfileSource,
-    ProxyMode, ThemeMode,
+    new_profile_id, now_epoch_secs, AppPaths, AppSettings, MiniStyle, NodeItem, ProfileMeta,
+    ProfileSource, ProxyMode, ThemeMode,
 };
 use orbsi_core::core_binary::{locate_and_verify_core, locate_helper_exe};
 use orbsi_core::mihomo::{FetchedSubscription, ProxyEngine, TrafficSample};
@@ -26,14 +27,15 @@ use std::time::{Duration, Instant};
 use crate::assets::{logo_handle_for_physical_px, FONT_REGULAR, FONT_SEMIBOLD};
 use crate::file_dialog::pick_local_yaml_file;
 use crate::globe::{
-    DonutCanvas, EarthSwitchCanvas, SparklineCanvas, TutorialSpotlightCanvas, WorldMapCanvas,
+    DonutCanvas, EarthSwitchCanvas, GlowingDotCanvas, MiniWaveCanvas, SparklineCanvas,
+    TutorialSpotlightCanvas, WorldMapCanvas,
 };
 use crate::icons::{phosphor, PhosphorIcon};
 use crate::styles::{
     banner_box, card_style, custom_input_style, flat_icon_btn_style, footer_btn_style,
-    format_bytes, format_speed, hairline, infer_name_from_url, node_row_style, primary_btn_style,
-    secondary_btn_style, seg_btn_style, small_outline_btn_style, thin_scrollbar_style,
-    thin_v_scroll, toggle_card, truncate_visual, vline,
+    format_bytes, format_speed, format_speed_parts, hairline, infer_name_from_url, node_row_style,
+    primary_btn_style, secondary_btn_style, seg_btn_style, small_outline_btn_style,
+    thin_scrollbar_style, thin_v_scroll, toggle_card, truncate_visual, vline,
 };
 use crate::theme::OrbsiPalette;
 #[cfg(windows)]
@@ -41,10 +43,14 @@ use crate::tray::{take_tray_receiver, OrbsiTray, TrayCommand};
 #[cfg(not(windows))]
 use crate::window_plan::MonitorMetrics;
 use crate::window_plan::{
-    plan_for_monitor, DisplayPlan, DESIGN_HEIGHT, DESIGN_WIDTH, MINI_HEIGHT, MINI_WIDTH,
+    clamp_to_work_area, mini_design_size, place_main_on_expand_button, place_mini_on_shrink_button,
+    plan_for_monitor, DisplayPlan, DESIGN_HEIGHT, DESIGN_WIDTH,
 };
 #[cfg(windows)]
 use crate::window_win;
+
+pub const MAIN_WINDOW_TITLE: &str = "Orbsi";
+pub const MINI_WINDOW_TITLE: &str = "Orbsi · 网速";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivePane {
@@ -64,19 +70,23 @@ enum ConnState {
 #[derive(Debug, Clone)]
 pub enum Message {
     WindowOpened(window::Id),
-    WindowHandleReady(Option<isize>),
-    WindowFocused(bool),
-    WindowRescaled,
-    WindowMoved,
+    WindowHandleReady(window::Id, Option<isize>),
+    WindowFocused(window::Id, bool),
+    WindowRescaled(window::Id),
+    WindowMoved(window::Id),
     MonitorRefitTick,
     ApplyWindowResize,
-    EnterMiniMode,
+    EnterMiniMode(bool),
     ExitMiniMode,
-    PositionWindowAfterMorph(i32, i32, i32, i32),
+    ToggleMiniStyle,
+    MiniCursorEntered(window::Id),
+    MiniCursorLeft(window::Id),
+    MiniWheelScrolled(window::Id),
     MiniSpeedPollTick,
-    DragWindow,
+    DragMainWindow,
+    DragMiniWindow,
     MinimizeWindow,
-    CloseRequested,
+    CloseRequested(window::Id),
     GracefulExitDone,
 
     OpenPane(ActivePane),
@@ -168,14 +178,14 @@ pub struct OrbsiApp {
     total_up_bytes: u64,
     speed_history: VecDeque<u64>,
 
-    mini_mode: bool,
-    saved_main_pos: Option<(i32, i32)>,
-    saved_mini_pos: Option<(i32, i32)>,
+    mini_entering: bool,
+    mini_hovered: bool,
+    mini_pending_rect: Option<(i32, i32, i32, i32)>,
     nic_last_sample: Option<(u64, u64, Instant)>,
     mini_down_bps: u64,
     mini_up_bps: u64,
     mini_history: VecDeque<u64>,
-    mini_spark_cache: canvas::Cache,
+    mini_wave_cache: canvas::Cache,
 
     anim_phase: f32,
     anim_last_tick: Instant,
@@ -187,12 +197,15 @@ pub struct OrbsiApp {
     sparkline_cache: canvas::Cache,
     donut_cache: canvas::Cache,
     window_focused: bool,
-    window_id: Option<window::Id>,
+    main_window_id: Option<window::Id>,
+    mini_window_id: Option<window::Id>,
     display_plan: DisplayPlan,
     pending_monitor_refit: bool,
     initial_centered: bool,
     #[cfg(windows)]
-    hwnd: Option<isize>,
+    main_hwnd: Option<isize>,
+    #[cfg(windows)]
+    mini_hwnd: Option<isize>,
     #[cfg(windows)]
     tray: Option<OrbsiTray>,
     traffic_miss_count: u32,
@@ -243,6 +256,21 @@ impl OrbsiApp {
             Some(0)
         };
 
+        let main_settings = window::Settings {
+            size: Size::new(
+                DESIGN_WIDTH * display_plan.app_scale_factor,
+                DESIGN_HEIGHT * display_plan.app_scale_factor,
+            ),
+            position: window::Position::Centered,
+            resizable: false,
+            decorations: false,
+            transparent: false,
+            exit_on_close_request: false,
+            icon: None,
+            ..window::Settings::default()
+        };
+        let (main_id, open_main) = window::open(main_settings);
+
         let app = Self {
             paths,
             engine,
@@ -268,14 +296,14 @@ impl OrbsiApp {
             total_down_bytes: 0,
             total_up_bytes: 0,
             speed_history: history.clone(),
-            mini_mode: false,
-            saved_main_pos: None,
-            saved_mini_pos: None,
+            mini_entering: false,
+            mini_hovered: false,
+            mini_pending_rect: None,
             nic_last_sample: None,
             mini_down_bps: 0,
             mini_up_bps: 0,
             mini_history: history,
-            mini_spark_cache: canvas::Cache::new(),
+            mini_wave_cache: canvas::Cache::new(),
             anim_phase: 0.0,
             anim_last_tick: Instant::now(),
             earth_hovered: false,
@@ -286,39 +314,45 @@ impl OrbsiApp {
             sparkline_cache: canvas::Cache::new(),
             donut_cache: canvas::Cache::new(),
             window_focused: true,
-            window_id: None,
+            main_window_id: Some(main_id),
+            mini_window_id: None,
             display_plan,
             pending_monitor_refit: false,
             initial_centered: false,
             #[cfg(windows)]
-            hwnd: None,
+            main_hwnd: None,
+            #[cfg(windows)]
+            mini_hwnd: None,
             #[cfg(windows)]
             tray,
             traffic_miss_count: 0,
         };
         app.sync_tray();
 
-        // Grab initial window ID so Win11 DWM rounded corners & theme border apply immediately
-        let init_task = window::oldest().then(|maybe_id| match maybe_id {
-            Some(id) => Task::done(Message::WindowOpened(id)),
-            None => Task::none(),
-        });
-        (app, init_task)
+        (app, open_main.discard())
     }
 
-    pub fn title(&self) -> String {
-        "Orbsi".to_string()
+    pub fn title(&self, window_id: window::Id) -> String {
+        if Some(window_id) == self.mini_window_id {
+            MINI_WINDOW_TITLE.to_string()
+        } else {
+            MAIN_WINDOW_TITLE.to_string()
+        }
     }
 
-    pub fn theme(&self) -> Theme {
+    pub fn theme(&self, _window_id: window::Id) -> Theme {
         match self.settings.theme {
             ThemeMode::Light => Theme::Light,
             ThemeMode::Dark => Theme::Dark,
         }
     }
 
-    pub fn scale_factor(&self) -> f32 {
+    pub fn scale_factor(&self, _window_id: window::Id) -> f32 {
         self.display_plan.app_scale_factor
+    }
+
+    fn is_mini_active(&self) -> bool {
+        self.mini_window_id.is_some()
     }
 
     fn is_connected(&self) -> bool {
@@ -360,32 +394,36 @@ impl OrbsiApp {
         self.sparkline_cache.clear();
         self.donut_cache.clear();
         self.tutorial_cache.clear();
-        self.mini_spark_cache.clear();
-    }
-
-    fn target_design_size(&self) -> Size {
-        if self.mini_mode {
-            Size::new(MINI_WIDTH, MINI_HEIGHT)
-        } else {
-            Size::new(DESIGN_WIDTH, DESIGN_HEIGHT)
-        }
+        self.mini_wave_cache.clear();
     }
 
     fn apply_win11_theme_frame(&self) {
         #[cfg(windows)]
-        if let Some(hwnd) = self.hwnd {
+        {
             let pal = OrbsiPalette::for_mode(self.settings.theme);
-            window_win::apply_win11_frame(hwnd, pal.is_dark, pal.dwm_border_rgb);
+            if let Some(hwnd) = self.main_hwnd {
+                window_win::apply_win11_frame(hwnd, pal.is_dark, pal.dwm_border_rgb);
+            }
+            if let Some(hwnd) = self.mini_hwnd {
+                window_win::apply_win11_mini_frame(hwnd, pal.is_dark, pal.dwm_border_rgb);
+            }
         }
     }
 
-    /// Recomputes `DisplayPlan` for the live monitor and resizes the window ONLY when
-    /// not inside a Windows interactive move/size loop and when actual client size differs.
+    /// Recomputes `DisplayPlan` for the currently active window's live monitor and resizes it ONLY
+    /// when not inside a Windows interactive move/size loop and when actual client size differs.
     fn refit_display_plan(&mut self, force_resize: bool) -> Task<Message> {
+        let active_mini = self.is_mini_active();
+        #[cfg(windows)]
+        let active_hwnd = if active_mini {
+            self.mini_hwnd
+        } else {
+            self.main_hwnd
+        };
+
         #[cfg(windows)]
         let (monitor, text_scale) = {
-            let m = self
-                .hwnd
+            let m = active_hwnd
                 .and_then(window_win::query_window_monitor_metrics)
                 .unwrap_or_else(window_win::query_primary_monitor_metrics);
             (m, window_win::read_windows_text_scale_percent())
@@ -408,29 +446,37 @@ impl OrbsiApp {
 
         #[cfg(windows)]
         if dpi_changed {
-            if let Some(h) = self.hwnd {
+            if let Some(h) = self.main_hwnd {
                 window_win::apply_win32_window_icons(h, next.monitor.dpi);
             }
         }
 
-        let target_logical = self.target_design_size();
+        let target_logical = if active_mini {
+            let (dw, dh) = mini_design_size(self.settings.mini_style);
+            Size::new(dw, dh)
+        } else {
+            Size::new(DESIGN_WIDTH, DESIGN_HEIGHT)
+        };
         let target_phys_w = (target_logical.width * next.effective_scale()).round() as u32;
         let target_phys_h = (target_logical.height * next.effective_scale()).round() as u32;
 
         #[cfg(windows)]
-        let size_mismatch = self
-            .hwnd
+        let size_mismatch = active_hwnd
             .and_then(window_win::window_client_physical_size)
             .map(|(w, h)| w.abs_diff(target_phys_w) > 2 || h.abs_diff(target_phys_h) > 2)
             .unwrap_or(false);
         #[cfg(not(windows))]
         let size_mismatch = false;
 
+        let target_id = if active_mini {
+            self.mini_window_id
+        } else {
+            self.main_window_id
+        };
+
         if force_resize || scale_changed || size_mismatch {
-            if self.window_id.is_some() {
+            if target_id.is_some() {
                 if scale_changed {
-                    // Wait one frame so iced_winit::window::State::synchronize commits the new
-                    // scale_factor before window::resize calculates physical dimensions.
                     return Task::perform(
                         async {
                             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -438,7 +484,7 @@ impl OrbsiApp {
                         |_| Message::ApplyWindowResize,
                     );
                 }
-                if let Some(id) = self.window_id {
+                if let Some(id) = target_id {
                     return window::resize(id, target_logical);
                 }
             }
@@ -449,14 +495,14 @@ impl OrbsiApp {
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = Vec::new();
 
-        // Window lifecycle, focus & cross-monitor DPI events
+        // Window lifecycle, focus & cross-monitor DPI events (tagged by window::Id)
         subs.push(window::events().filter_map(|(id, ev)| match ev {
             window::Event::Opened { .. } => Some(Message::WindowOpened(id)),
-            window::Event::Focused => Some(Message::WindowFocused(true)),
-            window::Event::Unfocused => Some(Message::WindowFocused(false)),
-            window::Event::Rescaled(_) => Some(Message::WindowRescaled),
-            window::Event::Moved(_) => Some(Message::WindowMoved),
-            window::Event::CloseRequested => Some(Message::CloseRequested),
+            window::Event::Focused => Some(Message::WindowFocused(id, true)),
+            window::Event::Unfocused => Some(Message::WindowFocused(id, false)),
+            window::Event::Rescaled(_) => Some(Message::WindowRescaled(id)),
+            window::Event::Moved(_) => Some(Message::WindowMoved(id)),
+            window::Event::CloseRequested => Some(Message::CloseRequested(id)),
             _ => None,
         }));
 
@@ -465,8 +511,32 @@ impl OrbsiApp {
             subs.push(iced::time::every(Duration::from_millis(60)).map(|_| Message::MonitorRefitTick));
         }
 
+        // Mini bar hover & wheel style switching (only subscribed while mini window is open)
+        if self.is_mini_active() {
+            subs.push(event::listen_with(|ev, _status, id| match ev {
+                event::Event::Mouse(mouse::Event::CursorEntered) => {
+                    Some(Message::MiniCursorEntered(id))
+                }
+                event::Event::Mouse(mouse::Event::CursorLeft) => {
+                    Some(Message::MiniCursorLeft(id))
+                }
+                event::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                    let dy = match delta {
+                        mouse::ScrollDelta::Lines { y, .. } => y,
+                        mouse::ScrollDelta::Pixels { y, .. } => y,
+                    };
+                    if dy.abs() > 0.01 {
+                        Some(Message::MiniWheelScrolled(id))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }));
+        }
+
         // Keyboard shortcuts (non-capturing fn pointers, only when not captured by text_input!)
-        if self.mini_mode {
+        if self.is_mini_active() {
             subs.push(event::listen_with(|ev, status, _| {
                 if status != event::Status::Ignored {
                     return None;
@@ -480,6 +550,7 @@ impl OrbsiApp {
                         Some(Message::ExitMiniMode)
                     }
                     keyboard::Key::Named(Named::F4) => Some(Message::ToggleThemeQuick),
+                    keyboard::Key::Named(Named::F8) => Some(Message::ToggleMiniStyle),
                     _ => None,
                 }
             }));
@@ -518,7 +589,7 @@ impl OrbsiApp {
                     keyboard::Key::Named(Named::F4) => Some(Message::ToggleThemeQuick),
                     keyboard::Key::Named(Named::F5) => Some(Message::CycleMode),
                     keyboard::Key::Named(Named::F6) => Some(Message::CycleUiScale),
-                    keyboard::Key::Named(Named::F7) => Some(Message::EnterMiniMode),
+                    keyboard::Key::Named(Named::F7) => Some(Message::EnterMiniMode(false)),
                     keyboard::Key::Named(Named::ArrowDown) => Some(Message::StepNode(1)),
                     keyboard::Key::Named(Named::ArrowUp) => Some(Message::StepNode(-1)),
                     _ => None,
@@ -532,7 +603,7 @@ impl OrbsiApp {
 
         // Display-VSync 60 FPS animation subscription (Windows DwmFlush kernel VSync, capped to 60Hz):
         // Disabled in Mini mode and dropped at rest -> 0.0% idle CPU & 0 redundant frames!
-        if !self.mini_mode
+        if !self.is_mini_active()
             && self.window_focused
             && (self.is_connected()
                 || self.is_connecting()
@@ -546,7 +617,7 @@ impl OrbsiApp {
         // Live Mihomo /traffic polling while connected
         if self.is_connected() {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::TrafficPollTick));
-        } else if self.mini_mode {
+        } else if self.is_mini_active() {
             // In Mini speed strip while TUN is off, sample real Windows NIC throughput once per second
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::MiniSpeedPollTick));
         }
@@ -557,7 +628,6 @@ impl OrbsiApp {
     pub fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::WindowOpened(id) => {
-                self.window_id = Some(id);
                 #[cfg(windows)]
                 {
                     return window::run(id, |w| {
@@ -565,95 +635,163 @@ impl OrbsiApp {
                             .ok()
                             .and_then(|h| window_win::hwnd_from_raw(h.as_raw()))
                     })
-                    .map(Message::WindowHandleReady);
+                    .map(move |maybe_hwnd| Message::WindowHandleReady(id, maybe_hwnd));
                 }
                 #[cfg(not(windows))]
-                Task::none()
+                {
+                    let _ = id;
+                    Task::none()
+                }
             }
-            Message::WindowHandleReady(maybe_hwnd) => {
+            Message::WindowHandleReady(id, maybe_hwnd) => {
                 #[cfg(windows)]
                 if let Some(h) = maybe_hwnd {
-                    self.hwnd = Some(h);
-                    self.apply_win11_theme_frame();
-                    window_win::apply_win32_window_icons(h, self.display_plan.monitor.dpi);
-                    let task = self.refit_display_plan(false);
-                    if !self.initial_centered {
-                        self.initial_centered = true;
-                        window_win::center_window_in_monitor_work_area(h);
-                    }
-                    return task;
-                }
-                #[cfg(not(windows))]
-                let _ = maybe_hwnd;
-                Task::none()
-            }
-            Message::WindowFocused(focused) => {
-                self.window_focused = focused;
-                if focused {
-                    self.anim_last_tick = Instant::now();
-                } else {
-                    self.earth_hovered = false;
-                }
-                Task::none()
-            }
-            Message::WindowRescaled | Message::WindowMoved => {
-                #[cfg(windows)]
-                if let Some(h) = self.hwnd {
-                    if window_win::in_move_size_loop(h) {
-                        self.pending_monitor_refit = true;
+                    if Some(id) == self.mini_window_id {
+                        // Tokline exact swap sequence:
+                        // 1) Style hidden mini tool-window (WS_EX_TOOLWINDOW, no taskbar, no DWM transitions)
+                        // 2) Position & size hidden mini bar with expand button on main shrink button
+                        // 3) Instantly hide main window (zero fade)
+                        // 4) Instantly show & focus mini bar (zero fade, zero overlap)
+                        self.mini_hwnd = Some(h);
+                        self.mini_entering = false;
+                        let pal = OrbsiPalette::for_mode(self.settings.theme);
+                        window_win::apply_mini_toolwindow_style(h);
+                        window_win::apply_win11_mini_frame(h, pal.is_dark, pal.dwm_border_rgb);
+                        if let Some((x, y, w, hh)) = self.mini_pending_rect.take() {
+                            window_win::set_window_rect_topmost(h, x, y, w, hh);
+                        }
+                        if let Some(main_h) = self.main_hwnd {
+                            window_win::hide_window_instantly(main_h);
+                        }
+                        window_win::show_mini_window_instantly(h);
+                        window_win::trim_working_set();
                         return Task::none();
                     }
-                    return self.refit_display_plan(false);
+                    if Some(id) == self.main_window_id {
+                        self.main_hwnd = Some(h);
+                        self.apply_win11_theme_frame();
+                        window_win::apply_win32_window_icons(h, self.display_plan.monitor.dpi);
+                        let task = self.refit_display_plan(false);
+                        if !self.initial_centered {
+                            self.initial_centered = true;
+                            window_win::center_window_in_monitor_work_area(h);
+                        }
+                        return task;
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = (id, maybe_hwnd);
+                Task::none()
+            }
+            Message::WindowFocused(id, focused) => {
+                if Some(id) == self.main_window_id {
+                    self.window_focused = focused;
+                    if focused {
+                        self.anim_last_tick = Instant::now();
+                    } else {
+                        self.earth_hovered = false;
+                    }
+                } else if Some(id) == self.mini_window_id && !focused {
+                    self.mini_hovered = false;
+                }
+                Task::none()
+            }
+            Message::WindowRescaled(id) | Message::WindowMoved(id) => {
+                let is_active_win = if self.is_mini_active() {
+                    Some(id) == self.mini_window_id
+                } else {
+                    Some(id) == self.main_window_id
+                };
+                if !is_active_win {
+                    return Task::none();
+                }
+                #[cfg(windows)]
+                {
+                    let h_opt = if self.is_mini_active() {
+                        self.mini_hwnd
+                    } else {
+                        self.main_hwnd
+                    };
+                    if let Some(h) = h_opt {
+                        if window_win::in_move_size_loop(h) {
+                            self.pending_monitor_refit = true;
+                            return Task::none();
+                        }
+                        return self.refit_display_plan(false);
+                    }
                 }
                 Task::none()
             }
             Message::MonitorRefitTick => {
                 #[cfg(windows)]
-                if let Some(h) = self.hwnd {
-                    if window_win::in_move_size_loop(h) {
-                        return Task::none();
+                {
+                    let h_opt = if self.is_mini_active() {
+                        self.mini_hwnd
+                    } else {
+                        self.main_hwnd
+                    };
+                    if let Some(h) = h_opt {
+                        if window_win::in_move_size_loop(h) {
+                            return Task::none();
+                        }
+                        self.pending_monitor_refit = false;
+                        return self.refit_display_plan(false);
                     }
-                    self.pending_monitor_refit = false;
-                    return self.refit_display_plan(false);
                 }
                 self.pending_monitor_refit = false;
                 Task::none()
             }
             Message::ApplyWindowResize => {
-                if let Some(id) = self.window_id {
-                    return window::resize(id, self.target_design_size());
+                if let Some(mini_id) = self.mini_window_id {
+                    let (dw, dh) = mini_design_size(self.settings.mini_style);
+                    return window::resize(mini_id, Size::new(dw, dh));
+                }
+                if let Some(main_id) = self.main_window_id {
+                    return window::resize(main_id, Size::new(DESIGN_WIDTH, DESIGN_HEIGHT));
                 }
                 Task::none()
             }
-            Message::EnterMiniMode => {
-                if self.mini_mode {
+            Message::EnterMiniMode(from_pointer) => {
+                if self.is_mini_active() || self.mini_entering {
                     return Task::none();
                 }
                 let eff = self.display_plan.effective_scale();
-                let mini_w = (MINI_WIDTH * eff).round() as i32;
-                let mini_h = (MINI_HEIGHT * eff).round() as i32;
+                let style = self.settings.mini_style;
+                let (dw, dh) = mini_design_size(style);
 
+                // Compute exact Tokline button-on-button placement so mini expand button lands
+                // directly under the cursor (on main shrink button), clamped to the monitor work area.
                 #[cfg(windows)]
-                let target_pos = if let Some(h) = self.hwnd {
-                    if let Some((mx, my, mw, _mh)) = window_win::get_window_rect(h) {
-                        self.saved_main_pos = Some((mx, my));
-                        self.saved_mini_pos.unwrap_or((mx + mw - mini_w, my))
+                let pending = if let Some(main_h) = self.main_hwnd {
+                    let mon = window_win::query_window_monitor_metrics(main_h)
+                        .unwrap_or_else(window_win::query_primary_monitor_metrics);
+                    if let Some((mx, my, _mw, _mh)) = window_win::get_window_rect(main_h) {
+                        place_mini_on_shrink_button((mx, my), style, eff, mon)
                     } else {
-                        self.saved_mini_pos.unwrap_or((40, 40))
+                        let w = (dw * eff).round() as i32;
+                        let h = (dh * eff).round() as i32;
+                        (
+                            mon.work_left + (mon.work_w - w) / 2,
+                            mon.work_top + (mon.work_h - h) / 2,
+                            w,
+                            h,
+                        )
                     }
                 } else {
-                    self.saved_mini_pos.unwrap_or((40, 40))
+                    (80, 80, (dw * eff).round() as i32, (dh * eff).round() as i32)
                 };
                 #[cfg(not(windows))]
-                let target_pos = (40, 40);
+                let pending = (80, 80, (dw * eff).round() as i32, (dh * eff).round() as i32);
 
-                self.mini_mode = true;
+                self.mini_entering = true;
+                self.mini_hovered = from_pointer;
+                self.mini_pending_rect = Some(pending);
                 self.tutorial_step = None;
                 self.earth_hovered = false;
                 self.earth_hover_t = 0.0;
-                self.mini_spark_cache.clear();
+                self.mini_wave_cache.clear();
 
-                // Seed system NIC byte baseline immediately when disconnected so first 1s delta is exact
+                // Seed physical NIC byte baseline immediately when disconnected so first 1s delta is exact
                 #[cfg(windows)]
                 if !self.is_connected() {
                     if let Some((rx, tx)) = window_win::read_system_nic_totals() {
@@ -661,79 +799,130 @@ impl OrbsiApp {
                     }
                 }
 
+                let app_s = self.display_plan.app_scale_factor;
+                let mut mini_settings = window::Settings {
+                    size: Size::new(dw * app_s, dh * app_s),
+                    position: window::Position::Default,
+                    visible: false,
+                    resizable: false,
+                    minimizable: false,
+                    closeable: false,
+                    decorations: false,
+                    transparent: false,
+                    level: window::Level::AlwaysOnTop,
+                    exit_on_close_request: false,
+                    icon: None,
+                    ..window::Settings::default()
+                };
                 #[cfg(windows)]
-                if let Some(h) = self.hwnd {
-                    window_win::set_window_topmost(h, true);
+                {
+                    mini_settings.platform_specific = window::settings::PlatformSpecific {
+                        skip_taskbar: true,
+                        drag_and_drop: false,
+                        undecorated_shadow: true,
+                        ..Default::default()
+                    };
                 }
-
-                let mut tasks = Vec::new();
-                if let Some(id) = self.window_id {
-                    tasks.push(window::resize(id, Size::new(MINI_WIDTH, MINI_HEIGHT)));
-                }
-                tasks.push(Task::perform(
-                    async {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    },
-                    move |_| Message::PositionWindowAfterMorph(target_pos.0, target_pos.1, mini_w, mini_h),
-                ));
-                Task::batch(tasks)
+                let (mini_id, open_mini) = window::open(mini_settings);
+                self.mini_window_id = Some(mini_id);
+                open_mini.discard()
             }
             Message::ExitMiniMode => {
-                if !self.mini_mode {
+                let Some(mini_id) = self.mini_window_id.take() else {
                     return Task::none();
-                }
-                let eff = self.display_plan.effective_scale();
-                let main_w = (DESIGN_WIDTH * eff).round() as i32;
-                let main_h = (DESIGN_HEIGHT * eff).round() as i32;
-
-                #[cfg(windows)]
-                let target_pos = if let Some(h) = self.hwnd {
-                    if let Some((x, y, w, _h)) = window_win::get_window_rect(h) {
-                        self.saved_mini_pos = Some((x, y));
-                        self.saved_main_pos.unwrap_or((x + w - main_w, y))
-                    } else {
-                        self.saved_main_pos.unwrap_or((100, 100))
-                    }
-                } else {
-                    self.saved_main_pos.unwrap_or((100, 100))
                 };
-                #[cfg(not(windows))]
-                let target_pos = (100, 100);
-
-                self.mini_mode = false;
+                self.mini_entering = false;
+                self.mini_hovered = false;
+                self.mini_pending_rect = None;
                 self.nic_last_sample = None;
                 self.mini_down_bps = 0;
                 self.mini_up_bps = 0;
                 self.clear_hero_caches();
 
+                // Tokline exact reverse swap order:
+                // 1) Move hidden main window so its shrink button lands on mini's expand button
+                // 2) Hide mini bar instantly
+                // 3) Show & focus main window instantly (zero zoom/fade)
+                // 4) Close/drop mini window so no extra surface stays allocated
                 #[cfg(windows)]
-                if let Some(h) = self.hwnd {
-                    window_win::set_window_topmost(h, false);
+                {
+                    let mini_h_opt = self.mini_hwnd.take();
+                    if let (Some(main_h), Some(mini_h)) = (self.main_hwnd, mini_h_opt) {
+                        if let Some((mx, my, mw, mh)) = window_win::get_window_rect(mini_h) {
+                            let mon =
+                                window_win::query_monitor_metrics_at_point(mx + mw / 2, my + mh / 2);
+                            let tsf = window_win::read_windows_text_scale_percent();
+                            let next_plan =
+                                plan_for_monitor(mon, tsf, self.settings.ui_scale_percent);
+                            let (tx, ty) = place_main_on_expand_button(
+                                (mx, my),
+                                self.settings.mini_style,
+                                self.display_plan.effective_scale(),
+                                next_plan.effective_scale(),
+                                mon,
+                            );
+                            window_win::move_window_to(main_h, tx, ty);
+                        }
+                        window_win::hide_window_instantly(mini_h);
+                        window_win::show_window_instantly(main_h);
+                    } else if let Some(main_h) = self.main_hwnd {
+                        window_win::show_window_instantly(main_h);
+                    }
                 }
-
-                let mut tasks = Vec::new();
-                if let Some(id) = self.window_id {
-                    tasks.push(window::resize(id, Size::new(DESIGN_WIDTH, DESIGN_HEIGHT)));
-                }
-                tasks.push(Task::perform(
-                    async {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    },
-                    move |_| Message::PositionWindowAfterMorph(target_pos.0, target_pos.1, main_w, main_h),
-                ));
-                Task::batch(tasks)
+                self.window_focused = true;
+                self.anim_last_tick = Instant::now();
+                let close_mini = window::close(mini_id);
+                let refit = self.refit_display_plan(false);
+                Task::batch([close_mini, refit])
             }
-            Message::PositionWindowAfterMorph(x, y, w, h) => {
-                #[cfg(windows)]
-                if let Some(hwnd) = self.hwnd {
-                    window_win::move_window_clamped(hwnd, x, y, w, h);
+            Message::ToggleMiniStyle => {
+                if !self.is_mini_active() {
+                    return Task::none();
                 }
-                #[cfg(not(windows))]
-                let _ = (x, y, w, h);
+                let next_style = self.settings.mini_style.toggled();
+                self.settings.mini_style = next_style;
+                self.save_settings_quiet();
+                self.mini_wave_cache.clear();
+
+                let (dw, dh) = mini_design_size(next_style);
+                let eff = self.display_plan.effective_scale();
+                let new_w = (dw * eff).round() as i32;
+                let new_h = (dh * eff).round() as i32;
+
+                #[cfg(windows)]
+                if let Some(mini_h) = self.mini_hwnd {
+                    if let Some((x, y, _w, _h)) = window_win::get_window_rect(mini_h) {
+                        let mon =
+                            window_win::query_monitor_metrics_at_point(x + new_w / 2, y + new_h / 2);
+                        let (cx, cy) = clamp_to_work_area(x, y, new_w, new_h, mon);
+                        window_win::set_window_rect_topmost(mini_h, cx, cy, new_w, new_h);
+                    }
+                }
+                if let Some(mini_id) = self.mini_window_id {
+                    return window::resize(mini_id, Size::new(dw, dh));
+                }
+                Task::none()
+            }
+            Message::MiniCursorEntered(id) => {
+                if Some(id) == self.mini_window_id {
+                    self.mini_hovered = true;
+                }
+                Task::none()
+            }
+            Message::MiniCursorLeft(id) => {
+                if Some(id) == self.mini_window_id {
+                    self.mini_hovered = false;
+                }
+                Task::none()
+            }
+            Message::MiniWheelScrolled(id) => {
+                if Some(id) == self.mini_window_id {
+                    return self.update(Message::ToggleMiniStyle);
+                }
                 Task::none()
             }
             Message::MiniSpeedPollTick => {
-                if !self.mini_mode || self.is_connected() {
+                if !self.is_mini_active() || self.is_connected() {
                     return Task::none();
                 }
                 #[cfg(windows)]
@@ -750,34 +939,50 @@ impl OrbsiApp {
                                 self.mini_history.pop_front();
                             }
                             self.mini_history.push_back(self.mini_down_bps);
-                            self.mini_spark_cache.clear();
+                            self.mini_wave_cache.clear();
                         }
                     }
                     self.nic_last_sample = Some((rx, tx, now));
                 }
                 Task::none()
             }
-            Message::DragWindow => {
-                if let Some(id) = self.window_id {
+            Message::DragMainWindow => {
+                if let Some(id) = self.main_window_id {
                     window::drag(id)
                 } else {
-                    window::oldest().then(|id| id.map(window::drag).unwrap_or_else(Task::none))
+                    Task::none()
+                }
+            }
+            Message::DragMiniWindow => {
+                if let Some(id) = self.mini_window_id {
+                    window::drag(id)
+                } else {
+                    Task::none()
                 }
             }
             Message::MinimizeWindow => {
-                if let Some(id) = self.window_id {
+                if let Some(id) = self.main_window_id {
                     window::minimize(id, true)
                 } else {
-                    window::oldest()
-                        .then(|id| id.map(|i| window::minimize(i, true)).unwrap_or_else(Task::none))
+                    Task::none()
                 }
             }
-            Message::CloseRequested => {
+            Message::CloseRequested(id) => {
+                // Tokline rule: Alt+F4 / WM_CLOSE on the mini bar expands back to the main window
+                // instead of leaving the process stranded or accidentally exiting!
+                if Some(id) == self.mini_window_id {
+                    return self.update(Message::ExitMiniMode);
+                }
+                // Hidden main window cannot be closed while mini bar is up
+                if self.is_mini_active() {
+                    return Task::none();
+                }
                 // Hide to tray while TUN is active; gracefully tear down and exit when disconnected
                 #[cfg(windows)]
                 if self.is_connected() {
-                    if let Some(h) = self.hwnd {
-                        window_win::hide_window(h);
+                    if let Some(h) = self.main_hwnd {
+                        window_win::hide_window_instantly(h);
+                        window_win::trim_working_set();
                         self.window_focused = false;
                         return Task::none();
                     }
@@ -1393,7 +1598,7 @@ impl OrbsiApp {
                     self.speed_history.push_back(sample.down_bytes_per_sec);
                     self.sparkline_cache.clear();
                     self.donut_cache.clear();
-                    self.mini_spark_cache.clear();
+                    self.mini_wave_cache.clear();
                 } else if !alive {
                     self.traffic_miss_count += 1;
                     if self.traffic_miss_count >= 2 {
@@ -1409,19 +1614,27 @@ impl OrbsiApp {
             #[cfg(windows)]
             Message::Tray(cmd) => match cmd {
                 TrayCommand::LeftClick => {
-                    if let Some(h) = self.hwnd {
+                    // Tokline rule: clicking tray while mini bar is active expands back to main window
+                    if self.is_mini_active() {
+                        return self.update(Message::ExitMiniMode);
+                    }
+                    if let Some(h) = self.main_hwnd {
                         let visible = window_win::toggle_window_visibility(h);
                         self.window_focused = visible;
                         if visible {
                             self.anim_last_tick = Instant::now();
                         } else {
                             self.earth_hovered = false;
+                            window_win::trim_working_set();
                         }
                     }
                     Task::none()
                 }
                 TrayCommand::ShowWindow => {
-                    if let Some(h) = self.hwnd {
+                    if self.is_mini_active() {
+                        return self.update(Message::ExitMiniMode);
+                    }
+                    if let Some(h) = self.main_hwnd {
                         window_win::show_and_focus_window(h);
                         self.window_focused = true;
                     }
@@ -1430,13 +1643,20 @@ impl OrbsiApp {
                 TrayCommand::ToggleConnect => self.update(Message::ToggleConnect),
                 TrayCommand::SetMode(m) => self.update(Message::SelectMode(m)),
                 TrayCommand::Quit => {
+                    let close_mini = self
+                        .mini_window_id
+                        .take()
+                        .map(window::close)
+                        .unwrap_or_else(Task::none);
+                    self.mini_hwnd = None;
                     let engine = self.engine.clone();
-                    Task::perform(
+                    let stop_and_exit = Task::perform(
                         async move {
                             engine.stop_tun().await;
                         },
                         |_| Message::GracefulExitDone,
-                    )
+                    );
+                    Task::batch([close_mini, stop_and_exit])
                 }
             },
             Message::Noop => Task::none(),
@@ -1546,10 +1766,10 @@ impl OrbsiApp {
        VIEW (Exact 388 x 416 px Compact Flat Layout · Sarasa UI SC)
        ========================================================================= */
 
-    pub fn view(&self) -> Element<'_, Message> {
+    pub fn view(&self, window_id: window::Id) -> Element<'_, Message> {
         let pal = OrbsiPalette::for_mode(self.settings.theme);
 
-        if self.mini_mode {
+        if Some(window_id) == self.mini_window_id {
             return self.view_mini_strip(pal);
         }
 
@@ -1560,7 +1780,7 @@ impl OrbsiApp {
         };
 
         let root = column![
-            self.view_titlebar(pal),
+            self.view_titlebar(window_id, pal),
             self.view_hero(pal),
             container(body).width(Length::Fill).height(Length::Fixed(336.0)),
             self.view_footer(pal),
@@ -1794,8 +2014,8 @@ impl OrbsiApp {
             .into()
     }
 
-    /// 276x38 Tokline-style floating always-on-top network speed strip.
-    /// Entire left/speed area drags smoothly; right button expands back to the main window.
+    /// Tokline-grade ultra-compact floating always-on-top speed strip (`Compact 166x31` & `Meter 118x42`).
+    /// Whole strip drags smoothly; scroll wheel toggles style; expand button overlays right edge on hover only.
     fn view_mini_strip(&self, pal: OrbsiPalette) -> Element<'_, Message> {
         let eff = self.display_plan.effective_scale();
         let connected = self.is_connected();
@@ -1813,150 +2033,359 @@ impl OrbsiApp {
             )
         };
 
+        let any_traffic = down_bps > 0 || up_bps > 0;
         let dot_col = if connected {
             pal.success
-        } else if self.is_connecting() {
-            pal.accent
-        } else if down_bps > 0 || up_bps > 0 {
+        } else if self.is_connecting() || any_traffic {
             pal.accent
         } else {
             pal.text_muted
         };
-        let spark_active = connected || down_bps > 0 || up_bps > 0;
-        let down_col = if connected {
+        let dot_glow = connected || self.is_connecting() || any_traffic;
+
+        let bar_bg = if pal.is_dark {
+            Color::from_rgb8(27, 30, 36)
+        } else {
+            Color::WHITE
+        };
+        let bar_border = if pal.is_dark {
+            Color::from_rgb8(54, 60, 72)
+        } else {
+            Color::from_rgb8(208, 216, 228)
+        };
+        let inner_div = if pal.is_dark {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+        } else {
+            pal.border_subtle
+        };
+
+        let down_icon_col = if connected {
             pal.success
         } else if down_bps > 0 {
-            pal.text_primary
+            pal.accent
         } else {
             pal.text_muted
         };
-        let up_col = if connected {
+        let up_icon_col = if connected {
             pal.accent
         } else if up_bps > 0 {
             pal.text_secondary
         } else {
             pal.text_muted
         };
+        let down_num_col = if connected || down_bps > 0 {
+            pal.text_primary
+        } else {
+            pal.text_muted
+        };
+        let up_num_col = if connected || up_bps > 0 {
+            pal.text_primary
+        } else {
+            pal.text_muted
+        };
 
-        let down_spd = format_speed(down_bps);
-        let up_spd = format_speed(up_bps);
+        let (down_num, down_unit) = format_speed_parts(down_bps);
+        let (up_num, up_unit) = format_speed_parts(up_bps);
 
-        let drag_strip = mouse_area(
-            row![
-                container(Space::new().width(7).height(7)).style(move |_| container::Style {
-                    background: Some(Background::Color(dot_col)),
+        let status_dot = canvas(GlowingDotCanvas {
+            color: dot_col,
+            glow: dot_glow,
+        })
+        .width(11)
+        .height(11);
+
+        let content: Element<'_, Message> = match self.settings.mini_style {
+            MiniStyle::Compact => {
+                let down_cell = container(
+                    row![
+                        phosphor(PhosphorIcon::ArrowDownFill, 10.0, eff, down_icon_col),
+                        Space::new().width(2),
+                        text(down_num)
+                            .font(FONT_SEMIBOLD)
+                            .size(12)
+                            .color(down_num_col)
+                            .wrapping(text::Wrapping::None),
+                        Space::new().width(2),
+                        text(down_unit)
+                            .font(FONT_REGULAR)
+                            .size(12)
+                            .color(pal.text_muted)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .align_y(Vertical::Center),
+                )
+                .width(Length::Fixed(62.0))
+                .align_y(Vertical::Center);
+
+                let up_cell = container(
+                    row![
+                        phosphor(PhosphorIcon::ArrowUpFill, 10.0, eff, up_icon_col),
+                        Space::new().width(2),
+                        text(up_num)
+                            .font(FONT_SEMIBOLD)
+                            .size(12)
+                            .color(up_num_col)
+                            .wrapping(text::Wrapping::None),
+                        Space::new().width(2),
+                        text(up_unit)
+                            .font(FONT_REGULAR)
+                            .size(12)
+                            .color(pal.text_muted)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .align_y(Vertical::Center),
+                )
+                .width(Length::Fixed(62.0))
+                .align_x(Horizontal::Right)
+                .align_y(Vertical::Center);
+
+                mouse_area(
+                    row![
+                        status_dot,
+                        Space::new().width(5),
+                        down_cell,
+                        Space::new().width(Length::Fill),
+                        up_cell,
+                    ]
+                    .align_y(Vertical::Center)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 9.0,
+                        bottom: 0.0,
+                        left: 8.0,
+                    })
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                )
+                .on_press(Message::DragMiniWindow)
+                .into()
+            }
+            MiniStyle::Meter => {
+                let eq_col = if connected {
+                    pal.success
+                } else if any_traffic {
+                    pal.accent
+                } else {
+                    pal.text_muted
+                };
+                let bar = |h: f32| {
+                    container(Space::new().width(2.0).height(h)).style(move |_| container::Style {
+                        background: Some(Background::Color(eq_col)),
+                        border: Border {
+                            radius: Radius::from(1.0),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                };
+                let eq_bars = row![bar(4.0), bar(7.5), bar(5.5)]
+                    .spacing(1.5)
+                    .align_y(Vertical::Bottom)
+                    .height(Length::Fixed(8.0));
+
+                let left_block = container(
+                    column![status_dot, eq_bars]
+                        .spacing(4)
+                        .align_x(Horizontal::Center),
+                )
+                .width(Length::Fixed(24.0))
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center);
+
+                let wave_bg = container(
+                    canvas(MiniWaveCanvas {
+                        cache: &self.mini_wave_cache,
+                        samples,
+                        color: if connected { pal.success } else { pal.accent },
+                        active: connected || any_traffic,
+                    })
+                    .width(Length::Fill)
+                    .height(Length::Fixed(24.0)),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(Vertical::Bottom);
+
+                let stacked_speeds = container(
+                    column![
+                        row![
+                            phosphor(PhosphorIcon::ArrowDownFill, 10.0, eff, down_icon_col),
+                            Space::new().width(3),
+                            text(down_num)
+                                .font(FONT_SEMIBOLD)
+                                .size(12)
+                                .color(down_num_col)
+                                .wrapping(text::Wrapping::None),
+                            Space::new().width(2),
+                            text(down_unit)
+                                .font(FONT_REGULAR)
+                                .size(12)
+                                .color(pal.text_muted)
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .align_y(Vertical::Center),
+                        row![
+                            phosphor(PhosphorIcon::ArrowUpFill, 10.0, eff, up_icon_col),
+                            Space::new().width(3),
+                            text(up_num)
+                                .font(FONT_SEMIBOLD)
+                                .size(12)
+                                .color(up_num_col)
+                                .wrapping(text::Wrapping::None),
+                            Space::new().width(2),
+                            text(up_unit)
+                                .font(FONT_REGULAR)
+                                .size(12)
+                                .color(pal.text_muted)
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .align_y(Vertical::Center),
+                    ]
+                    .spacing(1),
+                )
+                .padding(Padding {
+                    top: 0.0,
+                    right: 7.0,
+                    bottom: 0.0,
+                    left: 8.0,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(Vertical::Center);
+
+                let right_block = stack![wave_bg, stacked_speeds]
+                    .width(Length::Fill)
+                    .height(Length::Fill);
+
+                mouse_area(
+                    row![left_block, vline(inner_div), right_block]
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .on_press(Message::DragMiniWindow)
+                .into()
+            }
+        };
+
+        // Top 1px subtle glass highlight in dark mode (Tokline window_frame::top_edge)
+        let top_sheen = container(Space::new().width(Length::Fill).height(1.0)).style(move |_| {
+            container::Style {
+                background: if pal.is_dark {
+                    Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.06)))
+                } else {
+                    None
+                },
+                ..Default::default()
+            }
+        });
+
+        let body: Element<'_, Message> = if self.mini_hovered {
+            // Tokline hover-only right-edge overlay expand button: zero layout width at rest,
+            // smooth horizontal fade mask from transparent -> solid bar surface on hover.
+            let is_meter = self.settings.mini_style == MiniStyle::Meter;
+            let (ov_w, ov_h, pad_r, icon_sz, bl_radius) = if is_meter {
+                (28.0_f32, Length::Fixed(20.0), 6.0_f32, 11.0_f32, 7.0_f32)
+            } else {
+                (38.0_f32, Length::Fill, 8.0_f32, 13.0_f32, 0.0_f32)
+            };
+            let fade_bg = Gradient::Linear(
+                Linear::new(std::f32::consts::FRAC_PI_2)
+                    .add_stop(0.0, Color { a: 0.0, ..bar_bg })
+                    .add_stop(0.45, bar_bg)
+                    .add_stop(1.0, bar_bg),
+            );
+            let expand_btn = button(
+                container(phosphor(
+                    PhosphorIcon::ArrowsOutSimpleFill,
+                    icon_sz,
+                    eff,
+                    pal.text_primary,
+                ))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: pad_r,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .align_x(Horizontal::Right)
+                .align_y(Vertical::Center),
+            )
+            .width(Length::Fixed(ov_w))
+            .height(ov_h)
+            .padding(0)
+            .style(move |_, status| {
+                let hover_tint = match status {
+                    button::Status::Hovered | button::Status::Pressed => {
+                        let solid = if pal.is_dark {
+                            Color::from_rgb8(42, 47, 57)
+                        } else {
+                            Color::from_rgb8(239, 244, 250)
+                        };
+                        Background::Gradient(Gradient::Linear(
+                            Linear::new(std::f32::consts::FRAC_PI_2)
+                                .add_stop(0.0, Color { a: 0.0, ..solid })
+                                .add_stop(0.42, solid)
+                                .add_stop(1.0, solid),
+                        ))
+                    }
+                    _ => Background::Gradient(fade_bg),
+                };
+                button::Style {
+                    background: Some(hover_tint),
+                    text_color: pal.text_primary,
                     border: Border {
-                        radius: Radius::from(99.0),
+                        radius: Radius {
+                            top_left: 0.0,
+                            top_right: 0.0,
+                            bottom_right: 0.0,
+                            bottom_left: bl_radius,
+                        },
                         ..Default::default()
                     },
-                    ..Default::default()
-                }),
-                canvas(SparklineCanvas {
-                    cache: &self.mini_spark_cache,
-                    samples,
-                    connected: spark_active,
-                    accent: if connected { pal.success } else { pal.accent },
-                    muted: pal.text_muted,
-                })
-                .width(26)
-                .height(14),
-                container(Space::new().width(1.0).height(16.0)).style(move |_| container::Style {
-                    background: Some(Background::Color(pal.border_subtle)),
-                    ..Default::default()
-                }),
-                container(
-                    row![
-                        phosphor(PhosphorIcon::ArrowDownFill, 12.0, eff, down_col),
-                        text(down_spd)
-                            .font(FONT_SEMIBOLD)
-                            .size(12)
-                            .color(down_col)
-                            .wrapping(text::Wrapping::None),
-                    ]
-                    .spacing(3)
-                    .align_y(Vertical::Center),
-                )
-                .width(Length::Fixed(82.0))
-                .align_y(Vertical::Center),
-                container(
-                    row![
-                        phosphor(PhosphorIcon::ArrowUpFill, 12.0, eff, up_col),
-                        text(up_spd)
-                            .font(FONT_SEMIBOLD)
-                            .size(12)
-                            .color(up_col)
-                            .wrapping(text::Wrapping::None),
-                    ]
-                    .spacing(3)
-                    .align_y(Vertical::Center),
-                )
-                .width(Length::Fixed(82.0))
-                .align_y(Vertical::Center),
-            ]
-            .spacing(6)
-            .align_y(Vertical::Center)
-            .padding(Padding {
-                top: 0.0,
-                right: 4.0,
-                bottom: 0.0,
-                left: 10.0,
+                    shadow: Shadow::default(),
+                    snap: true,
+                }
             })
-            .height(Length::Fill)
-            .width(Length::Fill),
-        )
-        .on_press(Message::DragWindow);
+            .on_press(Message::ExitMiniMode);
 
-        let expand_btn = button(
-            container(phosphor(
-                PhosphorIcon::ArrowsOutSimpleFill,
-                13.0,
-                eff,
-                pal.text_secondary,
-            ))
+            let expand_layer = container(expand_btn)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Horizontal::Right)
+                .align_y(Vertical::Top);
+
+            stack![content, top_sheen, expand_layer]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            stack![content, top_sheen]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        };
+
+        container(body)
             .width(Length::Fill)
             .height(Length::Fill)
-            .align_x(iced::alignment::Horizontal::Center)
-            .align_y(Vertical::Center),
-        )
-        .width(26)
-        .height(26)
-        .padding(0)
-        .style(move |_, status| flat_icon_btn_style(pal, status, false))
-        .on_press(Message::ExitMiniMode);
-
-        container(
-            row![
-                drag_strip,
-                container(Space::new().width(1.0).height(16.0)).style(move |_| container::Style {
-                    background: Some(Background::Color(pal.border_subtle)),
-                    ..Default::default()
-                }),
-                container(expand_btn)
-                    .padding([0, 5])
-                    .height(Length::Fill)
-                    .align_y(Vertical::Center),
-            ]
-            .align_y(Vertical::Center)
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(pal.window_bg)),
-            text_color: Some(pal.text_primary),
-            border: Border {
-                width: 1.0,
-                color: pal.border,
-                radius: Radius::from(0.0),
-            },
-            ..Default::default()
-        })
-        .into()
+            .style(move |_| container::Style {
+                background: Some(Background::Color(bar_bg)),
+                text_color: Some(pal.text_primary),
+                border: Border {
+                    width: 1.0,
+                    color: bar_border,
+                    radius: Radius::from(0.0),
+                },
+                ..Default::default()
+            })
+            .into()
     }
 
     /// 36px frameless custom titlebar (symmetric with 36px footer).
-    fn view_titlebar(&self, pal: OrbsiPalette) -> Element<'_, Message> {
+    fn view_titlebar(&self, window_id: window::Id, pal: OrbsiPalette) -> Element<'_, Message> {
         let drag_area = mouse_area(
             row![
                 image(self.logo_handle.clone())
@@ -1989,7 +2418,7 @@ impl OrbsiApp {
             .height(Length::Fill)
             .width(Length::Fill),
         )
-        .on_press(Message::DragWindow);
+        .on_press(Message::DragMainWindow);
 
         let eff = self.display_plan.effective_scale();
         let help_btn = button(
@@ -2026,7 +2455,7 @@ impl OrbsiApp {
         .height(24)
         .padding(0)
         .style(move |_, status| flat_icon_btn_style(pal, status, false))
-        .on_press(Message::EnterMiniMode);
+        .on_press(Message::EnterMiniMode(true));
 
         let min_btn = button(
             container(phosphor(
@@ -2062,7 +2491,7 @@ impl OrbsiApp {
         .height(24)
         .padding(0)
         .style(move |_, status| flat_icon_btn_style(pal, status, true))
-        .on_press(Message::CloseRequested);
+        .on_press(Message::CloseRequested(window_id));
 
         let content = row![drag_area, help_btn, mini_btn, min_btn, close_btn]
             .spacing(2)

@@ -451,12 +451,33 @@ pub fn infer_name_from_url(url: &str) -> String {
 }
 
 pub fn format_speed(bps: u64) -> String {
-    if bps < 1024 {
-        format!("{bps} B/s")
-    } else if bps < 1024 * 1024 {
-        format!("{} KB/s", bps / 1024)
+    let (num, unit) = format_speed_parts(bps);
+    format!("{num} {unit}")
+}
+
+/// Splits throughput into a compact figure (`<= 4` chars, e.g. `"0"`, `"17"`, `"12.4"`, `"512"`)
+/// and unit (`"B/s"`, `"KB/s"`, `"MB/s"`, `"GB/s"`) for two-tone typography in the compact mini bar.
+pub fn format_speed_parts(bps: u64) -> (String, &'static str) {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * 1024 * 1024;
+    if bps < KB {
+        (bps.to_string(), "B/s")
+    } else if bps < 100 * KB {
+        let kb = bps as f64 / KB as f64;
+        if kb < 10.0 {
+            (format!("{kb:.1}"), "KB/s")
+        } else {
+            (format!("{}", kb.round() as u64), "KB/s")
+        }
+    } else if bps < MB {
+        (format!("{}", bps / KB), "KB/s")
+    } else if bps < 100 * MB {
+        (format!("{:.1}", bps as f64 / MB as f64), "MB/s")
+    } else if bps < GB {
+        (format!("{}", bps / MB), "MB/s")
     } else {
-        format!("{:.1} MB/s", bps as f64 / (1024.0 * 1024.0))
+        (format!("{:.1}", bps as f64 / GB as f64), "GB/s")
     }
 }
 

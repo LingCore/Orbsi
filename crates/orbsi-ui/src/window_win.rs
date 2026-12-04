@@ -4,8 +4,9 @@ use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 #[cfg(windows)]
 use windows::Win32::Graphics::Dwm::{
-    DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWCP_ROUNDSMALL,
 };
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
@@ -404,47 +405,201 @@ pub fn get_window_rect(hwnd_raw: isize) -> Option<(i32, i32, i32, i32)> {
 }
 
 #[cfg(windows)]
-pub fn set_window_topmost(hwnd_raw: isize, topmost: bool) {
-    use windows::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE};
-    let hwnd = HWND(hwnd_raw as *mut _);
-    let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+pub fn query_monitor_metrics_at_point(x: i32, y: i32) -> MonitorMetrics {
     unsafe {
-        let _ = SetWindowPos(
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        metrics_from_hmonitor(hmon).unwrap_or_else(query_primary_monitor_metrics)
+    }
+}
+
+#[cfg(windows)]
+pub fn apply_mini_toolwindow_style(hwnd_raw: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    };
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as usize;
+        let next = (ex | WS_EX_TOOLWINDOW.0 as usize) & !(WS_EX_APPWINDOW.0 as usize);
+        if next != ex {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
+        }
+        // Disable DWM open/close/fade animations permanently on the mini bar for 0ms swaps.
+        let disable: i32 = 1;
+        let _ = DwmSetWindowAttribute(
             hwnd,
-            Some(insert_after),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &disable as *const _ as *const _,
+            std::mem::size_of_val(&disable) as u32,
         );
     }
 }
 
 #[cfg(windows)]
-pub fn move_window_clamped(hwnd_raw: isize, x: i32, y: i32, target_w: i32, target_h: i32) {
-    let hwnd = HWND(hwnd_raw as *mut _);
-    let m = unsafe {
-        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
-        metrics_from_hmonitor(hmon)
-    }
-    .or_else(|| query_window_monitor_metrics(hwnd_raw))
-    .unwrap_or_else(query_primary_monitor_metrics);
+pub fn apply_win11_mini_frame(hwnd_raw: isize, is_dark: bool, border_rgb: u32) {
+    use windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE;
 
-    let max_x = m.work_left + (m.work_w - target_w).max(0);
-    let max_y = m.work_top + (m.work_h - target_h).max(0);
-    let cx = x.clamp(m.work_left, max_x);
-    let cy = y.clamp(m.work_top, max_y);
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        let pref = DWMWCP_ROUNDSMALL;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const _,
+            std::mem::size_of_val(&pref) as u32,
+        );
+
+        let dark_val: i32 = if is_dark { 1 } else { 0 };
+        if DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_val as *const _ as *const _,
+            std::mem::size_of_val(&dark_val) as u32,
+        )
+        .is_err()
+        {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(19),
+                &dark_val as *const _ as *const _,
+                std::mem::size_of_val(&dark_val) as u32,
+            );
+        }
+
+        let r = (border_rgb >> 16) & 0xFF;
+        let g = (border_rgb >> 8) & 0xFF;
+        let b = border_rgb & 0xFF;
+        let colorref: u32 = r | (g << 8) | (b << 16);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &colorref as *const _ as *const _,
+            std::mem::size_of_val(&colorref) as u32,
+        );
+
+        if is_windows_10_or_older() {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetClassLongPtrW, SetClassLongPtrW, CS_DROPSHADOW, GCL_STYLE,
+            };
+            let style = GetClassLongPtrW(hwnd, GCL_STYLE);
+            if (style & CS_DROPSHADOW.0 as usize) == 0 {
+                let _ = SetClassLongPtrW(
+                    hwnd,
+                    GCL_STYLE,
+                    (style | CS_DROPSHADOW.0 as usize) as isize,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn set_window_rect_topmost(hwnd_raw: isize, x: i32, y: i32, w: i32, h: i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_TOPMOST, SWP_FRAMECHANGED};
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+#[cfg(windows)]
+pub fn move_window_to(hwnd_raw: isize, x: i32, y: i32) {
+    let hwnd = HWND(hwnd_raw as *mut _);
     unsafe {
         let _ = SetWindowPos(
             hwnd,
             None,
-            cx,
-            cy,
+            x,
+            y,
             0,
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
+    }
+}
+
+/// Hides a window instantaneously with zero DWM fade (Tokline swap contract).
+#[cfg(windows)]
+pub fn hide_window_instantly(hwnd_raw: isize) {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        let on: i32 = 1;
+        let off: i32 = 0;
+        let disabled = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &on as *const _ as *const _,
+            std::mem::size_of_val(&on) as u32,
+        )
+        .is_ok();
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        if disabled {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &off as *const _ as *const _,
+                std::mem::size_of_val(&off) as u32,
+            );
+        }
+    }
+}
+
+/// Restores/shows a window instantaneously without Windows open-zoom transition (Tokline swap contract).
+#[cfg(windows)]
+pub fn show_window_instantly(hwnd_raw: isize) {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        let on: i32 = 1;
+        let off: i32 = 0;
+        let disabled = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &on as *const _ as *const _,
+            std::mem::size_of_val(&on) as u32,
+        )
+        .is_ok();
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        if disabled {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &off as *const _ as *const _,
+                std::mem::size_of_val(&off) as u32,
+            );
+        }
+    }
+}
+
+/// Shows the mini bar instantaneously (its DWM transitions remain disabled permanently).
+#[cfg(windows)]
+pub fn show_mini_window_instantly(hwnd_raw: isize) {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Returns unused working-set pages to Windows when main window hides to mini bar or tray.
+#[cfg(windows)]
+pub fn trim_working_set() {
+    use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
     }
 }
 
@@ -485,14 +640,6 @@ pub fn read_system_nic_totals() -> Option<(u64, u64)> {
         }
         FreeMibTable(table_ptr as *const _);
         Some((rx_total, tx_total))
-    }
-}
-
-#[cfg(windows)]
-pub fn hide_window(hwnd_raw: isize) {
-    let hwnd = HWND(hwnd_raw as *mut _);
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
 
@@ -558,10 +705,11 @@ pub fn show_fatal_error(title: &str, message: &str) {
 }
 
 #[cfg(windows)]
-pub fn acquire_single_instance(window_title: &str) -> Option<SingleInstanceGuard> {
+pub fn acquire_single_instance(main_title: &str, mini_title: &str) -> Option<SingleInstanceGuard> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
     let name: Vec<u16> = "Local\\OrbsiSingleInstanceMutex\0".encode_utf16().collect();
     unsafe {
@@ -569,14 +717,29 @@ pub fn acquire_single_instance(window_title: &str) -> Option<SingleInstanceGuard
             return None;
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            let title_w: Vec<u16> = window_title
+            // If the mini bar is currently open, sending WM_CLOSE expands the main window cleanly
+            // (matching Tokline: a second launch while mini is active expands instead of showing hidden main).
+            let mini_w: Vec<u16> = mini_title.encode_utf16().chain(std::iter::once(0)).collect();
+            if let Ok(mini_hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(mini_w.as_ptr())) {
+                if !mini_hwnd.0.is_null() && IsWindowVisible(mini_hwnd).as_bool() {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    let _ = PostMessageW(Some(mini_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    let _ = windows::Win32::Foundation::CloseHandle(handle);
+                    return None;
+                }
+            }
+            let title_w: Vec<u16> = main_title
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
             if let Ok(existing) = FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())) {
                 if !existing.0.is_null() {
                     let _ = AllowSetForegroundWindow(ASFW_ANY);
-                    let _ = ShowWindow(existing, SW_RESTORE);
+                    if IsIconic(existing).as_bool() {
+                        let _ = ShowWindow(existing, SW_RESTORE);
+                    } else {
+                        let _ = ShowWindow(existing, SW_SHOW);
+                    }
                     let _ = SetForegroundWindow(existing);
                 }
             }

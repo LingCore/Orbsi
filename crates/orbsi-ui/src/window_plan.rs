@@ -1,3 +1,5 @@
+use orbsi_core::config::MiniStyle;
+
 /// Base design-space dimensions: compact 7:10 portrait (376 x 528, ratio 0.712, multiples of 8).
 ///
 /// Vertical rhythm (all even integers, symmetric 36px top/bottom caps, 50% dominant workspace):
@@ -9,10 +11,89 @@
 pub const DESIGN_WIDTH: f32 = 376.0;
 pub const DESIGN_HEIGHT: f32 = 528.0;
 
-/// Compact Tokline-style floating speed strip dimensions (design px).
-/// Height >= 31px satisfies Windows SM_CYMIN cleanly across 100%-250% DPI.
-pub const MINI_WIDTH: f32 = 276.0;
-pub const MINI_HEIGHT: f32 = 38.0;
+/// Exact design-space center of the main window's titlebar shrink (PiP) button.
+/// Right border 1 + right pad 8 + close 26 + gap 2 + min 26 + gap 2 + half mini 13 = 78 from right.
+pub const MAIN_SHRINK_CENTER_X: f32 = DESIGN_WIDTH - 78.0;
+pub const MAIN_SHRINK_CENTER_Y: f32 = 18.0;
+
+/// Tokline-style floating speed strip design dimensions.
+/// Compact height = 31px (Windows SM_CYMIN floor); Meter height = 42px (narrow stacked card).
+pub const MINI_COMPACT_W: f32 = 162.0;
+pub const MINI_COMPACT_H: f32 = 31.0;
+pub const MINI_METER_W: f32 = 112.0;
+pub const MINI_METER_H: f32 = 42.0;
+
+pub fn mini_design_size(style: MiniStyle) -> (f32, f32) {
+    match style {
+        MiniStyle::Compact => (MINI_COMPACT_W, MINI_COMPACT_H),
+        MiniStyle::Meter => (MINI_METER_W, MINI_METER_H),
+    }
+}
+
+/// Center of the hover-overlay expand button inside the mini strip (design px from top-left).
+/// Used for Tokline-style button-on-button swap so clicking again without moving the cursor
+/// immediately toggles back.
+pub fn mini_expand_center(style: MiniStyle) -> (f32, f32) {
+    match style {
+        // Right overlay pad 8 + half 13px icon = 14.5 from right; centered vertically in 31px bar.
+        MiniStyle::Compact => (MINI_COMPACT_W - 15.0, MINI_COMPACT_H * 0.5),
+        // Top-right corner pill 26x20: pad 6 + half 11px icon = 11.5 from right; y = 10.
+        MiniStyle::Meter => (MINI_METER_W - 12.0, 10.0),
+    }
+}
+
+/// Clamps `(x, y, w, h)` in physical screen pixels inside the given monitor's work area.
+pub fn clamp_to_work_area(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    mon: MonitorMetrics,
+) -> (i32, i32) {
+    let max_x = mon.work_left + (mon.work_w - w).max(0);
+    let max_y = mon.work_top + (mon.work_h - h).max(0);
+    (x.clamp(mon.work_left, max_x), y.clamp(mon.work_top, max_y))
+}
+
+/// Places the mini strip so its expand button lands directly on the main window's shrink button
+/// (`main_origin + shrink_center * eff`), clamped inside `mon`'s work area.
+pub fn place_mini_on_shrink_button(
+    main_origin: (i32, i32),
+    style: MiniStyle,
+    eff: f32,
+    mon: MonitorMetrics,
+) -> (i32, i32, i32, i32) {
+    let (dw, dh) = mini_design_size(style);
+    let mini_w = (dw * eff).round() as i32;
+    let mini_h = (dh * eff).round() as i32;
+    let (ex, ey) = mini_expand_center(style);
+    let anchor_x = main_origin.0 + (MAIN_SHRINK_CENTER_X * eff).round() as i32;
+    let anchor_y = main_origin.1 + (MAIN_SHRINK_CENTER_Y * eff).round() as i32;
+    let raw_x = anchor_x - (ex * eff).round() as i32;
+    let raw_y = anchor_y - (ey * eff).round() as i32;
+    let (cx, cy) = clamp_to_work_area(raw_x, raw_y, mini_w, mini_h, mon);
+    (cx, cy, mini_w, mini_h)
+}
+
+/// Computes the main window's top-left origin when expanding from the mini strip at `mini_origin`
+/// so the main window's shrink button lands directly under the mini strip's expand button,
+/// clamped cleanly into `mon`'s work area.
+pub fn place_main_on_expand_button(
+    mini_origin: (i32, i32),
+    style: MiniStyle,
+    mini_eff: f32,
+    main_eff: f32,
+    mon: MonitorMetrics,
+) -> (i32, i32) {
+    let (ex, ey) = mini_expand_center(style);
+    let expand_screen_x = mini_origin.0 + (ex * mini_eff).round() as i32;
+    let expand_screen_y = mini_origin.1 + (ey * mini_eff).round() as i32;
+    let main_w = (DESIGN_WIDTH * main_eff).round() as i32;
+    let main_h = (DESIGN_HEIGHT * main_eff).round() as i32;
+    let raw_x = expand_screen_x - (MAIN_SHRINK_CENTER_X * main_eff).round() as i32;
+    let raw_y = expand_screen_y - (MAIN_SHRINK_CENTER_Y * main_eff).round() as i32;
+    clamp_to_work_area(raw_x, raw_y, main_w, main_h, mon)
+}
 
 /// Safe work-area envelope ratios so the window never clips behind the Windows taskbar
 /// even on high-DPI small laptops (e.g., 1920x1080 @ 200% or 1366x768 @ 125%).
@@ -198,5 +279,35 @@ mod tests {
         let manual = plan_for_monitor(mon(2560, 1600, 144), 130, Some(90));
         assert!((manual.app_scale_factor - 0.90).abs() < 0.001);
         assert_eq!(manual.effective_scale_percent, 135);
+    }
+
+    #[test]
+    fn mini_button_on_button_swap_round_trips_without_drift_and_clamps_edges() {
+        let m = mon(2560, 1600, 144);
+        let eff = 1.725_f32;
+        for style in [MiniStyle::Compact, MiniStyle::Meter] {
+            let main_origin = (955, 308);
+            let (mx, my, mw, mh) = place_mini_on_shrink_button(main_origin, style, eff, m);
+            let (ex, ey) = mini_expand_center(style);
+            // Expand button center must sit directly on main shrink button center
+            assert_eq!(
+                mx + (ex * eff).round() as i32,
+                main_origin.0 + (MAIN_SHRINK_CENTER_X * eff).round() as i32
+            );
+            assert_eq!(
+                my + (ey * eff).round() as i32,
+                main_origin.1 + (MAIN_SHRINK_CENTER_Y * eff).round() as i32
+            );
+            assert!(mw > 0 && mh > 0);
+            // Expanding without moving returns main window to the exact original pixel
+            let back = place_main_on_expand_button((mx, my), style, eff, eff, m);
+            assert_eq!(back, main_origin);
+            // Dragging mini strip to bottom-right corner still clamps expanded main inside work area
+            let corner_back = place_main_on_expand_button((2400, 1480), style, eff, eff, m);
+            let main_w = (DESIGN_WIDTH * eff).round() as i32;
+            let main_h = (DESIGN_HEIGHT * eff).round() as i32;
+            assert!(corner_back.0 + main_w <= m.work_left + m.work_w);
+            assert!(corner_back.1 + main_h <= m.work_top + m.work_h);
+        }
     }
 }

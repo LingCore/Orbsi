@@ -46,6 +46,25 @@ pub enum ThemeMode {
     Dark,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MiniStyle {
+    /// Tokline-inspired ultra-slim 31px single-line speed strip.
+    #[default]
+    Compact,
+    /// Tokline-inspired narrow 42px stacked speed card with live background wave.
+    Meter,
+}
+
+impl MiniStyle {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Compact => Self::Meter,
+            Self::Meter => Self::Compact,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -58,6 +77,9 @@ pub struct AppSettings {
     pub ipv6: bool,
     #[serde(default)]
     pub theme: ThemeMode,
+    /// Preferred floating mini speed strip layout (`compact` 31px or `meter` 42px).
+    #[serde(default)]
+    pub mini_style: MiniStyle,
     /// Optional manual UI scale percentage (e.g. Some(100), Some(115), Some(130));
     /// None means Auto (follows Windows DPI × Windows TextScaleFactor, clamped to monitor work area).
     #[serde(default)]
@@ -78,6 +100,7 @@ impl Default for AppSettings {
             override_dns: false,
             ipv6: false,
             theme: ThemeMode::Light,
+            mini_style: MiniStyle::Compact,
             ui_scale_percent: None,
             onboarding_done: false,
             active_profile_id: None,
