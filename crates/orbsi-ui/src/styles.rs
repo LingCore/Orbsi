@@ -200,6 +200,210 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for SlideClip<'a, Message> {
     }
 }
 
+/// Rigid-layout upward reveal clip widget (`SlideUpClip`).
+///
+/// Lays out its child at a fixed constant `full_width × full_height` so inner menu items NEVER
+/// squish, reflow, or jitter during open/close. Anchored flush at the footer hairline via
+/// `align_y(Bottom)`, its clip height glides along integer logical pixels from `0` up to
+/// `full_height + lift_gap` so the card emerges seamlessly from behind the footer bar and settles
+/// cleanly with `lift_gap` clearance above it.
+pub struct SlideUpClip<'a, Message> {
+    content: Element<'a, Message>,
+    full_width: f32,
+    full_height: f32,
+    lift_gap: f32,
+    /// Visual reveal fraction `0.0..=1.0` (e.g. exponentially smoothed ease-out).
+    progress: f32,
+    interactive: bool,
+}
+
+impl<'a, Message> SlideUpClip<'a, Message> {
+    pub fn new(
+        content: impl Into<Element<'a, Message>>,
+        full_width: f32,
+        full_height: f32,
+        lift_gap: f32,
+        progress: f32,
+        interactive: bool,
+    ) -> Self {
+        Self {
+            content: content.into(),
+            full_width,
+            full_height,
+            lift_gap,
+            progress: progress.clamp(0.0, 1.0),
+            interactive,
+        }
+    }
+
+    fn visible_height(&self) -> f32 {
+        ((self.full_height + self.lift_gap) * self.progress).round()
+    }
+}
+
+pub fn slide_up_clip<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    full_width: f32,
+    full_height: f32,
+    lift_gap: f32,
+    progress: f32,
+    interactive: bool,
+) -> Element<'a, Message> {
+    Element::new(SlideUpClip::new(
+        content,
+        full_width,
+        full_height,
+        lift_gap,
+        progress,
+        interactive,
+    ))
+}
+
+impl<'a, Message> Widget<Message, Theme, Renderer> for SlideUpClip<'a, Message> {
+    fn size(&self) -> Size<Length> {
+        Size::new(
+            Length::Fixed(self.full_width),
+            Length::Fixed(self.visible_height()),
+        )
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        _limits: &layout::Limits,
+    ) -> layout::Node {
+        let vis_h = self.visible_height();
+        let child_limits = layout::Limits::new(
+            Size::new(self.full_width, self.full_height),
+            Size::new(self.full_width, self.full_height),
+        );
+        // Child top stays flush at y = 0 inside the bottom-anchored clip box:
+        // as vis_h grows 0 -> full_height, the card rises rigidly from behind the footer hairline;
+        // from full_height -> full_height + lift_gap, its bottom clears the hairline cleanly.
+        let child_node = self
+            .content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, &child_limits)
+            .move_to(Point::ORIGIN);
+        layout::Node::with_children(Size::new(self.full_width, vis_h), vec![child_node])
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if bounds.height < 1.0 {
+            return;
+        }
+        let Some(clip_bounds) = bounds.intersection(viewport) else {
+            return;
+        };
+        let child_layout = layout.children().next().unwrap();
+        let child_cursor = if self.interactive && self.progress >= 0.45 && cursor.is_over(clip_bounds) {
+            cursor
+        } else {
+            mouse::Cursor::Unavailable
+        };
+        use iced::advanced::Renderer as _;
+        renderer.with_layer(clip_bounds, |renderer| {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                child_layout,
+                child_cursor,
+                &clip_bounds,
+            );
+        });
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if !self.interactive || bounds.height < 1.0 {
+            return;
+        }
+        let child_layout = layout.children().next().unwrap();
+        let clipped_cursor = if self.progress >= 0.45 && cursor.is_over(bounds) {
+            cursor
+        } else {
+            mouse::Cursor::Unavailable
+        };
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            child_layout,
+            clipped_cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let bounds = layout.bounds();
+        if !self.interactive || bounds.height < 1.0 || self.progress < 0.45 || !cursor.is_over(bounds)
+        {
+            return mouse::Interaction::None;
+        }
+        let child_layout = layout.children().next().unwrap();
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            child_layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        let child_layout = layout.children().next().unwrap();
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], child_layout, renderer, operation);
+    }
+}
+
 pub fn hairline<'a, M: 'a>(col: Color) -> Element<'a, M> {
     container(Space::new().width(Length::Fill).height(1.0))
         .style(move |_| container::Style {

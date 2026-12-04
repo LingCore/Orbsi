@@ -44,9 +44,9 @@ use crate::icons::{phosphor, PhosphorIcon};
 use crate::styles::{
     banner_box, card_style, custom_input_style, flat_icon_btn_style, format_bytes, format_speed,
     format_speed_parts, hairline, infer_name_from_url, mode_slider_btn_style, node_row_style,
-    primary_btn_style, secondary_btn_style, seg_btn_style, slide_clip, small_outline_btn_style,
-    thin_scrollbar_style, thin_v_scroll, toggle_card, tokline_segment_style, truncate_visual,
-    vline,
+    primary_btn_style, secondary_btn_style, seg_btn_style, slide_clip, slide_up_clip,
+    small_outline_btn_style, thin_scrollbar_style, thin_v_scroll, toggle_card,
+    tokline_segment_style, truncate_visual, vline,
 };
 use crate::theme::OrbsiPalette;
 #[cfg(windows)]
@@ -572,11 +572,16 @@ impl OrbsiApp {
         self.update_state.skipped_version.as_deref() != Some(info.version.as_str())
     }
 
-    fn close_view_menu(&mut self) {
+    fn close_view_menu(&mut self, immediate: bool) {
         self.view_menu_open = false;
         self.view_menu_pinned = false;
         self.view_menu_hovered = false;
-        self.view_menu_t = 0.0;
+        self.view_menu_hover_gen = self.view_menu_hover_gen.wrapping_add(1);
+        if immediate {
+            self.view_menu_t = 0.0;
+        } else if self.view_menu_t > 0.0 {
+            self.anim_last_tick = Instant::now();
+        }
     }
 
     fn schedule_view_menu_hover_grace(&mut self) -> Task<Message> {
@@ -619,7 +624,7 @@ impl OrbsiApp {
         }
         self.pane = next;
         self.banner_msg = None;
-        self.close_view_menu();
+        self.close_view_menu(false);
         self.close_title_tools(false);
         if self.pane == ActivePane::Settings {
             self.helper_state = query_helper_state();
@@ -940,6 +945,7 @@ impl OrbsiApp {
         let finite_ui_animating = (self.title_tools_open && self.title_tools_t < 1.0)
             || (!self.title_tools_open && self.title_tools_t > 0.0)
             || (self.view_menu_open && self.view_menu_t < 1.0)
+            || (!self.view_menu_open && self.view_menu_t > 0.0)
             || (mode_target - self.mode_pill_t).abs() > 0.0
             || (conn_target - self.conn_morph_t).abs() > 0.0
             || (dns_target - self.toggle_dns_t).abs() > 0.0
@@ -1052,10 +1058,8 @@ impl OrbsiApp {
                             self.donate_cache.clear();
                         }
                         self.close_title_tools(true);
-                        self.view_menu_open = false;
-                        self.view_menu_pinned = false;
+                        self.close_view_menu(true);
                         self.view_switcher_hovered = false;
-                        self.view_menu_hovered = false;
                     }
                 } else if Some(id) == self.mini_window_id && !focused {
                     self.mini_hovered = false;
@@ -1162,7 +1166,7 @@ impl OrbsiApp {
                 self.donate_thanks_t = 0.0;
                 self.donate_cache.clear();
                 self.close_title_tools(true);
-                self.close_view_menu();
+                self.close_view_menu(true);
                 self.view_switcher_hovered = false;
                 self.mini_wave_cache.clear();
 
@@ -1410,11 +1414,11 @@ impl OrbsiApp {
                     return Task::none();
                 }
                 if self.view_menu_open && self.view_menu_pinned {
-                    self.close_view_menu();
+                    self.close_view_menu(false);
                 } else {
                     self.close_title_tools(false);
+                    self.view_menu_hover_gen = self.view_menu_hover_gen.wrapping_add(1);
                     if !self.view_menu_open {
-                        self.view_menu_t = 0.06;
                         self.anim_last_tick = Instant::now();
                     }
                     self.view_menu_open = true;
@@ -1423,14 +1427,14 @@ impl OrbsiApp {
                 Task::none()
             }
             Message::CloseViewMenu => {
-                self.close_view_menu();
+                self.close_view_menu(false);
                 Task::none()
             }
             Message::ViewCaretHoverChanged(hovered) => {
                 if hovered && self.tutorial_step.is_none() {
                     self.close_title_tools(false);
+                    self.view_menu_hover_gen = self.view_menu_hover_gen.wrapping_add(1);
                     if !self.view_menu_open {
-                        self.view_menu_t = 0.06;
                         self.anim_last_tick = Instant::now();
                     }
                     self.view_menu_open = true;
@@ -1451,13 +1455,13 @@ impl OrbsiApp {
                     && !self.view_switcher_hovered
                     && !self.view_menu_hovered
                 {
-                    self.view_menu_open = false;
+                    self.close_view_menu(false);
                 }
                 Task::none()
             }
             Message::EscapePressed => {
                 if self.view_menu_open {
-                    self.close_view_menu();
+                    self.close_view_menu(false);
                 } else if self.title_tools_open || self.title_tools_hovered {
                     self.close_title_tools(false);
                 } else if self.pane != ActivePane::Nodes {
@@ -1468,7 +1472,7 @@ impl OrbsiApp {
 
             Message::OpenTutorial => {
                 self.pane = ActivePane::Nodes;
-                self.close_view_menu();
+                self.close_view_menu(true);
                 self.tutorial_step = Some(0);
                 self.tutorial_cache.clear();
                 self.close_title_tools(true);
@@ -2084,7 +2088,7 @@ impl OrbsiApp {
                 self.title_tools_hovered = hovered;
                 self.title_tools_hover_gen = self.title_tools_hover_gen.wrapping_add(1);
                 if hovered {
-                    self.close_view_menu();
+                    self.close_view_menu(false);
                     if !self.title_tools_open {
                         self.title_tools_open = true;
                         self.anim_last_tick = Instant::now();
@@ -2116,7 +2120,7 @@ impl OrbsiApp {
                 self.title_tools_hover_gen = self.title_tools_hover_gen.wrapping_add(1);
                 let next_open = !self.title_tools_open;
                 if next_open {
-                    self.close_view_menu();
+                    self.close_view_menu(false);
                 }
                 self.title_tools_open = next_open;
                 self.title_tools_hovered = next_open;
@@ -2499,10 +2503,10 @@ impl OrbsiApp {
                     self.mode_slider_cache.clear();
                 }
 
-                // 5. Upward ViewMenu smooth lift-in (~150ms)
-                if self.view_menu_open {
-                    step_exp_toward(&mut self.view_menu_t, 1.0, 24.0, dt);
-                }
+                // 5. Upward ViewMenu rigid-clip slide open (~230ms) & close (~190ms)
+                let view_menu_target = if self.view_menu_open { 1.0 } else { 0.0 };
+                let view_menu_rate = if self.view_menu_open { 22.0 } else { 26.0 };
+                step_exp_toward(&mut self.view_menu_t, view_menu_target, view_menu_rate, dt);
 
                 // 6. Settings liquid toggle switch glides (~150ms)
                 let dns_target = if self.settings.override_dns { 1.0 } else { 0.0 };
@@ -2799,7 +2803,7 @@ impl OrbsiApp {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
-        } else if self.view_menu_open {
+        } else if self.view_menu_open || self.view_menu_t > 0.0 {
             stack![base, self.view_view_menu_overlay(pal)]
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -3348,6 +3352,12 @@ impl OrbsiApp {
             let expand_layer = container(expand_btn)
                 .width(Length::Fill)
                 .height(Length::Fill)
+                .padding(Padding {
+                    top: 1.0,
+                    right: 1.0,
+                    bottom: if is_meter { 0.0 } else { 1.0 },
+                    left: 0.0,
+                })
                 .align_x(Horizontal::Right)
                 .align_y(Vertical::Top);
 
@@ -3509,7 +3519,16 @@ impl OrbsiApp {
                     background: bg,
                     text_color: fg,
                     border: Border {
-                        radius: Radius::from(6.0),
+                        radius: if show_shell {
+                            Radius {
+                                top_left: 6.0,
+                                top_right: 7.0,
+                                bottom_right: 7.0,
+                                bottom_left: 6.0,
+                            }
+                        } else {
+                            Radius::from(6.0)
+                        },
                         ..Default::default()
                     },
                     shadow: Shadow::default(),
@@ -3649,6 +3668,7 @@ impl OrbsiApp {
                 .spacing(0)
                 .align_y(Vertical::Center),
         )
+        .padding(1)
         .height(Length::Fixed(34.0))
         .style(move |_| container::Style {
             background: show_shell.then_some(Background::Color(capsule_bg)),
@@ -6032,8 +6052,14 @@ impl OrbsiApp {
         // `iced_tiny_skia 0.14` renders non-empty `Shadow` with an unclipped `draw_pixmap(..., None)`
         // outside partial damage rects, causing alpha to stack into a solid black halo on hover.
         // Instead, a crisp 2-layer bordered elevation frame is 100% clipped & artifact-free.
+        // 4 items * 28px + 3 * 2px spacing + 8px padding = 126px exact; + 2px outer rim = 128px.
+        const VIEW_MENU_W: f32 = 105.0;
+        const VIEW_MENU_H: f32 = 128.0;
+        const VIEW_MENU_LIFT_GAP: f32 = 4.0;
+
         let inner_card = container(items)
             .width(Length::Fixed(103.0))
+            .height(Length::Fixed(126.0))
             .padding(4)
             .style(move |_| container::Style {
                 background: Some(Background::Color(panel_bg)),
@@ -6046,44 +6072,67 @@ impl OrbsiApp {
                 ..Default::default()
             });
 
-        let menu_card = mouse_area(
-            container(inner_card)
-                .padding(1)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(outer_rim)),
-                    border: Border {
-                        radius: Radius::from(9.0),
-                        ..Default::default()
-                    },
-                    shadow: Shadow::default(),
+        let menu_card_box = container(inner_card)
+            .width(Length::Fixed(VIEW_MENU_W))
+            .height(Length::Fixed(VIEW_MENU_H))
+            .padding(1)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(outer_rim)),
+                border: Border {
+                    radius: Radius::from(9.0),
                     ..Default::default()
-                }),
-        )
-        .on_enter(Message::ViewMenuHoverChanged(true))
-        .on_exit(Message::ViewMenuHoverChanged(false));
+                },
+                shadow: Shadow::default(),
+                ..Default::default()
+            });
 
-        // Click-away covers ONLY the 504px region above the 40px footer so the footer switcher
-        // itself remains 100% interactive & hoverable underneath!
-        let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
-            .on_press(Message::CloseViewMenu);
+        // Rigid-layout upward clip reveal anchored flush on the footer hairline (`bottom: 0.0`):
+        // glides cleanly up out of the footer dock on open and tucks smoothly back down on close.
+        let t = self.view_menu_t.clamp(0.0, 1.0);
+        let clipped_menu = slide_up_clip(
+            menu_card_box,
+            VIEW_MENU_W,
+            VIEW_MENU_H,
+            VIEW_MENU_LIFT_GAP,
+            t,
+            self.view_menu_open,
+        );
+        // While open, wrapping `clipped_menu` in `mouse_area` covers the 4px resting air gap too
+        // so moving the cursor up from `∨` into the menu never drops hover; while closing, omit it
+        // so pointer input passes straight through to the underlying pane immediately.
+        let interactive_menu: Element<'_, Message> = if self.view_menu_open {
+            mouse_area(clipped_menu)
+                .on_enter(Message::ViewMenuHoverChanged(true))
+                .on_exit(Message::ViewMenuHoverChanged(false))
+                .into()
+        } else {
+            clipped_menu
+        };
 
-        let lift_t = self.view_menu_t.clamp(0.0, 1.0);
-        let ease_lift = 1.0 - (1.0 - lift_t).powi(3);
-        let anchored_menu = container(menu_card)
+        let anchored_menu = container(interactive_menu)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(Padding {
                 top: 0.0,
                 right: 0.0,
-                bottom: 4.0 * ease_lift,
+                bottom: 0.0,
                 left: 11.0,
             })
             .align_x(Horizontal::Left)
             .align_y(Vertical::Bottom);
 
-        let upper_layer = stack![backdrop, anchored_menu]
-            .width(Length::Fill)
-            .height(Length::Fill);
+        // Click-away covers ONLY the region above the 40px footer and ONLY while open, so the
+        // footer switcher stays interactive and clicks pass through immediately during close glide.
+        let upper_layer: Element<'_, Message> = if self.view_menu_open {
+            let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+                .on_press(Message::CloseViewMenu);
+            stack![backdrop, anchored_menu]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            anchored_menu.into()
+        };
 
         column![upper_layer, Space::new().width(Length::Fill).height(40.0)]
             .width(Length::Fill)
@@ -6227,6 +6276,7 @@ impl OrbsiApp {
                 .height(Length::Fill)
                 .align_y(Vertical::Center),
             )
+            .padding(1)
             .height(Length::Fixed(28.0))
             .style(move |_| container::Style {
                 background: Some(Background::Color(ctrl_bg)),
@@ -6355,7 +6405,7 @@ impl OrbsiApp {
                         top: 0.0,
                         right: 4.0,
                         bottom: 0.0,
-                        left: 5.0,
+                        left: 4.0,
                     })
                     .align_x(Horizontal::Center)
                     .align_y(Vertical::Center),
@@ -6470,12 +6520,13 @@ impl OrbsiApp {
                 row![
                     donate_main_btn,
                     close_donate_btn,
-                    Space::new().width(4.0),
+                    Space::new().width(3.0),
                 ]
                 .spacing(1)
                 .align_y(Vertical::Center)
                 .height(Length::Fill),
             )
+            .padding(1)
             .height(Length::Fixed(28.0))
             .style(move |_| {
                 let grad = Gradient::Linear(
