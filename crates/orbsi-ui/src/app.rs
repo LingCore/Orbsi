@@ -4213,12 +4213,12 @@ impl OrbsiApp {
         let region_code = active_node
             .map(|n| n.region_code.clone())
             .unwrap_or_else(|| "JP".to_string());
-        let (delay_text, hero_delay_col) = match active_node.and_then(|n| n.delay_ms) {
-            Some(d) => (format!("{d}ms"), delay_color(d, pal)),
+        let (delay_text, hero_delay_col, hero_delay_font) = match active_node.and_then(|n| n.delay_ms) {
+            Some(d) => (format!("{d}ms"), delay_color(d, pal), FONT_SEMIBOLD),
             None if active_node.map(|n| n.delay_failed).unwrap_or(false) => {
-                ("超时".to_string(), pal.danger)
+                ("超时".to_string(), pal.text_muted, FONT_REGULAR)
             }
-            None => ("—".to_string(), pal.text_muted),
+            None => ("—".to_string(), pal.text_muted, FONT_REGULAR),
         };
 
         let (dot_col, status_text, status_col) = match &self.conn {
@@ -4294,7 +4294,7 @@ impl OrbsiApp {
                 // Line 2: Delay · Proto · Status (12px even)
                 row![
                     text(delay_text)
-                        .font(FONT_SEMIBOLD)
+                        .font(hero_delay_font)
                         .size(12)
                         .color(hero_delay_col),
                     text("·").size(12).color(pal.text_muted),
@@ -4808,12 +4808,12 @@ impl OrbsiApp {
                     } else {
                         node.region_code.clone()
                     };
-                    let (delay_str, delay_col) = if let Some(ms) = node.delay_ms {
-                        (format!("{ms}ms"), delay_color(ms, pal))
+                    let (delay_str, delay_col, delay_font) = if let Some(ms) = node.delay_ms {
+                        (format!("{ms}ms"), delay_color(ms, pal), FONT_SEMIBOLD)
                     } else if node.delay_failed {
-                        ("超时".to_string(), pal.danger)
+                        ("超时".to_string(), pal.text_muted, FONT_REGULAR)
                     } else {
-                        ("—".to_string(), pal.text_muted)
+                        ("—".to_string(), pal.text_muted, FONT_REGULAR)
                     };
 
                     let accent_bar = container(Space::new().width(3.0).height(Length::Fill)).style(
@@ -4899,7 +4899,7 @@ impl OrbsiApp {
                         Space::new().width(6),
                         container(
                             text(delay_str)
-                                .font(FONT_SEMIBOLD)
+                                .font(delay_font)
                                 .size(12)
                                 .color(delay_col)
                         )
@@ -7254,14 +7254,14 @@ fn node_name_tooltip<'a>(
 /// Calibrated HTTP-204 URL-test latency color thresholds (matching Clash Verge / FlClash):
 /// - `<= 300ms`: green (fast — HK/JP/SG/TW & low-latency US)
 /// - `301..=600ms`: amber/yellow (usable — standard US/EU TLS+HTTP round-trip)
-/// - `> 600ms`: red (slow / congested)
+/// - `> 600ms`: soft muted coral (slow / congested, calmer than alarm danger red)
 fn delay_color(ms: u32, pal: OrbsiPalette) -> Color {
     if ms <= 300 {
         pal.success
     } else if ms <= 600 {
         pal.warning
     } else {
-        pal.danger
+        pal.delay_slow
     }
 }
 
