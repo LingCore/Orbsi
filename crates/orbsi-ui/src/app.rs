@@ -2,7 +2,7 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::border::Radius;
 use iced::gradient::Linear;
 use iced::widget::{
-    button, canvas, column, container, image, mouse_area, opaque, row, scrollable, stack, text,
+    button, canvas, column, container, mouse_area, opaque, row, scrollable, stack, text,
     text_input, tooltip, Space,
 };
 use iced::{
@@ -17,8 +17,8 @@ use orbsi_core::core_binary::{locate_and_verify_core, locate_helper_exe};
 use orbsi_core::mihomo::{FetchedSubscription, ProxyEngine, TrafficSample};
 use orbsi_core::parser::{looks_like_proxy_uri_list, parse_subscription_content};
 use orbsi_core::updater::{
-    check_for_update, detect_install_kind, download_and_verify_asset, fetch_gleaning_user_counts,
-    launch_prepared_update, package_target_path, report_anonymous_install,
+    check_for_update, detect_install_kind, download_and_verify_asset,
+    launch_prepared_update, package_target_path,
     startup_post_update_check, CheckOutcome, InstallKind, ReleaseAsset, ReleaseInfo, UpdateState,
     DOWNLOADS_PAGE_URL,
 };
@@ -26,7 +26,7 @@ use orbsi_core::win_net::{
     detect_system_proxy_warning, install_helper_via_uac, is_process_elevated, query_helper_state,
     uninstall_helper_via_uac, HelperServiceState,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -37,10 +37,7 @@ static ACTIVE_MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 #[cfg(windows)]
 static LAST_MAIN_HMONITOR: AtomicIsize = AtomicIsize::new(0);
 
-use crate::assets::{
-    gleaning_avatar_handle, gleaning_macshun_handle, gleaning_winshun_handle, FONT_REGULAR,
-    FONT_SEMIBOLD,
-};
+use crate::assets::{FONT_REGULAR, FONT_SEMIBOLD};
 use crate::file_dialog::pick_local_yaml_file;
 use crate::globe::{
     DonutCanvas, EarthSwitchCanvas, GlowingDotCanvas, MiniWaveCanvas,
@@ -48,7 +45,7 @@ use crate::globe::{
 };
 use crate::icons::{phosphor, PhosphorIcon};
 use crate::styles::{
-    banner_box, card_style, custom_input_style, flat_icon_btn_style, format_bytes, format_count,
+    banner_box, card_style, custom_input_style, flat_icon_btn_style, format_bytes,
     format_speed, format_speed_parts, hairline, infer_name_from_url, mode_slider_btn_style,
     node_row_style, primary_btn_style, scroll_fade_overlay, scroll_fade_strength,
     secondary_btn_style, seg_btn_style, slide_clip, slide_up_clip, small_outline_btn_style,
@@ -71,8 +68,6 @@ pub const MAIN_WINDOW_TITLE: &str = "Orbsi";
 pub const MINI_WINDOW_TITLE: &str = "Orbsi · 网速";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SITE_URL: &str = "https://lcstp.com";
-const WINSHUN_URL: &str = "https://github.com/LingCore/WinShun";
-const MACSHUN_URL: &str = "https://github.com/LingCore/MacShun";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollArea {
@@ -279,7 +274,6 @@ pub enum Message {
     TrafficPollTick,
     TrafficSampleReady(Option<TrafficSample>, bool),
     ListScrolled(ScrollArea, scrollable::Viewport),
-    GleaningUserCountsLoaded(Result<HashMap<String, u64>, String>),
 
     #[cfg(windows)]
     Tray(TrayCommand),
@@ -289,12 +283,6 @@ pub enum Message {
 pub struct OrbsiApp {
     paths: AppPaths,
     engine: ProxyEngine,
-    gleaning_avatar: image::Handle,
-    gleaning_winshun: image::Handle,
-    gleaning_macshun: image::Handle,
-    gleaning_user_counts: HashMap<String, u64>,
-    gleaning_counts_fetched_at: Option<Instant>,
-    gleaning_counts_fetching: bool,
     scroll_edges: [Option<(f32, f32)>; 4],
 
     settings: AppSettings,
@@ -451,22 +439,9 @@ impl OrbsiApp {
 
         let install_kind = detect_install_kind(&paths);
         let post_notice = startup_post_update_check(&paths, APP_VERSION);
-        let mut update_state = UpdateState::load(&paths);
+        let update_state = UpdateState::load(&paths);
         let auto_updates = settings.auto_check_updates;
         let startup_banner = post_notice.map(|n| (n.is_error, n.message));
-
-        // 24h-rate-limited anonymous install checkin (same protocol as Win顺)
-        let now_secs = now_epoch_secs();
-        let ping_install_id = if now_secs.saturating_sub(update_state.last_install_ping_secs)
-            >= 86_400
-        {
-            let id = update_state.ensure_install_id();
-            update_state.last_install_ping_secs = now_secs;
-            let _ = update_state.save(&paths);
-            Some(id)
-        } else {
-            None
-        };
 
         let _ = paths.ensure_global_rules_file();
         let init_mode_t = mode_to_pill_pos(settings.mode);
@@ -475,16 +450,9 @@ impl OrbsiApp {
         let init_ipv6_t = if settings.ipv6 { 1.0 } else { 0.0 };
         let init_auto_update_t = if settings.auto_check_updates { 1.0 } else { 0.0 };
 
-        let cached_user_counts = update_state.cached_user_counts.clone();
         let app = Self {
             paths,
             engine: engine.clone(),
-            gleaning_avatar: gleaning_avatar_handle(),
-            gleaning_winshun: gleaning_winshun_handle(),
-            gleaning_macshun: gleaning_macshun_handle(),
-            gleaning_user_counts: cached_user_counts,
-            gleaning_counts_fetched_at: None,
-            gleaning_counts_fetching: true,
             scroll_edges: [None; 4],
             settings,
             profiles,
@@ -578,21 +546,6 @@ impl OrbsiApp {
             |_| Message::Noop,
         );
 
-        let counts_task = Task::perform(
-            async move { fetch_gleaning_user_counts(APP_VERSION).await },
-            Message::GleaningUserCountsLoaded,
-        );
-        let ping_task = if let Some(id) = ping_install_id {
-            Task::perform(
-                async move {
-                    report_anonymous_install(&id, APP_VERSION).await;
-                },
-                |_| Message::Noop,
-            )
-        } else {
-            Task::none()
-        };
-
         let startup_task = if auto_updates {
             let delay = if std::env::var_os("ORBSI_UPDATE_FEED").is_some() {
                 Duration::from_millis(600)
@@ -602,8 +555,6 @@ impl OrbsiApp {
             Task::batch([
                 open_main.discard(),
                 cleanup_task,
-                counts_task,
-                ping_task,
                 Task::perform(
                     async move {
                         tokio::time::sleep(delay).await;
@@ -612,7 +563,7 @@ impl OrbsiApp {
                 ),
             ])
         } else {
-            Task::batch([open_main.discard(), cleanup_task, counts_task, ping_task])
+            Task::batch([open_main.discard(), cleanup_task])
         };
 
         (app, startup_task)
@@ -686,24 +637,6 @@ impl OrbsiApp {
         }
     }
 
-    fn maybe_refresh_gleaning_counts(&mut self) -> Task<Message> {
-        if self.gleaning_counts_fetching {
-            return Task::none();
-        }
-        let stale = self
-            .gleaning_counts_fetched_at
-            .map(|t| t.elapsed() >= Duration::from_secs(600))
-            .unwrap_or(true);
-        if !stale && !self.gleaning_user_counts.is_empty() {
-            return Task::none();
-        }
-        self.gleaning_counts_fetching = true;
-        Task::perform(
-            async move { fetch_gleaning_user_counts(APP_VERSION).await },
-            Message::GleaningUserCountsLoaded,
-        )
-    }
-
     fn navigate_to_pane(&mut self, next: ActivePane, push_history: bool) -> Task<Message> {
         if push_history && self.pane != next {
             if self.pane_history.last().copied() != Some(self.pane) {
@@ -720,9 +653,6 @@ impl OrbsiApp {
         if self.pane == ActivePane::Settings {
             self.helper_state = query_helper_state();
             self.system_proxy_warning = detect_system_proxy_warning();
-        }
-        if self.pane == ActivePane::About {
-            return self.maybe_refresh_gleaning_counts();
         }
         Task::none()
     }
@@ -2709,16 +2639,6 @@ impl OrbsiApp {
                 let max_y = (vp.content_bounds().height - vp.bounds().height).max(0.0);
                 let below = (max_y - above).max(0.0);
                 self.scroll_edges[area as usize] = Some((above, below));
-                Task::none()
-            }
-            Message::GleaningUserCountsLoaded(res) => {
-                self.gleaning_counts_fetching = false;
-                if let Ok(counts) = res {
-                    self.gleaning_user_counts = counts.clone();
-                    self.gleaning_counts_fetched_at = Some(Instant::now());
-                    self.update_state.cached_user_counts = counts;
-                    let _ = self.update_state.save(&self.paths);
-                }
                 Task::none()
             }
             Message::Noop => Task::none(),
@@ -5560,45 +5480,20 @@ impl OrbsiApp {
         .into()
     }
 
-    /// 336px About & 拾穗计划 Drawer: compact, warm author card + LingCore works catalog.
+    /// 336px About Drawer: clean Orbsi maintainer card + technical architecture overview.
     fn view_about_pane(&self, pal: OrbsiPalette) -> Element<'_, Message> {
-        let header = self.view_drawer_header("关于 · 拾穗计划", pal);
+        let header = self.view_drawer_header("关于 Orbsi", pal);
         let eff = self.display_plan.effective_scale();
 
-        let (warm_bg, warm_border, warm_ink, warm_muted, warm_chip_bg, warm_accent) = if pal.is_dark
-        {
-            (
-                Color::from_rgb8(31, 25, 21),
-                Color::from_rgb8(76, 56, 40),
-                Color::from_rgb8(252, 241, 224),
-                Color::from_rgb8(212, 178, 140),
-                Color::from_rgba8(245, 158, 11, 0.16),
-                Color::from_rgb8(245, 166, 62),
-            )
-        } else {
-            (
-                Color::from_rgb8(255, 250, 239),
-                Color::from_rgb8(239, 222, 186),
-                Color::from_rgb8(92, 49, 16),
-                Color::from_rgb8(142, 92, 48),
-                Color::from_rgba8(217, 119, 6, 0.12),
-                Color::from_rgb8(194, 98, 12),
-            )
-        };
-
-        let make_warm_chip = |icon: PhosphorIcon,
-                              label: &'static str,
-                              fg: Color,
-                              bg: Color,
-                              msg: Message| {
+        let make_chip = |icon: PhosphorIcon, label: &'static str, msg: Message| {
             button(
                 container(
                     row![
-                        phosphor(icon, 12.0, eff, fg),
+                        phosphor(icon, 12.0, eff, pal.text_secondary),
                         text(label)
-                            .font(FONT_SEMIBOLD)
+                            .font(FONT_REGULAR)
                             .size(12)
-                            .color(fg)
+                            .line_height(text::LineHeight::Relative(1.4))
                             .wrapping(text::Wrapping::None),
                     ]
                     .spacing(4)
@@ -5609,57 +5504,9 @@ impl OrbsiApp {
             )
             .height(24)
             .padding([0, 9])
-            .style(move |_, status| {
-                let pressed = matches!(status, button::Status::Pressed);
-                let hovered = matches!(status, button::Status::Hovered);
-                let fill = if pressed {
-                    Color {
-                        a: (bg.a + 0.24).min(0.55),
-                        ..bg
-                    }
-                } else if hovered {
-                    Color {
-                        a: (bg.a + 0.16).min(0.46),
-                        ..bg
-                    }
-                } else {
-                    bg
-                };
-                button::Style {
-                    background: Some(Background::Color(fill)),
-                    text_color: fg,
-                    border: Border {
-                        width: 1.0,
-                        color: if pressed || hovered {
-                            Color { a: 0.72, ..fg }
-                        } else {
-                            Color { a: 0.24, ..fg }
-                        },
-                        radius: Radius::from(12.0),
-                    },
-                    shadow: Shadow::default(),
-                    snap: true,
-                }
-            })
+            .style(move |_, status| small_outline_btn_style(pal, status, false))
             .on_press(msg)
         };
-
-        let author_tag = container(
-            text("作者")
-                .font(FONT_SEMIBOLD)
-                .size(12)
-                .color(warm_accent)
-                .wrapping(text::Wrapping::None),
-        )
-        .padding([0, 6])
-        .style(move |_| container::Style {
-            background: Some(Background::Color(warm_chip_bg)),
-            border: Border {
-                radius: Radius::from(10.0),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
 
         let edition_label = self.install_kind.label_zh();
         let check_btn_label = if self.update_checking {
@@ -5670,11 +5517,12 @@ impl OrbsiApp {
         let check_btn = button(
             container(
                 row![
-                    phosphor(PhosphorIcon::ArrowsClockwiseDuotone, 12.0, eff, warm_accent),
+                    phosphor(PhosphorIcon::ArrowsClockwiseDuotone, 12.0, eff, pal.accent),
                     text(check_btn_label)
                         .font(FONT_SEMIBOLD)
                         .size(12)
-                        .color(warm_accent)
+                        .line_height(text::LineHeight::Relative(1.4))
+                        .color(pal.accent)
                         .wrapping(text::Wrapping::None),
                 ]
                 .spacing(4)
@@ -5684,124 +5532,95 @@ impl OrbsiApp {
             .align_y(Vertical::Center),
         )
         .height(24)
-        .padding([0, 8])
-        .style(move |_, status| {
-            let pressed = matches!(status, button::Status::Pressed);
-            let hovered = matches!(status, button::Status::Hovered);
-            button::Style {
-                background: Some(Background::Color(if pressed {
-                    Color {
-                        a: (warm_chip_bg.a + 0.24).min(0.55),
-                        ..warm_chip_bg
-                    }
-                } else if hovered {
-                    Color {
-                        a: (warm_chip_bg.a + 0.16).min(0.46),
-                        ..warm_chip_bg
-                    }
-                } else {
-                    warm_chip_bg
-                })),
-                text_color: warm_accent,
-                border: Border {
-                    width: 1.0,
-                    color: if pressed || hovered {
-                        Color {
-                            a: 0.75,
-                            ..warm_accent
-                        }
-                    } else {
-                        Color {
-                            a: 0.28,
-                            ..warm_accent
-                        }
-                    },
-                    radius: Radius::from(12.0),
-                },
-                shadow: Shadow::default(),
-                snap: true,
-            }
-        })
+        .padding([0, 9])
+        .style(move |_, status| small_outline_btn_style(pal, status, true))
         .on_press_maybe(
             (!self.update_checking && self.update_stage == UpdateStage::Idle)
                 .then_some(Message::CheckForUpdates(true)),
         );
 
+        let logo_tile = container(
+            canvas(OrbsiLogoCanvas {
+                cache: &self.logo_cache,
+                is_dark: pal.is_dark,
+                connected: self.is_connected(),
+            })
+            .width(34)
+            .height(34),
+        )
+        .width(40)
+        .height(40)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(pal.window_bg)),
+            border: Border {
+                width: 1.0,
+                color: pal.border_subtle,
+                radius: Radius::from(10.0),
+            },
+            ..Default::default()
+        });
+
         let author_card = container(
             column![
                 row![
-                    image(self.gleaning_avatar.clone())
-                        .width(42)
-                        .height(42)
-                        .filter_method(image::FilterMethod::Linear),
+                    logo_tile,
                     column![
                         row![
-                            text("LingCore")
+                            text("Orbsi")
                                 .font(FONT_SEMIBOLD)
-                                .size(14)
-                                .color(warm_ink),
-                            author_tag,
+                                .size(15)
+                                .color(pal.text_primary),
                             Space::new().width(Length::Fill),
                             text(format!("v{APP_VERSION} · {edition_label}"))
                                 .font(FONT_REGULAR)
                                 .size(12)
-                                .color(warm_muted),
+                                .color(pal.text_muted),
                         ]
                         .spacing(6)
                         .align_y(Vertical::Center),
                         row![
-                            text("努力，奋斗 · 拾穗计划")
+                            text("维护者：LingCore")
                                 .font(FONT_REGULAR)
                                 .size(12)
-                                .color(warm_muted),
+                                .color(pal.text_secondary),
                             Space::new().width(Length::Fill),
                             text(self.core_version_label.as_str())
                                 .font(FONT_REGULAR)
                                 .size(11.5)
-                                .color(warm_muted),
+                                .color(pal.text_muted),
                         ]
                         .spacing(6)
                         .align_y(Vertical::Center),
                     ]
-                    .spacing(2)
+                    .spacing(3)
                     .width(Length::Fill),
                 ]
                 .spacing(10)
                 .align_y(Vertical::Center),
                 row![
-                    make_warm_chip(
+                    make_chip(
                         PhosphorIcon::GlobeSimpleDuotone,
                         "官网",
-                        warm_ink,
-                        warm_chip_bg,
                         Message::OpenExternalUrl(SITE_URL),
                     ),
-                    make_warm_chip(
+                    make_chip(
                         PhosphorIcon::ShieldCheckDuotone,
                         "免责声明",
-                        warm_ink,
-                        warm_chip_bg,
                         Message::OpenDisclaimerPreview,
                     ),
                     Space::new().width(Length::Fill),
                     check_btn,
                 ]
-                .spacing(5)
+                .spacing(6)
                 .align_y(Vertical::Center),
             ]
-            .spacing(7),
+            .spacing(9),
         )
-        .padding([8, 10])
+        .padding([10, 11])
         .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(warm_bg)),
-            border: Border {
-                width: 1.0,
-                color: warm_border,
-                radius: Radius::from(9.0),
-            },
-            ..Default::default()
-        });
+        .style(move |_| card_style(pal));
 
         // Optional inline Update Card (visible when a newer release, progress, or status exists)
         let update_section: Option<Element<'_, Message>> = if let Some((release, maybe_asset)) =
@@ -6046,57 +5865,46 @@ impl OrbsiApp {
             None
         };
 
-        let make_work_card = |icon_handle: Option<image::Handle>,
-                              slug: &'static str,
-                              name: &'static str,
+        let make_tech_card = |icon: PhosphorIcon,
+                              title: &'static str,
                               tag: &'static str,
-                              is_current: bool,
-                              summary: &'static str,
-                              url: Option<&'static str>|
+                              highlight: bool,
+                              summary: &'static str|
          -> Element<'_, Message> {
-            // Orbsi uses our background-free theme-adaptive eclipse mark; Win顺/Mac顺 use their transparent icons.
-            let inner_icon: Element<'_, Message> = if let Some(handle) = icon_handle {
-                image(handle)
-                    .width(20)
-                    .height(20)
-                    .filter_method(image::FilterMethod::Linear)
-                    .into()
-            } else {
-                canvas(OrbsiLogoCanvas {
-                    cache: &self.logo_cache,
-                    is_dark: pal.is_dark,
-                    connected: self.is_connected(),
-                })
-                .width(26)
-                .height(26)
-                .into()
-            };
-            let tile: Element<'_, Message> = container(inner_icon)
-                .width(30)
-                .height(30)
-                .align_x(Horizontal::Center)
-                .align_y(Vertical::Center)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(if is_current {
-                        pal.window_bg
-                    } else {
-                        pal.pill_bg
-                    })),
-                    border: Border {
-                        width: 1.0,
-                        color: pal.border_subtle,
-                        radius: Radius::from(7.0),
-                    },
-                    ..Default::default()
-                })
-                .into();
+            let tile = container(phosphor(
+                icon,
+                16.0,
+                eff,
+                if highlight {
+                    pal.accent
+                } else {
+                    pal.text_secondary
+                },
+            ))
+            .width(30)
+            .height(30)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(if highlight {
+                    pal.accent_soft
+                } else {
+                    pal.pill_bg
+                })),
+                border: Border {
+                    width: 1.0,
+                    color: pal.border_subtle,
+                    radius: Radius::from(7.0),
+                },
+                ..Default::default()
+            });
 
             let badge = container(
                 text(tag)
                     .font(FONT_REGULAR)
                     .size(10.5)
                     .line_height(text::LineHeight::Relative(1.4))
-                    .color(if is_current {
+                    .color(if highlight {
                         pal.accent
                     } else {
                         pal.pill_text
@@ -6105,7 +5913,7 @@ impl OrbsiApp {
             )
             .padding([1, 6])
             .style(move |_| container::Style {
-                background: Some(Background::Color(if is_current {
+                background: Some(Background::Color(if highlight {
                     pal.accent_soft
                 } else {
                     pal.pill_bg
@@ -6117,94 +5925,46 @@ impl OrbsiApp {
                 ..Default::default()
             });
 
-            let mut title_row = row![
-                text(name)
-                    .font(FONT_SEMIBOLD)
-                    .size(14)
-                    .color(pal.text_primary),
-                badge,
-            ]
-            .spacing(6)
-            .align_y(Vertical::Center);
-
-            if let Some(&users) = self.gleaning_user_counts.get(slug) {
-                if users > 0 {
-                    title_row = title_row.push(
-                        text(format!("{} 人使用", format_count(users)))
-                            .font(FONT_REGULAR)
-                            .size(12)
-                            .color(pal.text_muted)
-                            .wrapping(text::Wrapping::None),
-                    );
-                }
-            }
-
-            let mut row_content = row![
+            let row_content = row![
                 tile,
                 column![
-                    title_row,
+                    row![
+                        text(title)
+                            .font(FONT_SEMIBOLD)
+                            .size(13)
+                            .color(pal.text_primary),
+                        badge,
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center),
                     text(summary)
                         .font(FONT_REGULAR)
-                        .size(12)
+                        .size(11.5)
+                        .line_height(text::LineHeight::Relative(1.45))
                         .color(pal.text_muted),
                 ]
-                .spacing(1)
+                .spacing(2)
                 .width(Length::Fill),
             ]
             .spacing(9)
             .align_y(Vertical::Center);
 
-            if url.is_some() {
-                row_content = row_content.push(phosphor(
-                    PhosphorIcon::ArrowSquareOutDuotone,
-                    14.0,
-                    eff,
-                    pal.text_muted,
-                ));
-            }
-
-            if let Some(link) = url {
-                button(row_content)
-                    .width(Length::Fill)
-                    .padding([5, 9])
-                    .style(move |_, status| {
-                        let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                        button::Style {
-                            background: Some(Background::Color(if hot {
-                                pal.surface_hover
-                            } else {
-                                pal.surface_card
-                            })),
-                            text_color: pal.text_primary,
-                            border: Border {
-                                width: 1.0,
-                                color: if hot { pal.accent } else { pal.border },
-                                radius: Radius::from(8.0),
-                            },
-                            shadow: Shadow::default(),
-                            snap: true,
-                        }
-                    })
-                    .on_press(Message::OpenExternalUrl(link))
-                    .into()
-            } else {
-                container(row_content)
-                    .width(Length::Fill)
-                    .padding([5, 9])
-                    .style(move |_| card_style(pal))
-                    .into()
-            }
+            container(row_content)
+                .width(Length::Fill)
+                .padding([7, 10])
+                .style(move |_| card_style(pal))
+                .into()
         };
 
         let section_head = row![
-            text("拾穗计划 · 作品")
+            text("技术架构")
                 .font(FONT_SEMIBOLD)
                 .size(12)
                 .color(pal.text_secondary),
             Space::new().width(Length::Fill),
-            text("共 3 款作品")
+            text("纯 TUN · 原生桌面")
                 .font(FONT_REGULAR)
-                .size(12)
+                .size(11.5)
                 .color(pal.text_muted),
         ]
         .align_y(Vertical::Center);
@@ -6220,55 +5980,50 @@ impl OrbsiApp {
             .push(section_head)
             .push(
                 column![
-                    make_work_card(
-                        None,
-                        "orbsi",
-                        "Orbsi",
-                        "正在使用",
+                    make_tech_card(
+                        PhosphorIcon::PlugsConnectedDuotone,
+                        "Mihomo 内核",
+                        "纯 TUN 网卡",
                         true,
-                        "纯 TUN 虚拟网卡桌面代理工具",
-                        None,
+                        "透明接管流量、不改系统代理，内核经 SHA-256 校验",
                     ),
-                    make_work_card(
-                        Some(self.gleaning_winshun.clone()),
-                        "winshun",
-                        "Win顺",
-                        "开源",
+                    make_tech_card(
+                        PhosphorIcon::FileCodeDuotone,
+                        "Rust + iced",
+                        "原生渲染",
                         false,
-                        "让 Windows 用起来更顺手",
-                        Some(WINSHUN_URL),
+                        "tiny-skia 矢量引擎与微软雅黑原生排版，静息零占用",
                     ),
-                    make_work_card(
-                        Some(self.gleaning_macshun.clone()),
-                        "macshun",
-                        "Mac顺",
-                        "开源",
+                    make_tech_card(
+                        PhosphorIcon::SlidersHorizontalDuotone,
+                        "全局分流规则",
+                        "MRS 规则集",
                         false,
-                        "把 Windows 的顺手带到 Mac",
-                        Some(MACSHUN_URL),
+                        "内置 global-rules.yaml，国内外与 AI 防风控自动分流",
+                    ),
+                    make_tech_card(
+                        PhosphorIcon::ShieldCheckDuotone,
+                        "安全与隔离",
+                        "零残留退出",
+                        false,
+                        "独立 Helper 按需提权，断开与退出自动回收虚拟网卡",
                     ),
                 ]
                 .spacing(5),
             )
             .push(
                 container(
-                    text("每一个作品，都是认真生活留下的痕迹")
+                    text("仅供学习交流与科研用途 · 请遵守当地法律法规")
                         .font(FONT_REGULAR)
-                        .size(12)
+                        .size(11.5)
                         .color(pal.text_muted),
                 )
                 .width(Length::Fill)
+                .padding([2, 0])
                 .align_x(Horizontal::Center),
             );
 
-        let about_overflow = if self.update_available.is_some()
-            || self.update_error.is_some()
-            || self.update_status_msg.is_some()
-        {
-            SCROLL_FADE_HEIGHT
-        } else {
-            0.0
-        };
+        let about_overflow = SCROLL_FADE_HEIGHT;
         let (top_s, bot_s) = self.scroll_fade_strengths(ScrollArea::About, about_overflow);
         let about_scroll = scrollable(body)
             .width(Length::Fill)

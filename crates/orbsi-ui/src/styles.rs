@@ -539,19 +539,6 @@ impl<Message> Widget<Message, Theme, Renderer> for ScrollFadeOverlay {
     }
 }
 
-/// Formats an integer with ASCII thousands separators (e.g. `5302` -> `"5,302"`).
-pub fn format_count(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
-
 pub fn hairline<'a, M: 'a>(col: Color) -> Element<'a, M> {
     container(Space::new().width(Length::Fill).height(1.0))
         .style(move |_| container::Style {
