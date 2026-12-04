@@ -593,6 +593,26 @@ pub fn show_mini_window_instantly(hwnd_raw: isize) {
     }
 }
 
+/// Opens an HTTPS URL cleanly in the user's default Windows browser via ShellExecuteW (no console window).
+#[cfg(windows)]
+pub fn open_external_url(url: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOW,
+        );
+    }
+}
+
 /// Returns unused working-set pages to Windows when main window hides to mini bar or tray.
 #[cfg(windows)]
 pub fn trim_working_set() {

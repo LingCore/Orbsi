@@ -87,10 +87,17 @@ pub struct AppSettings {
     /// Whether the 2-step onboarding tutorial has been completed or skipped.
     #[serde(default)]
     pub onboarding_done: bool,
+    /// Whether the playful Donate ("捐赠") button is shown in the footer (toggleable in Settings).
+    #[serde(default = "default_true")]
+    pub show_donate: bool,
     #[serde(default)]
     pub active_profile_id: Option<String>,
     #[serde(default)]
     pub selected_node: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -103,6 +110,7 @@ impl Default for AppSettings {
             mini_style: MiniStyle::Compact,
             ui_scale_percent: None,
             onboarding_done: false,
+            show_donate: true,
             active_profile_id: None,
             selected_node: None,
         }

@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 use crate::assets::{logo_handle_for_physical_px, FONT_REGULAR, FONT_SEMIBOLD};
 use crate::file_dialog::pick_local_yaml_file;
 use crate::globe::{
-    DonutCanvas, EarthSwitchCanvas, GlowingDotCanvas, MiniWaveCanvas, SparklineCanvas,
-    TutorialSpotlightCanvas, WorldMapCanvas,
+    DonateCharmCanvas, DonutCanvas, EarthSwitchCanvas, GlowingDotCanvas, MiniWaveCanvas,
+    SparklineCanvas, TutorialSpotlightCanvas, WorldMapCanvas,
 };
 use crate::icons::{phosphor, PhosphorIcon};
 use crate::styles::{
@@ -51,6 +51,7 @@ use crate::window_win;
 
 pub const MAIN_WINDOW_TITLE: &str = "Orbsi";
 pub const MINI_WINDOW_TITLE: &str = "Orbsi · 网速";
+const DONATE_URL: &str = "https://afdian.com/a/lingcore";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivePane {
@@ -131,6 +132,9 @@ pub enum Message {
 
     ToggleOverrideDns,
     ToggleIpv6,
+    ToggleShowDonate,
+    DonateHoverChanged(bool),
+    DonateClicked,
     SetTheme(ThemeMode),
     ToggleThemeQuick,
     SetUiScale(Option<u16>),
@@ -191,6 +195,12 @@ pub struct OrbsiApp {
     anim_last_tick: Instant,
     earth_hovered: bool,
     earth_hover_t: f32,
+    donate_hovered: bool,
+    donate_hover_t: f32,
+    donate_phase: f32,
+    donate_burst_t: f32,
+    donate_thanks_t: f32,
+    donate_cache: canvas::Cache,
     tutorial_step: Option<u8>,
     tutorial_cache: canvas::Cache,
     earth_cache: canvas::Cache,
@@ -309,6 +319,12 @@ impl OrbsiApp {
             anim_last_tick: Instant::now(),
             earth_hovered: false,
             earth_hover_t: 0.0,
+            donate_hovered: false,
+            donate_hover_t: 0.0,
+            donate_phase: 0.0,
+            donate_burst_t: 0.0,
+            donate_thanks_t: 0.0,
+            donate_cache: canvas::Cache::new(),
             tutorial_step,
             tutorial_cache: canvas::Cache::new(),
             earth_cache: canvas::Cache::new(),
@@ -393,6 +409,7 @@ impl OrbsiApp {
 
     fn clear_hero_caches(&self) {
         self.earth_cache.clear();
+        self.donate_cache.clear();
         self.world_map_cache.clear();
         self.sparkline_cache.clear();
         self.donut_cache.clear();
@@ -604,7 +621,7 @@ impl OrbsiApp {
         #[cfg(windows)]
         subs.push(Subscription::run(tray_event_stream));
 
-        // Display-VSync 60 FPS animation subscription (Windows DwmFlush kernel VSync, capped to 60Hz):
+        // Display-VSync animation subscription (Windows DwmFlush kernel VSync):
         // Disabled in Mini mode and dropped at rest -> 0.0% idle CPU & 0 redundant frames!
         if !self.is_mini_active()
             && self.window_focused
@@ -612,7 +629,11 @@ impl OrbsiApp {
                 || self.is_connecting()
                 || self.earth_hovered
                 || self.earth_hover_t > 0.001
-                || self.tutorial_step == Some(1))
+                || self.tutorial_step == Some(1)
+                || self.donate_hovered
+                || self.donate_hover_t > 0.001
+                || self.donate_burst_t > 0.0
+                || self.donate_thanks_t > 0.0)
         {
             subs.push(Subscription::run(vsync_60fps_stream));
         }
@@ -696,6 +717,13 @@ impl OrbsiApp {
                         if self.earth_hover_t > 0.0 {
                             self.earth_hover_t = 0.0;
                             self.earth_cache.clear();
+                        }
+                        self.donate_hovered = false;
+                        if self.donate_hover_t > 0.0 || self.donate_burst_t > 0.0 {
+                            self.donate_hover_t = 0.0;
+                            self.donate_burst_t = 0.0;
+                            self.donate_thanks_t = 0.0;
+                            self.donate_cache.clear();
                         }
                     }
                 } else if Some(id) == self.mini_window_id && !focused {
@@ -797,6 +825,11 @@ impl OrbsiApp {
                 self.earth_hovered = false;
                 self.earth_hover_t = 0.0;
                 self.earth_cache.clear();
+                self.donate_hovered = false;
+                self.donate_hover_t = 0.0;
+                self.donate_burst_t = 0.0;
+                self.donate_thanks_t = 0.0;
+                self.donate_cache.clear();
                 self.mini_wave_cache.clear();
 
                 // Seed physical NIC byte baseline immediately when disconnected so first 1s delta is exact
@@ -1460,6 +1493,36 @@ impl OrbsiApp {
                 }
                 Task::none()
             }
+            Message::ToggleShowDonate => {
+                self.settings.show_donate = !self.settings.show_donate;
+                if !self.settings.show_donate {
+                    self.donate_hovered = false;
+                    self.donate_hover_t = 0.0;
+                    self.donate_burst_t = 0.0;
+                    self.donate_thanks_t = 0.0;
+                    self.donate_cache.clear();
+                }
+                self.tutorial_cache.clear();
+                self.save_settings_quiet();
+                Task::none()
+            }
+            Message::DonateHoverChanged(hovered) => {
+                if self.donate_hovered != hovered {
+                    self.donate_hovered = hovered;
+                    self.anim_last_tick = Instant::now();
+                    self.donate_cache.clear();
+                }
+                Task::none()
+            }
+            Message::DonateClicked => {
+                self.donate_burst_t = 0.01;
+                self.donate_thanks_t = 1.0;
+                self.anim_last_tick = Instant::now();
+                self.donate_cache.clear();
+                #[cfg(windows)]
+                window_win::open_external_url(DONATE_URL);
+                Task::none()
+            }
             Message::SetTheme(mode) => {
                 if self.settings.theme != mode {
                     self.settings.theme = mode;
@@ -1568,27 +1631,55 @@ impl OrbsiApp {
                     .min(0.05);
                 self.anim_last_tick = now;
 
-                // Smoothly ease hover/spotlight wake progress in (~220ms) and out (~260ms)
+                // 1. Earth switch animation (only invalidates earth_cache when Earth is actually moving)
                 let wake_earth = self.earth_hovered || self.tutorial_step == Some(1);
-                if wake_earth {
-                    self.earth_hover_t = (self.earth_hover_t + dt * 4.5).min(1.0);
-                } else if self.earth_hover_t > 0.0 {
-                    let next = self.earth_hover_t - dt * 3.8;
-                    self.earth_hover_t = if next <= 0.002 { 0.0 } else { next };
+                let earth_active = self.is_connected()
+                    || self.is_connecting()
+                    || wake_earth
+                    || self.earth_hover_t > 0.0;
+                if earth_active {
+                    if wake_earth {
+                        self.earth_hover_t = (self.earth_hover_t + dt * 4.5).min(1.0);
+                    } else if self.earth_hover_t > 0.0 {
+                        let next = self.earth_hover_t - dt * 3.8;
+                        self.earth_hover_t = if next <= 0.002 { 0.0 } else { next };
+                    }
+                    let motion_rate = if self.is_connecting() {
+                        2.6
+                    } else if self.is_connected() {
+                        1.0 + self.earth_hover_t * 0.45
+                    } else {
+                        self.earth_hover_t * 0.90
+                    };
+                    self.anim_phase = (self.anim_phase + dt * motion_rate) % 1000.0;
+                    self.earth_cache.clear();
                 }
 
-                // Continuous smooth phase velocity (VSync-locked, coasts smoothly to rest on leave)
-                let motion_rate = if self.is_connecting() {
-                    2.6
-                } else if self.is_connected() {
-                    1.0 + self.earth_hover_t * 0.45
-                } else {
-                    self.earth_hover_t * 0.90
-                };
-                self.anim_phase = (self.anim_phase + dt * motion_rate) % 1000.0;
-                // Invalidate cached Earth geometry so iced_tiny_skia repaints the full 100x100
-                // rect cleanly with zero cardinal stroke residue.
-                self.earth_cache.clear();
+                // 2. Cute interactive Donate charm animation (hover bounce + one-shot click burst)
+                let donate_active = self.donate_hovered
+                    || self.donate_hover_t > 0.0
+                    || self.donate_burst_t > 0.0
+                    || self.donate_thanks_t > 0.0;
+                if donate_active {
+                    if self.donate_hovered {
+                        self.donate_hover_t = (self.donate_hover_t + dt * 5.2).min(1.0);
+                        self.donate_phase = (self.donate_phase + dt * 1.45) % 1000.0;
+                    } else if self.donate_hover_t > 0.0 {
+                        let next = self.donate_hover_t - dt * 4.6;
+                        self.donate_hover_t = if next <= 0.002 { 0.0 } else { next };
+                        self.donate_phase = (self.donate_phase + dt * self.donate_hover_t) % 1000.0;
+                    }
+                    if self.donate_burst_t > 0.0 {
+                        let next = self.donate_burst_t + dt * 1.85; // ~540ms cheerful burst
+                        self.donate_burst_t = if next >= 1.0 { 0.0 } else { next };
+                    }
+                    if self.donate_thanks_t > 0.0 {
+                        let next = self.donate_thanks_t - dt * 0.85; // ~1.18s "比心" label
+                        self.donate_thanks_t = if next <= 0.002 { 0.0 } else { next };
+                    }
+                    self.donate_cache.clear();
+                }
+
                 Task::none()
             }
             Message::TrafficPollTick => {
@@ -1848,11 +1939,11 @@ impl OrbsiApp {
     fn view_tutorial_overlay(&self, step: u8, pal: OrbsiPalette) -> Element<'_, Message> {
         let is_step2 = step >= 1;
         let cutout = if !is_step2 {
-            // Highlights bottom-left "订阅 / YAML" button (x=2..130, y=493..527)
+            // Highlights bottom-left "订阅" button (width adapts cleanly whether 3 or 4 footer tabs are shown)
             Rectangle {
                 x: 2.0,
                 y: 493.0,
-                width: 128.0,
+                width: if self.settings.show_donate { 88.0 } else { 124.0 },
                 height: 34.0,
             }
         } else {
@@ -1913,7 +2004,7 @@ impl OrbsiApp {
             (
                 "1 / 2",
                 "导入订阅链接或 YAML",
-                "点左下角「订阅 / YAML」导入，默认「规则」模式即可。",
+                "点左下角「订阅」导入，默认「规则」模式即可。",
             )
         } else {
             (
@@ -2649,71 +2740,116 @@ impl OrbsiApp {
                         ..Default::default()
                     }
                 }),
-                // Line 3: Sparkline + Live Speed (12px even, Phosphor fill arrows + Sarasa tabular digits)
+                // Line 3: 3-column precision grid [44px Sparkline | 76px ↓ Download | Fill ↑ Upload]
                 row![
-                    canvas(SparklineCanvas {
-                        cache: &self.sparkline_cache,
-                        samples,
-                        connected,
-                        accent: pal.accent,
-                        muted: pal.text_muted,
-                    })
-                    .width(36)
-                    .height(12),
-                    row![
-                        phosphor(PhosphorIcon::ArrowDownFill, 11.0, eff, down_col),
-                        text(down_spd)
-                            .font(FONT_SEMIBOLD)
-                            .size(12)
-                            .color(down_col),
-                    ]
-                    .spacing(2)
+                    container(
+                        canvas(SparklineCanvas {
+                            cache: &self.sparkline_cache,
+                            samples,
+                            connected,
+                            accent: pal.accent,
+                            muted: pal.text_muted,
+                        })
+                        .width(40)
+                        .height(12),
+                    )
+                    .width(Length::Fixed(44.0))
                     .align_y(Vertical::Center),
-                    row![
-                        phosphor(PhosphorIcon::ArrowUpFill, 11.0, eff, up_col),
-                        text(up_spd)
-                            .font(FONT_SEMIBOLD)
-                            .size(12)
-                            .color(up_col),
-                    ]
-                    .spacing(2)
+                    container(
+                        row![
+                            phosphor(PhosphorIcon::ArrowDownFill, 11.0, eff, down_col),
+                            text(down_spd)
+                                .font(FONT_SEMIBOLD)
+                                .size(12)
+                                .color(down_col)
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .spacing(3)
+                        .align_y(Vertical::Center),
+                    )
+                    .width(Length::Fixed(76.0))
+                    .align_y(Vertical::Center),
+                    container(
+                        row![
+                            phosphor(PhosphorIcon::ArrowUpFill, 11.0, eff, up_col),
+                            text(up_spd)
+                                .font(FONT_SEMIBOLD)
+                                .size(12)
+                                .color(up_col)
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .spacing(3)
+                        .align_y(Vertical::Center),
+                    )
+                    .width(Length::Fill)
                     .align_y(Vertical::Center),
                 ]
-                .spacing(7)
+                .spacing(6)
                 .align_y(Vertical::Center),
-                // Line 4: Traffic Donut + Session Totals (12px even)
+                // Line 4: 3-column precision grid [44px Donut+流量 | 76px ↓ Download | Fill ↑ Upload]
                 row![
-                    canvas(DonutCanvas {
-                        cache: &self.donut_cache,
-                        down_total: self.total_down_bytes,
-                        up_total: self.total_up_bytes,
-                        connected,
-                        accent: pal.accent,
-                        track: pal.border,
-                    })
-                    .width(12)
-                    .height(12),
-                    text("流量").size(12).color(pal.text_muted),
-                    row![
-                        phosphor(PhosphorIcon::ArrowUpFill, 11.0, eff, pal.text_muted),
-                        text(up_tot)
-                            .font(FONT_SEMIBOLD)
-                            .size(12)
-                            .color(pal.text_secondary),
-                    ]
-                    .spacing(2)
+                    container(
+                        row![
+                            canvas(DonutCanvas {
+                                cache: &self.donut_cache,
+                                down_total: self.total_down_bytes,
+                                up_total: self.total_up_bytes,
+                                connected,
+                                accent: pal.accent,
+                                track: pal.border,
+                            })
+                            .width(12)
+                            .height(12),
+                            text("流量")
+                                .size(12)
+                                .color(pal.text_muted)
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .spacing(4)
+                        .align_y(Vertical::Center),
+                    )
+                    .width(Length::Fixed(44.0))
                     .align_y(Vertical::Center),
-                    row![
-                        phosphor(PhosphorIcon::ArrowDownFill, 11.0, eff, pal.text_muted),
-                        text(down_tot)
-                            .font(FONT_SEMIBOLD)
-                            .size(12)
-                            .color(pal.text_secondary),
-                    ]
-                    .spacing(2)
+                    container(
+                        row![
+                            phosphor(
+                                PhosphorIcon::ArrowDownFill,
+                                11.0,
+                                eff,
+                                if connected { pal.success } else { pal.text_muted },
+                            ),
+                            text(down_tot)
+                                .font(FONT_SEMIBOLD)
+                                .size(12)
+                                .color(pal.text_secondary)
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .spacing(3)
+                        .align_y(Vertical::Center),
+                    )
+                    .width(Length::Fixed(76.0))
+                    .align_y(Vertical::Center),
+                    container(
+                        row![
+                            phosphor(
+                                PhosphorIcon::ArrowUpFill,
+                                11.0,
+                                eff,
+                                if connected { pal.accent } else { pal.text_muted },
+                            ),
+                            text(up_tot)
+                                .font(FONT_SEMIBOLD)
+                                .size(12)
+                                .color(pal.text_secondary)
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .spacing(3)
+                        .align_y(Vertical::Center),
+                    )
+                    .width(Length::Fill)
                     .align_y(Vertical::Center),
                 ]
-                .spacing(7)
+                .spacing(6)
                 .align_y(Vertical::Center),
             ]
             .spacing(4),
@@ -3709,6 +3845,17 @@ impl OrbsiApp {
 
         body = body.push(scale_card);
 
+        // 4b. Toggle Donate button visibility in footer
+        body = body.push(toggle_card(
+            PhosphorIcon::HeartDuotone,
+            "底部捐赠按钮",
+            "在底部栏显示爱发电支持入口（可随时关闭）",
+            self.settings.show_donate,
+            pal,
+            eff,
+            Message::ToggleShowDonate,
+        ));
+
         // 5. TUN Helper Service Card
         let helper_running = matches!(self.helper_state, HelperServiceState::Running { .. });
         let install_btn = button(
@@ -3859,13 +4006,11 @@ impl OrbsiApp {
         .into()
     }
 
-    /// 36px architectural 3-column bottom bar (symmetric with 36px titlebar).
+    /// 36px architectural bottom bar: 订阅 | 设置 | 暗色/浅色 | [可爱交互 捐赠] (toggleable in Settings).
     fn view_footer(&self, pal: OrbsiPalette) -> Element<'_, Message> {
         let eff = self.display_plan.effective_scale();
         let import_active = self.pane == ActivePane::Import;
         let settings_active = self.pane == ActivePane::Settings;
-        let dns_tag = if self.settings.override_dns { "开" } else { "关" };
-        let v6_tag = if self.settings.ipv6 { "开" } else { "关" };
         let is_dark = self.settings.theme == ThemeMode::Dark;
         let theme_label = if is_dark { "浅色" } else { "暗色" };
 
@@ -3893,17 +4038,17 @@ impl OrbsiApp {
                         eff,
                         import_fg,
                     ),
-                    text("订阅 / YAML").font(FONT_SEMIBOLD).size(12),
+                    text("订阅").font(FONT_SEMIBOLD).size(12),
                 ]
                 .spacing(5)
                 .align_y(Vertical::Center),
             )
             .width(Length::Fill)
             .height(Length::Fill)
-            .align_x(iced::alignment::Horizontal::Center)
+            .align_x(Horizontal::Center)
             .align_y(Vertical::Center),
         )
-        .width(Length::FillPortion(10))
+        .width(Length::FillPortion(9))
         .height(Length::Fill)
         .padding(0)
         .style(move |_, status| footer_btn_style(pal, import_active, status))
@@ -3922,19 +4067,17 @@ impl OrbsiApp {
                         eff,
                         settings_fg,
                     ),
-                    text(format!("DNS:{dns_tag} · V6:{v6_tag}"))
-                        .font(FONT_SEMIBOLD)
-                        .size(12),
+                    text("设置").font(FONT_SEMIBOLD).size(12),
                 ]
                 .spacing(5)
                 .align_y(Vertical::Center),
             )
             .width(Length::Fill)
             .height(Length::Fill)
-            .align_x(iced::alignment::Horizontal::Center)
+            .align_x(Horizontal::Center)
             .align_y(Vertical::Center),
         )
-        .width(Length::FillPortion(12))
+        .width(Length::FillPortion(9))
         .height(Length::Fill)
         .padding(0)
         .style(move |_, status| footer_btn_style(pal, settings_active, status))
@@ -3955,39 +4098,160 @@ impl OrbsiApp {
                     ),
                     text(theme_label).font(FONT_SEMIBOLD).size(12),
                 ]
-                .spacing(4)
+                .spacing(5)
                 .align_y(Vertical::Center),
             )
             .width(Length::Fill)
             .height(Length::Fill)
-            .align_x(iced::alignment::Horizontal::Center)
+            .align_x(Horizontal::Center)
             .align_y(Vertical::Center),
         )
-        .width(Length::FillPortion(7))
+        .width(Length::FillPortion(9))
         .height(Length::Fill)
         .padding(0)
         .style(move |_, status| footer_btn_style(pal, false, status))
         .on_press(Message::ToggleThemeQuick);
 
-        column![
-            hairline(pal.border),
-            container(
-                row![
-                    btn_import,
-                    vline(pal.border),
-                    btn_settings,
-                    vline(pal.border),
-                    btn_theme,
-                ]
-                .height(Length::Fill)
-                .width(Length::Fill),
+        let mut footer_row = row![
+            btn_import,
+            vline(pal.border),
+            btn_settings,
+            vline(pal.border),
+            btn_theme,
+        ]
+        .height(Length::Fill)
+        .width(Length::Fill);
+
+        if self.settings.show_donate {
+            let donate_hovered = self.donate_hovered;
+            let donate_thanks = self.donate_thanks_t > 0.0;
+            let donate_label = if donate_thanks { "比心" } else { "捐赠" };
+            let donate_fg = if is_dark {
+                if donate_hovered || donate_thanks {
+                    Color::from_rgb8(255, 205, 215)
+                } else {
+                    Color::from_rgb8(253, 164, 175)
+                }
+            } else if donate_hovered || donate_thanks {
+                Color::from_rgb8(190, 18, 60)
+            } else {
+                Color::from_rgb8(225, 29, 72)
+            };
+
+            let charm = canvas(DonateCharmCanvas {
+                cache: &self.donate_cache,
+                is_dark,
+                hover_t: self.donate_hover_t,
+                phase: self.donate_phase,
+                burst_t: self.donate_burst_t,
+            })
+            .width(22)
+            .height(22);
+
+            let pill_content = row![
+                charm,
+                text(donate_label)
+                    .font(FONT_SEMIBOLD)
+                    .size(12)
+                    .color(donate_fg)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(2)
+            .align_y(Vertical::Center);
+
+            let donate_pill = button(
+                container(pill_content)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 8.0,
+                        bottom: 0.0,
+                        left: 4.0,
+                    })
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
             )
             .width(Length::Fill)
-            .height(Length::Fixed(35.0))
+            .height(Length::Fixed(25.0))
+            .padding(0)
+            .style(move |_, status| {
+                let hot = matches!(status, button::Status::Hovered | button::Status::Pressed)
+                    || donate_hovered
+                    || donate_thanks;
+                let (c0, c1, border_col) = if is_dark {
+                    if hot {
+                        (
+                            Color::from_rgb8(66, 28, 44),
+                            Color::from_rgb8(88, 34, 54),
+                            Color::from_rgb8(244, 114, 146),
+                        )
+                    } else {
+                        (
+                            Color::from_rgb8(42, 22, 31),
+                            Color::from_rgb8(54, 25, 38),
+                            Color::from_rgb8(116, 48, 72),
+                        )
+                    }
+                } else if hot {
+                    (
+                        Color::from_rgb8(255, 226, 234),
+                        Color::from_rgb8(255, 206, 220),
+                        Color::from_rgb8(244, 63, 94),
+                    )
+                } else {
+                    (
+                        Color::from_rgb8(255, 241, 244),
+                        Color::from_rgb8(255, 228, 235),
+                        Color::from_rgb8(253, 164, 175),
+                    )
+                };
+                let grad = Gradient::Linear(
+                    Linear::new(std::f32::consts::FRAC_PI_4)
+                        .add_stop(0.0, c0)
+                        .add_stop(1.0, c1),
+                );
+                button::Style {
+                    background: Some(Background::Gradient(grad)),
+                    text_color: donate_fg,
+                    border: Border {
+                        width: 1.0,
+                        color: border_col,
+                        radius: Radius::from(13.0),
+                    },
+                    shadow: Shadow::default(),
+                    snap: true,
+                }
+            })
+            .on_press(Message::DonateClicked);
+
+            let donate_cell = container(
+                mouse_area(donate_pill)
+                    .on_enter(Message::DonateHoverChanged(true))
+                    .on_exit(Message::DonateHoverChanged(false)),
+            )
+            .width(Length::FillPortion(11))
+            .height(Length::Fill)
+            .padding([0, 7])
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
             .style(move |_| container::Style {
                 background: Some(Background::Color(pal.footer_bg)),
                 ..Default::default()
-            }),
+            });
+
+            footer_row = footer_row.push(vline(pal.border)).push(donate_cell);
+        }
+
+        column![
+            hairline(pal.border),
+            container(footer_row)
+                .width(Length::Fill)
+                .height(Length::Fixed(35.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(pal.footer_bg)),
+                    ..Default::default()
+                }),
         ]
         .height(Length::Fixed(36.0))
         .into()
