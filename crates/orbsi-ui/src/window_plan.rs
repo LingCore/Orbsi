@@ -16,12 +16,12 @@ pub const DESIGN_HEIGHT: f32 = 544.0;
 pub const MAIN_SHRINK_CENTER_X: f32 = DESIGN_WIDTH - 91.0;
 pub const MAIN_SHRINK_CENTER_Y: f32 = 24.0;
 
-/// Tokline-style floating speed strip design dimensions.
-/// Compact height = 31px (Windows SM_CYMIN floor); Meter height = 42px (narrow stacked card).
-pub const MINI_COMPACT_W: f32 = 162.0;
-pub const MINI_COMPACT_H: f32 = 31.0;
-pub const MINI_METER_W: f32 = 112.0;
-pub const MINI_METER_H: f32 = 42.0;
+/// Tokline-style floating speed strip design dimensions (all clean multiples of 4).
+/// Compact = 164x32 (above Windows SM_CYMIN floor); Meter = 116x44 (narrow stacked card).
+pub const MINI_COMPACT_W: f32 = 164.0;
+pub const MINI_COMPACT_H: f32 = 32.0;
+pub const MINI_METER_W: f32 = 116.0;
+pub const MINI_METER_H: f32 = 44.0;
 
 pub fn mini_design_size(style: MiniStyle) -> (f32, f32) {
     match style {
@@ -35,9 +35,9 @@ pub fn mini_design_size(style: MiniStyle) -> (f32, f32) {
 /// immediately toggles back.
 pub fn mini_expand_center(style: MiniStyle) -> (f32, f32) {
     match style {
-        // Right overlay pad 8 + half 13px icon = 14.5 from right; centered vertically in 31px bar.
+        // Right overlay pad 8 + half 14px icon = 15 from right; centered vertically in 32px bar.
         MiniStyle::Compact => (MINI_COMPACT_W - 15.0, MINI_COMPACT_H * 0.5),
-        // Top-right corner pill 26x20: pad 6 + half 11px icon = 11.5 from right; y = 10.
+        // Top-right corner pill 28x20: pad 6 + half 12px icon = 12 from right; y = 10.
         MiniStyle::Meter => (MINI_METER_W - 12.0, 10.0),
     }
 }

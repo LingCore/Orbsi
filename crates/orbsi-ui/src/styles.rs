@@ -163,13 +163,13 @@ pub fn toggle_card<'a, M: Clone + 'a>(
         row![
             column![
                 row![
-                    phosphor(icon, 15.0, effective_scale, icon_col),
+                    phosphor(icon, 16.0, effective_scale, icon_col),
                     text(title)
                         .font(FONT_SEMIBOLD)
                         .size(14)
                         .color(pal.text_primary),
                 ]
-                .spacing(5)
+                .spacing(6)
                 .align_y(Vertical::Center),
                 text(subtitle)
                     .font(FONT_REGULAR)
@@ -509,19 +509,20 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Visual-width truncation: wide CJK/emoji chars count as 2 units, ASCII/narrow chars count as 1.
-/// Prevents ASCII node names like `US · Silicon Valley 01` from being prematurely clipped while
-/// keeping wide CJK names strictly within row bounds.
+/// Visual-width truncation calibrated for proportional `Microsoft YaHei UI` (in tenths of a
+/// lowercase ASCII width so wide uppercase letters like `W`/`M`/`S` never overflow narrow slots).
+/// `max_units` keeps the familiar half-CJK scale (e.g. `20` ≈ 10 CJK, ~15 uppercase, ~20 lowercase).
 pub fn truncate_visual(s: &str, max_units: usize) -> String {
-    let total: usize = s.chars().map(char_visual_units).sum();
-    if total <= max_units {
+    let limit = max_units * 10;
+    let total: usize = s.chars().map(char_visual_tenths).sum();
+    if total <= limit {
         return s.to_string();
     }
-    let budget = max_units.saturating_sub(2);
+    let budget = limit.saturating_sub(14);
     let mut used = 0usize;
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
-        let w = char_visual_units(ch);
+        let w = char_visual_tenths(ch);
         if used + w > budget {
             break;
         }
@@ -532,10 +533,15 @@ pub fn truncate_visual(s: &str, max_units: usize) -> String {
     out
 }
 
-fn char_visual_units(ch: char) -> usize {
+fn char_visual_tenths(ch: char) -> usize {
     let cp = ch as u32;
-    if ch.is_ascii() || matches!(ch, '·' | '•' | '—' | '–' | '…') {
-        1
+    if ch.is_ascii_uppercase() {
+        13
+    } else if matches!(ch, ' ' | '.' | ',' | ':' | ';' | '\'' | '!' | '|' | 'i' | 'l' | 'I' | '·' | '•')
+    {
+        6
+    } else if ch.is_ascii() || matches!(ch, '—' | '–' | '…') {
+        10
     } else if (0x1100..=0x115F).contains(&cp)
         || (0x2E80..=0xA4CF).contains(&cp)
         || (0xAC00..=0xD7A3).contains(&cp)
@@ -545,9 +551,9 @@ fn char_visual_units(ch: char) -> usize {
         || (0x1F300..=0x1FAFF).contains(&cp)
         || (0x20000..=0x2FFFD).contains(&cp)
     {
-        2
+        20
     } else {
-        1
+        10
     }
 }
 
@@ -560,8 +566,11 @@ mod tests {
         assert_eq!(truncate_visual("Singapore 01", 22), "Singapore 01");
         assert_eq!(truncate_visual("US · Silicon Valley 01", 22), "US · Silicon Valley 01");
         assert_eq!(truncate_visual("日本 · 东京高速节点 01", 22), "日本 · 东京高速节点 01");
+        let upper = truncate_visual("US-SILICON-VALLEY-PREMIUM-GIA-02", 20);
+        assert!(upper.ends_with('…'));
+        assert!(upper.chars().map(char_visual_tenths).sum::<usize>() <= 200);
         let clipped = truncate_visual("超长中文节点名称测试一下会不会越界", 16);
         assert!(clipped.ends_with('…'));
-        assert!(clipped.chars().map(char_visual_units).sum::<usize>() <= 16);
+        assert!(clipped.chars().map(char_visual_tenths).sum::<usize>() <= 160);
     }
 }

@@ -1375,6 +1375,10 @@ impl<'a, M> canvas::Program<M> for MiniWaveCanvas<'a> {
             if max_v == 0 {
                 return;
             }
+            let pad_x = 2.0_f32;
+            let pad_b = 1.0_f32;
+            let inner_w = (w - pad_x * 2.0).max(2.0);
+            let inner_h = (h - pad_b - 2.0).max(2.0);
             let top = (max_v as f32) * 1.25;
             let last = (self.samples.len() - 1) as f32;
             let pts: Vec<Point> = self
@@ -1382,18 +1386,18 @@ impl<'a, M> canvas::Program<M> for MiniWaveCanvas<'a> {
                 .iter()
                 .enumerate()
                 .map(|(i, &v)| {
-                    let x = (i as f32 / last) * w;
-                    let y = h - ((v as f32 / top).clamp(0.0, 0.92)) * (h - 2.0);
+                    let x = pad_x + (i as f32 / last) * inner_w;
+                    let y = (h - pad_b) - ((v as f32 / top).clamp(0.0, 0.90)) * inner_h;
                     Point::new(x, y)
                 })
                 .collect();
 
             let area = Path::new(|b| {
-                b.move_to(Point::new(0.0, h));
+                b.move_to(Point::new(pad_x, h - pad_b));
                 for p in &pts {
                     b.line_to(*p);
                 }
-                b.line_to(Point::new(w, h));
+                b.line_to(Point::new(pad_x + inner_w, h - pad_b));
                 b.close();
             });
             frame.fill(
@@ -1414,8 +1418,10 @@ impl<'a, M> canvas::Program<M> for MiniWaveCanvas<'a> {
                 &line,
                 Stroke::default()
                     .with_width(1.15)
+                    .with_line_cap(LineCap::Round)
+                    .with_line_join(LineJoin::Round)
                     .with_color(Color {
-                        a: 0.58,
+                        a: 0.56,
                         ..self.color
                     }),
             );

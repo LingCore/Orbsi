@@ -1350,6 +1350,7 @@ impl OrbsiApp {
                 if self.view_menu_open && self.view_menu_pinned {
                     self.close_view_menu();
                 } else {
+                    self.close_title_tools(false);
                     self.view_menu_open = true;
                     self.view_menu_pinned = true;
                 }
@@ -1361,6 +1362,7 @@ impl OrbsiApp {
             }
             Message::ViewCaretHoverChanged(hovered) => {
                 if hovered && self.tutorial_step.is_none() {
+                    self.close_title_tools(false);
                     self.view_menu_open = true;
                 }
                 Task::none()
@@ -1879,6 +1881,7 @@ impl OrbsiApp {
                 self.title_tools_hovered = hovered;
                 self.title_tools_hover_gen = self.title_tools_hover_gen.wrapping_add(1);
                 if hovered {
+                    self.close_view_menu();
                     let was_open = self.title_tools_open;
                     self.title_tools_open = true;
                     if !was_open && self.title_tools_t < 0.06 {
@@ -1914,6 +1917,9 @@ impl OrbsiApp {
                 }
                 self.title_tools_hover_gen = self.title_tools_hover_gen.wrapping_add(1);
                 let next_open = !self.title_tools_open;
+                if next_open {
+                    self.close_view_menu();
+                }
                 self.title_tools_open = next_open;
                 self.title_tools_hovered = next_open;
                 if next_open && self.title_tools_t < 0.06 {
@@ -2557,11 +2563,11 @@ impl OrbsiApp {
     fn view_tutorial_overlay(&self, step: u8, pal: OrbsiPalette) -> Element<'_, Message> {
         let is_step2 = step >= 1;
         let cutout = if !is_step2 {
-            // Highlights bottom-left Tokline ViewSwitcher (1-click cycles to 订阅, caret opens list)
+            // Symmetric 3px halo around bottom-left Tokline ViewSwitcher (x=12..142, y=510..538)
             Rectangle {
-                x: 8.0,
-                y: 506.0,
-                width: 138.0,
+                x: 9.0,
+                y: 507.0,
+                width: 136.0,
                 height: 34.0,
             }
         } else {
@@ -2612,10 +2618,7 @@ impl OrbsiApp {
                 .color(pal.text_muted),
         )
         .padding([2, 6])
-        .style(|_, _| button::Style {
-            background: None,
-            ..Default::default()
-        })
+        .style(move |_, status| flat_icon_btn_style(pal, status, false))
         .on_press(Message::TutorialSkip);
 
         let (step_tag, title, desc) = if !is_step2 {
@@ -2738,7 +2741,7 @@ impl OrbsiApp {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .padding(Padding {
-                    top: 176.0,
+                    top: 212.0,
                     right: 16.0,
                     bottom: 0.0,
                     left: 16.0,
@@ -3026,9 +3029,9 @@ impl OrbsiApp {
             // smooth horizontal fade mask from transparent -> solid bar surface on hover.
             let is_meter = self.settings.mini_style == MiniStyle::Meter;
             let (ov_w, ov_h, pad_r, icon_sz, bl_radius) = if is_meter {
-                (28.0_f32, Length::Fixed(20.0), 6.0_f32, 11.0_f32, 7.0_f32)
+                (28.0_f32, Length::Fixed(20.0), 6.0_f32, 12.0_f32, 7.0_f32)
             } else {
-                (38.0_f32, Length::Fill, 8.0_f32, 13.0_f32, 0.0_f32)
+                (38.0_f32, Length::Fill, 8.0_f32, 14.0_f32, 0.0_f32)
             };
             let fade_bg = Gradient::Linear(
                 Linear::new(std::f32::consts::FRAC_PI_2)
@@ -3478,7 +3481,7 @@ impl OrbsiApp {
         let active_node = self.active_node();
 
         let node_title = active_node
-            .map(|n| truncate_visual(&n.name, 24))
+            .map(|n| truncate_visual(&n.name, 20))
             .unwrap_or_else(|| "尚未导入订阅配置".to_string());
         let proto = active_node
             .map(|n| n.protocol.as_str())
@@ -3526,9 +3529,9 @@ impl OrbsiApp {
 
         let left_stack = container(
             column![
-                // Line 1: Status dot + Node Title (16px even SemiBold)
+                // Line 1: Status dot + Node Title (16px even SemiBold, strictly clipped inside left_stack)
                 row![
-                    container(Space::new().width(7).height(7)).style(move |_| container::Style {
+                    container(Space::new().width(8).height(8)).style(move |_| container::Style {
                         background: Some(Background::Color(dot_col)),
                         border: Border {
                             radius: Radius::from(99.0),
@@ -3536,13 +3539,17 @@ impl OrbsiApp {
                         },
                         ..Default::default()
                     }),
-                    text(node_title)
-                        .font(FONT_SEMIBOLD)
-                        .size(16)
-                        .color(pal.text_primary)
-                        .wrapping(text::Wrapping::None),
+                    container(
+                        text(node_title)
+                            .font(FONT_SEMIBOLD)
+                            .size(16)
+                            .color(pal.text_primary)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .width(Length::Fill)
+                    .clip(true),
                 ]
-                .spacing(7)
+                .spacing(6)
                 .align_y(Vertical::Center),
                 // Line 2: Delay · Proto · Status (12px even)
                 row![
@@ -3588,7 +3595,7 @@ impl OrbsiApp {
                     .align_y(Vertical::Center),
                     container(
                         row![
-                            phosphor(PhosphorIcon::ArrowDownFill, 11.0, eff, down_col),
+                            phosphor(PhosphorIcon::ArrowDownFill, 12.0, eff, down_col),
                             text(down_spd)
                                 .font(FONT_SEMIBOLD)
                                 .size(12)
@@ -3602,7 +3609,7 @@ impl OrbsiApp {
                     .align_y(Vertical::Center),
                     container(
                         row![
-                            phosphor(PhosphorIcon::ArrowUpFill, 11.0, eff, up_col),
+                            phosphor(PhosphorIcon::ArrowUpFill, 12.0, eff, up_col),
                             text(up_spd)
                                 .font(FONT_SEMIBOLD)
                                 .size(12)
@@ -3645,7 +3652,7 @@ impl OrbsiApp {
                         row![
                             phosphor(
                                 PhosphorIcon::ArrowDownFill,
-                                11.0,
+                                12.0,
                                 eff,
                                 if connected { pal.success } else { pal.text_muted },
                             ),
@@ -3664,7 +3671,7 @@ impl OrbsiApp {
                         row![
                             phosphor(
                                 PhosphorIcon::ArrowUpFill,
-                                11.0,
+                                12.0,
                                 eff,
                                 if connected { pal.accent } else { pal.text_muted },
                             ),
@@ -3744,7 +3751,7 @@ impl OrbsiApp {
         let selected_name = self.active_node().map(|n| n.name.as_str());
         let profile_label = self
             .active_profile()
-            .map(|p| truncate_visual(&p.name, 18))
+            .map(|p| truncate_visual(&p.name, 16))
             .unwrap_or_else(|| "未导入配置".to_string());
 
         // 1. Mode segmented row (40px)
@@ -3833,19 +3840,22 @@ impl OrbsiApp {
             .align_x(iced::alignment::Horizontal::Center)
             .align_y(Vertical::Center),
         )
-        .height(22)
+        .height(24)
         .padding([0, 8])
         .style(move |_, status| small_outline_btn_style(pal, status, self.testing_delays))
         .on_press_maybe(can_test.then_some(Message::StartDelayTest));
 
         let has_delays = self.nodes.iter().any(|n| n.delay_ms.is_some());
         let mut subhead_row = row![
-            text(format!("{} ({})", profile_label, self.nodes.len()))
-                .font(FONT_SEMIBOLD)
-                .size(12)
-                .color(pal.text_secondary)
-                .wrapping(text::Wrapping::None),
-            Space::new().width(Length::Fill),
+            container(
+                text(format!("{} ({})", profile_label, self.nodes.len()))
+                    .font(FONT_SEMIBOLD)
+                    .size(12)
+                    .color(pal.text_secondary)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .clip(true),
         ]
         .spacing(6)
         .align_y(Vertical::Center)
@@ -3878,7 +3888,7 @@ impl OrbsiApp {
                 .align_x(iced::alignment::Horizontal::Center)
                 .align_y(Vertical::Center),
             )
-            .height(22)
+            .height(24)
             .padding([0, 7])
             .style(move |_, status| small_outline_btn_style(pal, status, self.sort_by_delay))
             .on_press(Message::ToggleSortByDelay);
@@ -4131,16 +4141,20 @@ impl OrbsiApp {
                         Space::new().width(9),
                         geo_badge,
                         Space::new().width(8),
-                        text(truncate_visual(&node.name, 22))
-                            .font(if active { FONT_SEMIBOLD } else { FONT_REGULAR })
-                            .size(14)
-                            .color(if active {
-                                pal.text_primary
-                            } else {
-                                pal.text_secondary
-                            })
-                            .wrapping(text::Wrapping::None),
-                        Space::new().width(Length::Fill),
+                        container(
+                            text(truncate_visual(&node.name, 20))
+                                .font(if active { FONT_SEMIBOLD } else { FONT_REGULAR })
+                                .size(14)
+                                .color(if active {
+                                    pal.text_primary
+                                } else {
+                                    pal.text_secondary
+                                })
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .width(Length::Fill)
+                        .clip(true),
+                        Space::new().width(6),
                         proto_badge,
                         Space::new().width(6),
                         container(
@@ -4151,7 +4165,7 @@ impl OrbsiApp {
                         )
                         .width(44)
                         .align_x(iced::alignment::Horizontal::Right),
-                        Space::new().width(12),
+                        Space::new().width(14),
                     ]
                     .align_y(Vertical::Center)
                     .height(Length::Fixed(43.0))
@@ -4248,13 +4262,13 @@ impl OrbsiApp {
         let url_card = container(
             column![
                 row![
-                    phosphor(PhosphorIcon::LinkSimpleDuotone, 15.0, eff, pal.accent),
+                    phosphor(PhosphorIcon::LinkSimpleDuotone, 16.0, eff, pal.accent),
                     text("订阅链接 / 节点 URI")
                         .font(FONT_SEMIBOLD)
                         .size(14)
                         .color(pal.text_primary),
                 ]
-                .spacing(5)
+                .spacing(6)
                 .align_y(Vertical::Center),
                 row![url_field, url_btn].spacing(6).align_y(Vertical::Center),
             ]
@@ -4287,13 +4301,13 @@ impl OrbsiApp {
             row![
                 column![
                     row![
-                        phosphor(PhosphorIcon::FolderOpenDuotone, 15.0, eff, pal.accent),
+                        phosphor(PhosphorIcon::FolderOpenDuotone, 16.0, eff, pal.accent),
                         text("导入本地 YAML 配置文件")
                             .font(FONT_SEMIBOLD)
                             .size(14)
                             .color(pal.text_primary),
                     ]
-                    .spacing(5)
+                    .spacing(6)
                     .align_y(Vertical::Center),
                     text("支持 Clash / Mihomo .yaml 与 .yml 文件")
                         .font(FONT_REGULAR)
@@ -4327,13 +4341,19 @@ impl OrbsiApp {
                     ProfileSource::Url { .. } => "订阅",
                     ProfileSource::LocalFile { .. } => "本地",
                 };
+                let has_refresh = matches!(prof.source, ProfileSource::Url { .. });
+                let name_budget = if has_refresh { 17 } else { 22 };
                 let activate_btn = button(
                     column![
-                        text(truncate_visual(&prof.name, 26))
-                            .font(FONT_SEMIBOLD)
-                            .size(14)
-                            .color(pal.text_primary)
-                            .wrapping(text::Wrapping::None),
+                        container(
+                            text(truncate_visual(&prof.name, name_budget))
+                                .font(FONT_SEMIBOLD)
+                                .size(14)
+                                .color(pal.text_primary)
+                                .wrapping(text::Wrapping::None),
+                        )
+                        .width(Length::Fill)
+                        .clip(true),
                         text(format!("{kind_tag} · {} 个节点", prof.node_count))
                             .font(FONT_REGULAR)
                             .size(12)
@@ -4341,11 +4361,26 @@ impl OrbsiApp {
                     ]
                     .spacing(1),
                 )
-                .padding(0)
+                .padding([2, 4])
                 .width(Length::Fill)
-                .style(|_, _| button::Style {
-                    background: None,
-                    ..Default::default()
+                .style(move |_, status| {
+                    let bg = if !is_act
+                        && matches!(status, button::Status::Hovered | button::Status::Pressed)
+                    {
+                        Some(Background::Color(pal.surface_hover))
+                    } else {
+                        None
+                    };
+                    button::Style {
+                        background: bg,
+                        text_color: pal.text_primary,
+                        border: Border {
+                            radius: Radius::from(5.0),
+                            ..Default::default()
+                        },
+                        shadow: Shadow::default(),
+                        snap: true,
+                    }
                 })
                 .on_press(Message::ActivateProfile(prof.id.clone()));
 
@@ -4431,7 +4466,7 @@ impl OrbsiApp {
         .into()
     }
 
-    /// 336px Settings Drawer: all 5 cards fit on one screen without scrolling!
+    /// 336px Settings Drawer (scrollable preference cards with even sizing and clean bottom breath).
     fn view_settings_pane(&self, pal: OrbsiPalette) -> Element<'_, Message> {
         let header = self.view_drawer_header("偏好设置", pal);
         let theme = self.settings.theme;
@@ -4450,7 +4485,15 @@ impl OrbsiApp {
         };
 
         let eff = self.display_plan.effective_scale();
-        let mut body = column![].spacing(5).padding([6, 12]).width(Length::Fill);
+        let mut body = column![]
+            .spacing(6)
+            .padding(Padding {
+                top: 8.0,
+                right: 12.0,
+                bottom: 12.0,
+                left: 12.0,
+            })
+            .width(Length::Fill);
 
         if let Some((is_err, msg)) = &self.banner_msg {
             body = body.push(banner_box(
@@ -4513,7 +4556,7 @@ impl OrbsiApp {
                         } else {
                             PhosphorIcon::SunDuotone
                         },
-                        13.0,
+                        14.0,
                         eff,
                         light_fg,
                     ),
@@ -4528,7 +4571,7 @@ impl OrbsiApp {
             .align_x(iced::alignment::Horizontal::Center)
             .align_y(Vertical::Center),
         )
-        .height(22)
+        .height(24)
         .padding([0, 8])
         .style(move |_, status| seg_btn_style(pal, is_light, status))
         .on_press(Message::SetTheme(ThemeMode::Light));
@@ -4542,7 +4585,7 @@ impl OrbsiApp {
                         } else {
                             PhosphorIcon::MoonStarsDuotone
                         },
-                        13.0,
+                        14.0,
                         eff,
                         dark_fg,
                     ),
@@ -4557,7 +4600,7 @@ impl OrbsiApp {
             .align_x(iced::alignment::Horizontal::Center)
             .align_y(Vertical::Center),
         )
-        .height(22)
+        .height(24)
         .padding([0, 8])
         .style(move |_, status| seg_btn_style(pal, !is_light, status))
         .on_press(Message::SetTheme(ThemeMode::Dark));
@@ -4572,7 +4615,7 @@ impl OrbsiApp {
                             } else {
                                 PhosphorIcon::MoonStarsDuotone
                             },
-                            15.0,
+                            16.0,
                             eff,
                             pal.accent,
                         ),
@@ -4581,7 +4624,7 @@ impl OrbsiApp {
                             .size(14)
                             .color(pal.text_primary),
                     ]
-                    .spacing(5)
+                    .spacing(6)
                     .align_y(Vertical::Center),
                     text("瓷白钴蓝 · 赤曜红陆")
                         .font(FONT_REGULAR)
@@ -4630,7 +4673,7 @@ impl OrbsiApp {
                 .align_x(iced::alignment::Horizontal::Center)
                 .align_y(Vertical::Center),
             )
-            .height(22)
+            .height(24)
             .padding([0, 7])
             .style(move |_, status| seg_btn_style(pal, active, status))
             .on_press(Message::SetUiScale(opt));
@@ -4642,7 +4685,7 @@ impl OrbsiApp {
                 row![
                     phosphor(
                         PhosphorIcon::SlidersHorizontalDuotone,
-                        15.0,
+                        16.0,
                         eff,
                         pal.text_secondary,
                     ),
@@ -4661,7 +4704,7 @@ impl OrbsiApp {
                         ..Default::default()
                     }),
                 ]
-                .spacing(5)
+                .spacing(6)
                 .align_y(Vertical::Center),
                 text(self.display_plan.summary_zh())
                     .font(FONT_REGULAR)
@@ -4718,7 +4761,7 @@ impl OrbsiApp {
             .height(Length::Fill)
             .align_y(Vertical::Center),
         )
-        .height(22)
+        .height(24)
         .padding([0, 9])
         .style(move |_, status| secondary_btn_style(pal, status))
         .on_press_maybe((!self.helper_busy).then_some(Message::InstallHelper));
@@ -4733,7 +4776,7 @@ impl OrbsiApp {
             .height(Length::Fill)
             .align_y(Vertical::Center),
         )
-        .height(22)
+        .height(24)
         .padding([0, 9])
         .style(move |_, status| secondary_btn_style(pal, status))
         .on_press_maybe((!self.helper_busy).then_some(Message::UninstallHelper));
@@ -4747,7 +4790,7 @@ impl OrbsiApp {
                         } else {
                             PhosphorIcon::PlugsConnectedDuotone
                         },
-                        15.0,
+                        16.0,
                         eff,
                         if helper_running {
                             pal.success
@@ -4861,7 +4904,7 @@ impl OrbsiApp {
                 .height(Length::Fill)
                 .align_y(Vertical::Center),
             )
-            .height(23)
+            .height(24)
             .padding([0, 9])
             .style(move |_, status| {
                 let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -4931,7 +4974,7 @@ impl OrbsiApp {
             .height(Length::Fill)
             .align_y(Vertical::Center),
         )
-        .height(23)
+        .height(24)
         .padding([0, 8])
         .style(move |_, status| {
             let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -5293,25 +5336,36 @@ impl OrbsiApp {
                               summary: &'static str,
                               url: Option<&'static str>|
          -> Element<'_, Message> {
-            let tile = container(
+            // Orbsi's icon already carries its own rounded dark eclipse badge -> render flush 30x30
+            // without a redundant double-box; transparent icons (Win顺/Mac顺) sit inside a 30x30 tile.
+            let tile: Element<'_, Message> = if is_current {
                 image(icon_handle)
-                    .width(20)
-                    .height(20)
-                    .filter_method(image::FilterMethod::Linear),
-            )
-            .width(30)
-            .height(30)
-            .align_x(Horizontal::Center)
-            .align_y(Vertical::Center)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(pal.pill_bg)),
-                border: Border {
-                    width: 1.0,
-                    color: pal.border_subtle,
-                    radius: Radius::from(7.0),
-                },
-                ..Default::default()
-            });
+                    .width(30)
+                    .height(30)
+                    .filter_method(image::FilterMethod::Linear)
+                    .into()
+            } else {
+                container(
+                    image(icon_handle)
+                        .width(20)
+                        .height(20)
+                        .filter_method(image::FilterMethod::Linear),
+                )
+                .width(30)
+                .height(30)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(pal.pill_bg)),
+                    border: Border {
+                        width: 1.0,
+                        color: pal.border_subtle,
+                        radius: Radius::from(7.0),
+                    },
+                    ..Default::default()
+                })
+                .into()
+            };
 
             let badge = container(
                 text(tag)
@@ -5496,28 +5550,50 @@ impl OrbsiApp {
             .align_y(Vertical::Center),
         )
         .height(26)
-        .padding([0, 4])
-        .style(|_, _| button::Style {
-            background: None,
-            ..Default::default()
+        .padding([0, 6])
+        .style(move |_, status| {
+            let bg = match status {
+                button::Status::Pressed => Some(Background::Color(Color { a: 0.18, ..pal.accent })),
+                button::Status::Hovered => Some(Background::Color(pal.accent_soft)),
+                _ => None,
+            };
+            button::Style {
+                background: bg,
+                text_color: pal.accent,
+                border: Border {
+                    radius: Radius::from(6.0),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            }
         })
         .on_press(Message::OpenPane(ActivePane::Nodes));
 
+        let centered_title = container(
+            text(title)
+                .font(FONT_SEMIBOLD)
+                .size(14)
+                .color(pal.text_primary)
+                .wrapping(text::Wrapping::None),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center);
+
+        let left_action = container(back_btn)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding([0, 8])
+            .align_x(Horizontal::Left)
+            .align_y(Vertical::Center);
+
         column![
             container(
-                row![
-                    back_btn,
-                    Space::new().width(Length::Fill),
-                    text(title)
-                        .font(FONT_SEMIBOLD)
-                        .size(14)
-                        .color(pal.text_primary),
-                    Space::new().width(Length::Fill),
-                    Space::new().width(70),
-                ]
-                .align_y(Vertical::Center)
-                .padding([0, 12])
-                .height(Length::Fill),
+                stack![centered_title, left_action]
+                    .width(Length::Fill)
+                    .height(Length::Fill),
             )
             .width(Length::Fill)
             .height(Length::Fixed(35.0)),
@@ -5758,7 +5834,7 @@ impl OrbsiApp {
         };
         let seg_caret = mouse_area(
             button(
-                container(phosphor(PhosphorIcon::CaretDownRegular, 11.0, eff, caret_fg))
+                container(phosphor(PhosphorIcon::CaretDownRegular, 12.0, eff, caret_fg))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .align_x(Horizontal::Center)
@@ -5785,7 +5861,7 @@ impl OrbsiApp {
             }
         };
         let seg_back = button(
-            container(phosphor(PhosphorIcon::CaretLeftRegular, 11.0, eff, back_fg))
+            container(phosphor(PhosphorIcon::CaretLeftRegular, 12.0, eff, back_fg))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Horizontal::Center)
@@ -5846,7 +5922,7 @@ impl OrbsiApp {
                         } else {
                             PhosphorIcon::MoonStarsDuotone
                         },
-                        13.0,
+                        14.0,
                         eff,
                         pal.text_secondary,
                     ),
