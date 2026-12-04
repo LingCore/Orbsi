@@ -44,7 +44,7 @@ use crate::icons::{phosphor, PhosphorIcon};
 use crate::styles::{
     banner_box, card_style, custom_input_style, flat_icon_btn_style, format_bytes, format_speed,
     format_speed_parts, hairline, infer_name_from_url, mode_slider_btn_style, node_row_style,
-    primary_btn_style, secondary_btn_style, seg_btn_style, small_outline_btn_style,
+    primary_btn_style, secondary_btn_style, seg_btn_style, slide_clip, small_outline_btn_style,
     thin_scrollbar_style, thin_v_scroll, toggle_card, tokline_segment_style, truncate_visual,
     vline,
 };
@@ -2070,18 +2070,16 @@ impl OrbsiApp {
                 self.title_tools_hover_gen = self.title_tools_hover_gen.wrapping_add(1);
                 if hovered {
                     self.close_view_menu();
-                    let was_open = self.title_tools_open;
-                    self.title_tools_open = true;
-                    if !was_open && self.title_tools_t < 0.06 {
-                        self.title_tools_t = 0.06;
+                    if !self.title_tools_open {
+                        self.title_tools_open = true;
+                        self.anim_last_tick = Instant::now();
                     }
-                    self.anim_last_tick = Instant::now();
                     Task::none()
                 } else if self.title_tools_open {
                     let token = self.title_tools_hover_gen;
                     Task::perform(
                         async {
-                            tokio::time::sleep(Duration::from_millis(180)).await;
+                            tokio::time::sleep(Duration::from_millis(160)).await;
                         },
                         move |_| Message::TitleToolsHoverGraceTick(token),
                     )
@@ -2092,9 +2090,6 @@ impl OrbsiApp {
             Message::TitleToolsHoverGraceTick(token) => {
                 if token == self.title_tools_hover_gen && !self.title_tools_hovered {
                     self.title_tools_open = false;
-                    if self.title_tools_t > 0.94 {
-                        self.title_tools_t = 0.94;
-                    }
                     self.anim_last_tick = Instant::now();
                 }
                 Task::none()
@@ -2110,11 +2105,6 @@ impl OrbsiApp {
                 }
                 self.title_tools_open = next_open;
                 self.title_tools_hovered = next_open;
-                if next_open && self.title_tools_t < 0.06 {
-                    self.title_tools_t = 0.06;
-                } else if !next_open && self.title_tools_t > 0.94 {
-                    self.title_tools_t = 0.94;
-                }
                 self.anim_last_tick = Instant::now();
                 Task::none()
             }
@@ -2479,11 +2469,14 @@ impl OrbsiApp {
                     self.donate_cache.clear();
                 }
 
-                // 3. Titlebar hover-expanding tools capsule (critically-damped exponential glide,
-                // symmetric ease-out on open & close, C1-smooth reversal, 0% CPU once settled).
-                let target_tools = if self.title_tools_open { 1.0_f32 } else { 0.0_f32 };
-                let rate_tools = if self.title_tools_open { 20.0_f32 } else { 22.0_f32 };
-                step_exp_toward(&mut self.title_tools_t, target_tools, rate_tools, dt);
+                // 3. Titlebar hover-expanding tools capsule (clean linear timeline 190ms open /
+                // 160ms close; `SlideClip` applies cubic ease-out + integer-pixel rigid clip ->
+                // zero tail-crawl, zero text reflow, zero jitter, 0% CPU once settled).
+                if self.title_tools_open && self.title_tools_t < 1.0 {
+                    self.title_tools_t = (self.title_tools_t + dt / 0.19).min(1.0);
+                } else if !self.title_tools_open && self.title_tools_t > 0.0 {
+                    self.title_tools_t = (self.title_tools_t - dt / 0.16).max(0.0);
+                }
 
                 // 4. Mode segmented control sliding pill (`规则 | 全局 | 直连`, ~160ms glide)
                 let mode_target = mode_to_pill_pos(self.settings.mode);
@@ -3375,7 +3368,7 @@ impl OrbsiApp {
     /// Hovering the Settings gear glides quick tools (官网 / 引导 / 关于) leftward in an isolated
     /// overlay layer with 180ms leave grace and zero sibling re-layout.
     fn view_titlebar(&self, window_id: window::Id, pal: OrbsiPalette) -> Element<'_, Message> {
-        const TITLE_TRAY_W: f32 = 134.0;
+        const TITLE_TRAY_W: f32 = 126.0;
 
         let logo_mark = canvas(OrbsiLogoCanvas {
             cache: &self.logo_cache,
@@ -3404,7 +3397,7 @@ impl OrbsiApp {
 
         let eff = self.display_plan.effective_scale();
         let t = self.title_tools_t.clamp(0.0, 1.0);
-        let reveal_w = TITLE_TRAY_W * t;
+        let ease_t = 1.0 - (1.0 - t).powi(3);
         let gear_pane_active =
             self.pane == ActivePane::Settings || self.pane == ActivePane::About;
         let gear_icon_col = if gear_pane_active || self.title_tools_open || t > 0.15 {
@@ -3473,32 +3466,58 @@ impl OrbsiApp {
             .into()
         };
 
+        let show_shell = t > 0.001;
         let gear_btn = button(gear_icon_el)
             .width(32)
             .height(32)
             .padding(0)
-            .style(move |_, status| flat_icon_btn_style(pal, status, false))
+            .style(move |_, status| {
+                // Inside the expanded capsule, give `gear_btn` a seamless inner hover highlight
+                // (never a conflicting dark square sticking out over the capsule rim!).
+                let (bg, fg) = match status {
+                    button::Status::Pressed => (Some(Background::Color(pal.accent_soft)), pal.accent),
+                    button::Status::Hovered => (
+                        Some(Background::Color(if show_shell {
+                            if pal.is_dark {
+                                Color::from_rgb8(42, 51, 70)
+                            } else {
+                                Color::WHITE
+                            }
+                        } else {
+                            pal.surface_hover
+                        })),
+                        pal.text_primary,
+                    ),
+                    _ => (None, pal.text_secondary),
+                };
+                button::Style {
+                    background: bg,
+                    text_color: fg,
+                    border: Border {
+                        radius: Radius::from(6.0),
+                        ..Default::default()
+                    },
+                    shadow: Shadow::default(),
+                    snap: true,
+                }
+            })
             .on_press(Message::OpenPane(ActivePane::Settings));
 
-        // Keep `gear_btn` at a stable slot (index 1) and keep border width constant (1px) so
-        // `gear_btn` never shifts horizontally during open/close, while omitting off-screen buttons
-        // at rest (`t < 0.01`) so `clip(true)` never leaks hit targets onto the drag bar.
-        let show_shell = t >= 0.01;
-        let tray_interactive = t >= 0.45;
+        // Rigid-layout `SlideClip`: always lays out `tray_inner` at fixed `TITLE_TRAY_W` so pills
+        // NEVER squish, reflow, or jitter during expand/collapse, sliding cleanly on integer pixels.
         let tray_slot: Element<'_, Message> = if show_shell {
             let make_pill = |icon: PhosphorIcon,
                              label: &'static str,
                              active: bool,
                              msg: Message| {
-                let fg = if active { pal.accent } else { pal.text_secondary };
+                let icon_col = if active { pal.accent } else { pal.text_secondary };
                 button(
                     container(
                         row![
-                            phosphor(icon, 12.0, eff, fg),
+                            phosphor(icon, 12.0, eff, icon_col),
                             text(label)
                                 .font(FONT_SEMIBOLD)
                                 .size(12)
-                                .color(fg)
                                 .wrapping(text::Wrapping::None),
                         ]
                         .spacing(2)
@@ -3509,29 +3528,49 @@ impl OrbsiApp {
                     .align_x(Horizontal::Center)
                     .align_y(Vertical::Center),
                 )
-                .width(Length::Fixed(42.0))
+                .width(Length::Fixed(39.0))
                 .height(Length::Fixed(26.0))
                 .padding(0)
                 .style(move |_, status| {
-                    let bg = match status {
-                        button::Status::Hovered | button::Status::Pressed => {
-                            Some(Background::Color(pal.surface_hover))
-                        }
-                        _ if active => Some(Background::Color(pal.accent_soft)),
-                        _ => None,
+                    let (bg, bcol, fg) = match status {
+                        button::Status::Pressed => (
+                            Some(Background::Color(pal.accent_soft)),
+                            Color { a: 0.55, ..pal.accent },
+                            pal.accent,
+                        ),
+                        button::Status::Hovered => (
+                            Some(Background::Color(if pal.is_dark {
+                                Color::from_rgb8(42, 51, 70)
+                            } else {
+                                Color::WHITE
+                            })),
+                            if pal.is_dark {
+                                Color::from_rgb8(68, 80, 108)
+                            } else {
+                                Color::from_rgb8(196, 208, 228)
+                            },
+                            pal.text_primary,
+                        ),
+                        _ if active => (
+                            Some(Background::Color(pal.accent_soft)),
+                            Color::TRANSPARENT,
+                            pal.accent,
+                        ),
+                        _ => (None, Color::TRANSPARENT, pal.text_secondary),
                     };
                     button::Style {
                         background: bg,
                         text_color: fg,
                         border: Border {
+                            width: if bcol.a > 0.0 { 1.0 } else { 0.0 },
+                            color: bcol,
                             radius: Radius::from(6.0),
-                            ..Default::default()
                         },
                         shadow: Shadow::default(),
                         snap: true,
                     }
                 })
-                .on_press_maybe(tray_interactive.then_some(msg))
+                .on_press(msg)
             };
 
             let site_pill = make_pill(
@@ -3554,13 +3593,14 @@ impl OrbsiApp {
             );
             let inner_div = container(Space::new().width(1.0).height(14.0)).style(move |_| {
                 container::Style {
-                    background: Some(Background::Color(pal.border)),
+                    background: Some(Background::Color(pal.footer_btn_div)),
                     ..Default::default()
                 }
             });
 
+            // 3 + 39 + 2 + 39 + 2 + 39 + 1 + 1 = 126px exact
             let tray_inner = row![
-                Space::new().width(3.0),
+                Space::new().width(2.0),
                 site_pill,
                 guide_pill,
                 about_pill,
@@ -3571,24 +3611,22 @@ impl OrbsiApp {
             .width(Length::Fixed(TITLE_TRAY_W))
             .height(Length::Fixed(32.0));
 
-            container(tray_inner)
-                .width(Length::Fixed(reveal_w))
-                .height(Length::Fixed(32.0))
-                .clip(true)
-                .align_x(Horizontal::Right)
-                .align_y(Vertical::Center)
-                .into()
+            slide_clip(tray_inner, TITLE_TRAY_W, 32.0, t)
         } else {
             Space::new().width(0.0).height(32.0).into()
         };
 
         let capsule_bg = Color {
-            a: t * if pal.is_dark { 0.96 } else { 0.98 },
-            ..pal.pill_bg
+            a: ease_t * if pal.is_dark { 0.98 } else { 0.98 },
+            ..if pal.is_dark {
+                Color::from_rgb8(24, 29, 40)
+            } else {
+                Color::from_rgb8(237, 242, 249)
+            }
         };
         let capsule_border = Color {
-            a: t,
-            ..pal.border
+            a: ease_t,
+            ..pal.footer_btn_border
         };
 
         let tools_capsule = container(
@@ -5167,10 +5205,16 @@ impl OrbsiApp {
             .height(24)
             .padding([0, 9])
             .style(move |_, status| {
-                let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                let fill = if hot {
+                let pressed = matches!(status, button::Status::Pressed);
+                let hovered = matches!(status, button::Status::Hovered);
+                let fill = if pressed {
                     Color {
-                        a: (bg.a + 0.10).min(0.42),
+                        a: (bg.a + 0.24).min(0.55),
+                        ..bg
+                    }
+                } else if hovered {
+                    Color {
+                        a: (bg.a + 0.16).min(0.46),
                         ..bg
                     }
                 } else {
@@ -5181,10 +5225,10 @@ impl OrbsiApp {
                     text_color: fg,
                     border: Border {
                         width: 1.0,
-                        color: if hot {
-                            Color { a: 0.45, ..fg }
+                        color: if pressed || hovered {
+                            Color { a: 0.72, ..fg }
                         } else {
-                            Color { a: 0.20, ..fg }
+                            Color { a: 0.24, ..fg }
                         },
                         radius: Radius::from(12.0),
                     },
@@ -5237,11 +5281,17 @@ impl OrbsiApp {
         .height(24)
         .padding([0, 8])
         .style(move |_, status| {
-            let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let pressed = matches!(status, button::Status::Pressed);
+            let hovered = matches!(status, button::Status::Hovered);
             button::Style {
-                background: Some(Background::Color(if hot {
+                background: Some(Background::Color(if pressed {
                     Color {
-                        a: (warm_chip_bg.a + 0.10).min(0.42),
+                        a: (warm_chip_bg.a + 0.24).min(0.55),
+                        ..warm_chip_bg
+                    }
+                } else if hovered {
+                    Color {
+                        a: (warm_chip_bg.a + 0.16).min(0.46),
                         ..warm_chip_bg
                     }
                 } else {
@@ -5250,14 +5300,14 @@ impl OrbsiApp {
                 text_color: warm_accent,
                 border: Border {
                     width: 1.0,
-                    color: if hot {
+                    color: if pressed || hovered {
                         Color {
-                            a: 0.50,
+                            a: 0.75,
                             ..warm_accent
                         }
                     } else {
                         Color {
-                            a: 0.25,
+                            a: 0.28,
                             ..warm_accent
                         }
                     },
@@ -5906,7 +5956,6 @@ impl OrbsiApp {
                 text(view.label_zh())
                     .font(FONT_SEMIBOLD)
                     .size(12)
-                    .color(fg)
                     .wrapping(text::Wrapping::None),
             ]
             .spacing(7)
@@ -6214,20 +6263,20 @@ impl OrbsiApp {
             let (bg, border_c, fg) = match status {
                 button::Status::Pressed => (
                     if is_dark {
-                        Color::from_rgb8(36, 42, 56)
+                        Color::from_rgb8(42, 50, 68)
                     } else {
-                        Color::from_rgb8(232, 238, 252)
+                        Color::from_rgb8(219, 231, 250)
                     },
                     pal.accent,
                     pal.text_primary,
                 ),
                 button::Status::Hovered => (
                     if is_dark {
-                        Color::from_rgb8(30, 36, 48)
+                        Color::from_rgb8(36, 44, 60)
                     } else {
-                        Color::from_rgb8(242, 246, 255)
+                        Color::from_rgb8(232, 240, 252)
                     },
-                    Color { a: 0.65, ..pal.accent },
+                    pal.accent,
                     pal.text_primary,
                 ),
                 _ => (ctrl_bg, ctrl_border, pal.text_primary),

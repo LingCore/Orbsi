@@ -1,12 +1,204 @@
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::renderer;
+use iced::advanced::widget::{self, Tree, Widget};
+use iced::advanced::{Clipboard, Shell};
 use iced::alignment::Vertical;
 use iced::border::Radius;
 use iced::widget::{button, canvas, column, container, row, scrollable, text, text_input, Space};
-use iced::{Background, Border, Color, Element, Length, Shadow};
+use iced::{
+    mouse, Background, Border, Color, Element, Event, Length, Point, Rectangle, Renderer, Shadow,
+    Size, Theme,
+};
 
 use crate::assets::{FONT_REGULAR, FONT_SEMIBOLD};
 use crate::globe::ToggleSwitchCanvas;
 use crate::icons::{phosphor, PhosphorIcon};
 use crate::theme::OrbsiPalette;
+
+/// Rigid-layout horizontal reveal clip widget (`SlideClip`).
+///
+/// Unlike `container(...).width(Fixed(reveal_w)).clip(true)` — which shrinks the layout limit of
+/// its children every frame, crushing inner `row!` buttons and causing visible subpixel text
+/// jitter — `SlideClip` ALWAYS lays out its child at a fixed constant `full_width`, translates it
+/// cleanly along integer logical pixels from the right edge (`x = visible_w - full_width`), and
+/// hardware-clips it to `visible_w`. Zero reflow, zero text jitter, silky smooth glide!
+pub struct SlideClip<'a, Message> {
+    content: Element<'a, Message>,
+    full_width: f32,
+    height: f32,
+    /// Linear `0.0..=1.0` progress (internally shaped with smooth cubic ease-out).
+    progress: f32,
+}
+
+impl<'a, Message> SlideClip<'a, Message> {
+    pub fn new(
+        content: impl Into<Element<'a, Message>>,
+        full_width: f32,
+        height: f32,
+        progress: f32,
+    ) -> Self {
+        Self {
+            content: content.into(),
+            full_width,
+            height,
+            progress: progress.clamp(0.0, 1.0),
+        }
+    }
+
+    fn visible_width(&self) -> f32 {
+        let t = self.progress;
+        let eased = 1.0 - (1.0 - t).powi(3);
+        (self.full_width * eased).round()
+    }
+}
+
+pub fn slide_clip<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    full_width: f32,
+    height: f32,
+    progress: f32,
+) -> Element<'a, Message> {
+    Element::new(SlideClip::new(content, full_width, height, progress))
+}
+
+impl<'a, Message> Widget<Message, Theme, Renderer> for SlideClip<'a, Message> {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.visible_width()), Length::Fixed(self.height))
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        _limits: &layout::Limits,
+    ) -> layout::Node {
+        let vis_w = self.visible_width();
+        let child_limits = layout::Limits::new(
+            Size::new(self.full_width, self.height),
+            Size::new(self.full_width, self.height),
+        );
+        // Anchor child's right edge flush with `vis_w` so inner items glide rigidly without resizing
+        let child_node = self
+            .content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, &child_limits)
+            .move_to(Point::new(vis_w - self.full_width, 0.0));
+        layout::Node::with_children(Size::new(vis_w, self.height), vec![child_node])
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if bounds.width < 1.0 {
+            return;
+        }
+        let Some(clip_bounds) = bounds.intersection(viewport) else {
+            return;
+        };
+        let child_layout = layout.children().next().unwrap();
+        let child_cursor = if cursor.is_over(clip_bounds) && self.progress >= 0.45 {
+            cursor
+        } else {
+            mouse::Cursor::Unavailable
+        };
+        use iced::advanced::Renderer as _;
+        renderer.with_layer(clip_bounds, |renderer| {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                child_layout,
+                child_cursor,
+                &clip_bounds,
+            );
+        });
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if bounds.width < 1.0 {
+            return;
+        }
+        let child_layout = layout.children().next().unwrap();
+        let clipped_cursor = if cursor.is_over(bounds) && self.progress >= 0.45 {
+            cursor
+        } else {
+            mouse::Cursor::Unavailable
+        };
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            child_layout,
+            clipped_cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let bounds = layout.bounds();
+        if bounds.width < 1.0 || self.progress < 0.45 || !cursor.is_over(bounds) {
+            return mouse::Interaction::None;
+        }
+        let child_layout = layout.children().next().unwrap();
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            child_layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        let child_layout = layout.children().next().unwrap();
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], child_layout, renderer, operation);
+    }
+}
 
 pub fn hairline<'a, M: 'a>(col: Color) -> Element<'a, M> {
     container(Space::new().width(Length::Fill).height(1.0))
@@ -162,16 +354,26 @@ pub fn toggle_card<'a, M: Clone + 'a>(
     .padding([5, 10])
     .width(Length::Fill)
     .style(move |_, status| {
-        let bg = match status {
-            button::Status::Hovered | button::Status::Pressed => pal.surface_hover,
-            _ => pal.surface_card,
+        let (bg, bcol) = match status {
+            button::Status::Pressed => (
+                pal.surface_hover,
+                Color { a: 0.72, ..pal.accent },
+            ),
+            button::Status::Hovered => (
+                pal.surface_hover,
+                Color {
+                    a: if pal.is_dark { 0.55 } else { 0.48 },
+                    ..pal.accent
+                },
+            ),
+            _ => (pal.surface_card, pal.border),
         };
         button::Style {
             background: Some(Background::Color(bg)),
             text_color: pal.text_primary,
             border: Border {
                 width: 1.0,
-                color: pal.border,
+                color: bcol,
                 radius: Radius::from(8.0),
             },
             shadow: Shadow::default(),
@@ -188,9 +390,29 @@ pub fn flat_icon_btn_style(
     danger_hover: bool,
 ) -> button::Style {
     let (bg, fg) = match status {
-        button::Status::Hovered | button::Status::Pressed => {
+        button::Status::Pressed => {
             if danger_hover {
-                (Some(Background::Color(pal.danger_soft)), pal.danger)
+                (
+                    Some(Background::Color(Color {
+                        a: if pal.is_dark { 0.34 } else { 0.22 },
+                        ..pal.danger
+                    })),
+                    pal.danger,
+                )
+            } else {
+                (Some(Background::Color(pal.accent_soft)), pal.text_primary)
+            }
+        }
+        button::Status::Hovered => {
+            if danger_hover {
+                (
+                    Some(Background::Color(if pal.is_dark {
+                        Color::from_rgba(239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.24)
+                    } else {
+                        Color::from_rgb8(254, 226, 226)
+                    })),
+                    pal.danger,
+                )
             } else {
                 (Some(Background::Color(pal.surface_hover)), pal.text_primary)
             }
@@ -202,7 +424,7 @@ pub fn flat_icon_btn_style(
         background: bg,
         text_color: fg,
         border: Border {
-            radius: Radius::from(5.0),
+            radius: Radius::from(6.0),
             ..Default::default()
         },
         shadow: Shadow::default(),
@@ -218,7 +440,22 @@ pub fn seg_btn_style(pal: OrbsiPalette, active: bool, status: button::Status) ->
         )
     } else {
         match status {
-            button::Status::Hovered | button::Status::Pressed => (None, pal.text_primary),
+            button::Status::Pressed => (
+                Some(Background::Color(if pal.is_dark {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.88)
+                })),
+                pal.text_primary,
+            ),
+            button::Status::Hovered => (
+                Some(Background::Color(if pal.is_dark {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.11)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.72)
+                })),
+                pal.text_primary,
+            ),
             button::Status::Disabled => (None, pal.text_muted),
             button::Status::Active => (None, pal.text_secondary),
         }
@@ -227,7 +464,7 @@ pub fn seg_btn_style(pal: OrbsiPalette, active: bool, status: button::Status) ->
         background: bg,
         text_color: fg,
         border: Border {
-            radius: Radius::from(4.0),
+            radius: Radius::from(4.5),
             ..Default::default()
         },
         shadow: Shadow::default(),
@@ -245,10 +482,19 @@ pub fn mode_slider_btn_style(
         (None, pal.seg_active_text)
     } else {
         match status {
-            button::Status::Hovered | button::Status::Pressed => (
-                Some(Background::Color(Color {
-                    a: if pal.is_dark { 0.08 } else { 0.06 },
-                    ..pal.text_primary
+            button::Status::Pressed => (
+                Some(Background::Color(if pal.is_dark {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.85)
+                })),
+                pal.text_primary,
+            ),
+            button::Status::Hovered => (
+                Some(Background::Color(if pal.is_dark {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.11)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.68)
                 })),
                 pal.text_primary,
             ),
@@ -275,9 +521,8 @@ pub fn small_outline_btn_style(
 ) -> button::Style {
     let (bg, border_col, fg) = match status {
         button::Status::Disabled => (pal.surface_card, pal.border_subtle, pal.text_muted),
-        button::Status::Hovered | button::Status::Pressed => {
-            (pal.surface_hover, pal.accent, pal.text_primary)
-        }
+        button::Status::Pressed => (pal.accent_soft, pal.accent, pal.text_primary),
+        button::Status::Hovered => (pal.surface_hover, pal.accent, pal.text_primary),
         button::Status::Active => {
             if highlighted {
                 (pal.row_selected_bg, pal.accent, pal.accent)
@@ -292,7 +537,7 @@ pub fn small_outline_btn_style(
         border: Border {
             width: 1.0,
             color: border_col,
-            radius: Radius::from(4.5),
+            radius: Radius::from(5.0),
         },
         shadow: Shadow::default(),
         snap: true,
@@ -311,7 +556,15 @@ pub fn primary_btn_style(pal: OrbsiPalette, status: button::Status) -> button::S
                 ..Color::WHITE
             },
         ),
-        button::Status::Hovered | button::Status::Pressed => (pal.accent_hover, Color::WHITE),
+        button::Status::Pressed => (
+            if pal.is_dark {
+                Color::from_rgb8(216, 56, 26)
+            } else {
+                Color::from_rgb8(24, 65, 184)
+            },
+            Color::WHITE,
+        ),
+        button::Status::Hovered => (pal.accent_hover, Color::WHITE),
         button::Status::Active => (pal.accent, Color::WHITE),
     };
     button::Style {
@@ -329,9 +582,8 @@ pub fn primary_btn_style(pal: OrbsiPalette, status: button::Status) -> button::S
 pub fn secondary_btn_style(pal: OrbsiPalette, status: button::Status) -> button::Style {
     let (bg, bcol, fg) = match status {
         button::Status::Disabled => (pal.surface_card, pal.border_subtle, pal.text_muted),
-        button::Status::Hovered | button::Status::Pressed => {
-            (pal.surface_hover, pal.accent, pal.text_primary)
-        }
+        button::Status::Pressed => (pal.accent_soft, pal.accent, pal.text_primary),
+        button::Status::Hovered => (pal.surface_hover, pal.accent, pal.text_primary),
         button::Status::Active => (pal.window_bg, pal.border, pal.text_primary),
     };
     button::Style {
@@ -349,10 +601,20 @@ pub fn secondary_btn_style(pal: OrbsiPalette, status: button::Status) -> button:
 
 pub fn node_row_style(pal: OrbsiPalette, active: bool, status: button::Status) -> button::Style {
     let bg = if active {
-        pal.row_selected_bg
+        match status {
+            button::Status::Hovered | button::Status::Pressed => {
+                if pal.is_dark {
+                    Color::from_rgb8(42, 26, 26)
+                } else {
+                    Color::from_rgb8(224, 236, 255)
+                }
+            }
+            _ => pal.row_selected_bg,
+        }
     } else {
         match status {
-            button::Status::Hovered | button::Status::Pressed => pal.surface_hover,
+            button::Status::Pressed => pal.accent_soft,
+            button::Status::Hovered => pal.surface_hover,
             _ => pal.window_bg,
         }
     };
@@ -383,7 +645,7 @@ pub fn tokline_segment_style(
     } else if active {
         (
             Some(Background::Color(Color {
-                a: if pal.is_dark { 0.18 } else { 0.12 },
+                a: if pal.is_dark { 0.22 } else { 0.14 },
                 ..pal.accent
             })),
             pal.accent,
@@ -392,15 +654,16 @@ pub fn tokline_segment_style(
         match status {
             button::Status::Pressed => (
                 Some(Background::Color(Color {
-                    a: if pal.is_dark { 0.22 } else { 0.15 },
+                    a: if pal.is_dark { 0.28 } else { 0.19 },
                     ..pal.accent
                 })),
                 pal.text_primary,
             ),
             button::Status::Hovered => (
-                Some(Background::Color(Color {
-                    a: if pal.is_dark { 0.12 } else { 0.08 },
-                    ..pal.accent
+                Some(Background::Color(if pal.is_dark {
+                    Color::from_rgb8(38, 46, 64)
+                } else {
+                    Color::from_rgb8(232, 240, 252)
                 })),
                 pal.text_primary,
             ),
