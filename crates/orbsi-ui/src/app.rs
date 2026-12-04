@@ -7249,6 +7249,7 @@ fn node_name_tooltip<'a>(
         ..Default::default()
     });
     tooltip(content, tip_card, tooltip::Position::Top)
+        .delay(Duration::from_millis(450))
         .gap(4.0)
         .padding(8.0)
         .into()
