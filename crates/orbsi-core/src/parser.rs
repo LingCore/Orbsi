@@ -21,6 +21,9 @@ pub struct RuntimeConfigOptions {
     pub ipv6: bool,
     pub tun_enable: bool,
     pub selected_node: Option<String>,
+    /// Optional global rules YAML (`rule-providers` + `rules`) that overrides the subscription's
+    /// bundled rules when `tun_enable == true`. Target `PROXY` is rewritten to `primary_group`.
+    pub global_rules_yaml: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +185,17 @@ pub fn build_runtime_config(
             Value::String("off".into()),
         );
     } else {
+        // When global rules are enabled, replace the subscription's rules & rule-providers with
+        // Orbsi's global rules YAML (rewriting target `PROXY` -> `primary_group`) before hardening
+        // rule-providers and checking for PROCESS-* rules.
+        if let Some(ref global_yaml) = opts.global_rules_yaml {
+            crate::global_rules::apply_global_rules_to_mapping(
+                &mut map,
+                global_yaml,
+                &parsed.primary_group,
+            )?;
+        }
+
         // Route remote HTTP rule-providers through primary_group with local disk cache paths so
         // GitHub-hosted .mrs/.yaml rulesets download reliably in China and cache across restarts.
         harden_rule_providers(&mut map, &parsed.primary_group);
@@ -1372,6 +1386,7 @@ rules:
                 ipv6: false,
                 tun_enable: true,
                 selected_node: Some("美国 · 硅谷 02".into()),
+                global_rules_yaml: None,
             },
         )
         .expect("build runtime");
@@ -1409,6 +1424,7 @@ rules:
                 ipv6: true,
                 tun_enable: true,
                 selected_node: None,
+                global_rules_yaml: None,
             },
         )
         .expect("build runtime");
@@ -1535,6 +1551,7 @@ rules:
                 ipv6: false,
                 tun_enable: true,
                 selected_node: Some("日本 01".into()),
+                global_rules_yaml: None,
             },
         )
         .expect("build airport runtime");
@@ -1585,6 +1602,7 @@ rules:
                 ipv6: false,
                 tun_enable: true,
                 selected_node: Some("US 01".into()),
+                global_rules_yaml: None,
             },
         )
         .unwrap();
@@ -1605,6 +1623,7 @@ rules:
                 ipv6: false,
                 tun_enable: false,
                 selected_node: None,
+                global_rules_yaml: None,
             },
         )
         .unwrap();
@@ -1626,7 +1645,12 @@ rules:
         let tmp_dir = std::env::temp_dir().join(format!("orbsi-mihomo-check-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
 
-        for (override_dns, ipv6) in [(false, false), (true, false), (true, true)] {
+        for (override_dns, ipv6, use_global) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, true),
+            (true, true, true),
+        ] {
             let built = build_runtime_config(
                 SAMPLE_YAML,
                 &RuntimeConfigOptions {
@@ -1637,11 +1661,13 @@ rules:
                     ipv6,
                     tun_enable: true,
                     selected_node: Some("日本 · 东京 01".into()),
+                    global_rules_yaml: use_global
+                        .then(|| crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.to_string()),
                 },
             )
             .expect("build runtime yaml");
 
-            let cfg_path = tmp_dir.join(format!("cfg_{override_dns}_{ipv6}.yaml"));
+            let cfg_path = tmp_dir.join(format!("cfg_{override_dns}_{ipv6}_{use_global}.yaml"));
             std::fs::write(&cfg_path, built.yaml.as_bytes()).expect("write tmp cfg");
             let out = std::process::Command::new(&mihomo)
                 .arg("-t")

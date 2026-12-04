@@ -218,6 +218,11 @@ impl ProxyEngine {
         let controller_addr = format!("127.0.0.1:{port}");
         let controller_secret = generate_secret();
 
+        let global_rules_yaml = if settings.use_global_rules {
+            Some(self.paths.load_global_rules_yaml()?)
+        } else {
+            None
+        };
         let built = build_runtime_config(
             raw_profile_yaml,
             &RuntimeConfigOptions {
@@ -228,6 +233,7 @@ impl ProxyEngine {
                 ipv6: settings.ipv6,
                 tun_enable: true,
                 selected_node: settings.selected_node.clone(),
+                global_rules_yaml,
             },
         )?;
 
@@ -529,6 +535,7 @@ impl ProxyEngine {
                 ipv6: settings.ipv6,
                 tun_enable: false,
                 selected_node: None,
+                global_rules_yaml: None,
             },
         )?;
         fs::write(&cfg_path, built.yaml.as_bytes()).map_err(|e| format!("写入测速配置失败: {e}"))?;

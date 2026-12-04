@@ -236,6 +236,9 @@ pub enum Message {
     },
     DeleteProfile(String),
 
+    ToggleGlobalRules,
+    OpenGlobalRulesFile,
+    ResetGlobalRulesFile,
     ToggleOverrideDns,
     ToggleIpv6,
     ToggleShowDonate,
@@ -320,6 +323,7 @@ pub struct OrbsiApp {
     mode_pill_t: f32,
     mode_slider_cache: canvas::Cache,
     logo_cache: canvas::Cache,
+    toggle_rules_t: f32,
     toggle_dns_t: f32,
     toggle_ipv6_t: f32,
     toggle_donate_t: f32,
@@ -475,7 +479,9 @@ impl OrbsiApp {
             None
         };
 
+        let _ = paths.ensure_global_rules_file();
         let init_mode_t = mode_to_pill_pos(settings.mode);
+        let init_rules_t = if settings.use_global_rules { 1.0 } else { 0.0 };
         let init_dns_t = if settings.override_dns { 1.0 } else { 0.0 };
         let init_ipv6_t = if settings.ipv6 { 1.0 } else { 0.0 };
         let init_donate_t = if settings.show_donate { 1.0 } else { 0.0 };
@@ -513,6 +519,7 @@ impl OrbsiApp {
             mode_pill_t: init_mode_t,
             mode_slider_cache: canvas::Cache::new(),
             logo_cache: canvas::Cache::new(),
+            toggle_rules_t: init_rules_t,
             toggle_dns_t: init_dns_t,
             toggle_ipv6_t: init_ipv6_t,
             toggle_donate_t: init_donate_t,
@@ -1062,6 +1069,7 @@ impl OrbsiApp {
         } else {
             0.0_f32
         };
+        let rules_target = if self.settings.use_global_rules { 1.0_f32 } else { 0.0_f32 };
         let dns_target = if self.settings.override_dns { 1.0_f32 } else { 0.0_f32 };
         let ipv6_target = if self.settings.ipv6 { 1.0_f32 } else { 0.0_f32 };
         let donate_target = if self.settings.show_donate { 1.0_f32 } else { 0.0_f32 };
@@ -1076,6 +1084,7 @@ impl OrbsiApp {
             || (!self.view_menu_open && self.view_menu_t > 0.0)
             || (mode_target - self.mode_pill_t).abs() > 0.0
             || (conn_target - self.conn_morph_t).abs() > 0.0
+            || (rules_target - self.toggle_rules_t).abs() > 0.0
             || (dns_target - self.toggle_dns_t).abs() > 0.0
             || (ipv6_target - self.toggle_ipv6_t).abs() > 0.0
             || (donate_target - self.toggle_donate_t).abs() > 0.0
@@ -2103,6 +2112,54 @@ impl OrbsiApp {
                 Task::none()
             }
 
+            Message::ToggleGlobalRules => {
+                self.settings.use_global_rules = !self.settings.use_global_rules;
+                self.anim_last_tick = Instant::now();
+                self.save_settings_quiet();
+                if self.is_connected() {
+                    if let Some(raw) = self.active_raw_yaml.clone() {
+                        return self.start_connect(raw);
+                    }
+                }
+                Task::none()
+            }
+            Message::OpenGlobalRulesFile => {
+                match self.paths.ensure_global_rules_file() {
+                    Ok(path) => {
+                        #[cfg(windows)]
+                        window_win::open_external_url(&path.to_string_lossy());
+                        #[cfg(not(windows))]
+                        let _ = path;
+                    }
+                    Err(e) => {
+                        self.banner_msg = Some((true, e));
+                    }
+                }
+                Task::none()
+            }
+            Message::ResetGlobalRulesFile => {
+                match self.paths.reset_global_rules_file() {
+                    Ok(()) => {
+                        self.banner_msg = Some((
+                            false,
+                            if self.is_connected() && self.settings.use_global_rules {
+                                "已恢复默认全局规则，正在重新应用…".to_string()
+                            } else {
+                                "已恢复默认全局规则".to_string()
+                            },
+                        ));
+                        if self.is_connected() && self.settings.use_global_rules {
+                            if let Some(raw) = self.active_raw_yaml.clone() {
+                                return self.start_connect(raw);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.banner_msg = Some((true, e));
+                    }
+                }
+                Task::none()
+            }
             Message::ToggleOverrideDns => {
                 self.settings.override_dns = !self.settings.override_dns;
                 self.anim_last_tick = Instant::now();
@@ -2630,10 +2687,12 @@ impl OrbsiApp {
                 }
 
                 // 6. Settings liquid toggle switch glides (~150ms)
+                let rules_target = if self.settings.use_global_rules { 1.0 } else { 0.0 };
                 let dns_target = if self.settings.override_dns { 1.0 } else { 0.0 };
                 let ipv6_target = if self.settings.ipv6 { 1.0 } else { 0.0 };
                 let donate_target = if self.settings.show_donate { 1.0 } else { 0.0 };
                 let auto_upd_target = if self.settings.auto_check_updates { 1.0 } else { 0.0 };
+                step_exp_toward(&mut self.toggle_rules_t, rules_target, 22.0, dt);
                 step_exp_toward(&mut self.toggle_dns_t, dns_target, 22.0, dt);
                 step_exp_toward(&mut self.toggle_ipv6_t, ipv6_target, 22.0, dt);
                 step_exp_toward(&mut self.toggle_donate_t, donate_target, 22.0, dt);
@@ -5269,6 +5328,80 @@ impl OrbsiApp {
                 eff,
                 Some(Message::DismissBanner),
             ));
+        }
+
+        // 0. Built-in Global Routing Rules (ON default — users only need to import nodes;
+        //    power users can edit `<data_dir>/global-rules.yaml` externally)
+        body = body.push(toggle_card(
+            if self.settings.use_global_rules {
+                PhosphorIcon::SlidersHorizontalFill
+            } else {
+                PhosphorIcon::SlidersHorizontalDuotone
+            },
+            "全局分流规则",
+            "默认开 · 国内直连、海外与 AI 防风控自动分流",
+            self.settings.use_global_rules,
+            self.toggle_rules_t,
+            pal,
+            eff,
+            Message::ToggleGlobalRules,
+        ));
+        if self.settings.use_global_rules {
+            let open_rules_btn = button(
+                container(
+                    row![
+                        phosphor(PhosphorIcon::FileCodeDuotone, 12.0, eff, pal.text_secondary),
+                        text("打开规则文件")
+                            .font(FONT_REGULAR)
+                            .size(11.5)
+                            .line_height(text::LineHeight::Relative(1.4)),
+                    ]
+                    .spacing(4)
+                    .align_y(Vertical::Center),
+                )
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(Vertical::Center),
+            )
+            .height(24)
+            .padding([0, 8])
+            .style(move |_, status| small_outline_btn_style(pal, status, false))
+            .on_press(Message::OpenGlobalRulesFile);
+
+            let reset_rules_btn = button(
+                container(
+                    text("恢复默认")
+                        .font(FONT_REGULAR)
+                        .size(11.5)
+                        .line_height(text::LineHeight::Relative(1.4)),
+                )
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(Vertical::Center),
+            )
+            .height(24)
+            .padding([0, 8])
+            .style(move |_, status| small_outline_btn_style(pal, status, false))
+            .on_press(Message::ResetGlobalRulesFile);
+
+            body = body.push(
+                container(
+                    row![
+                        text("支持外部编辑 global-rules.yaml")
+                            .font(FONT_REGULAR)
+                            .size(11.5)
+                            .color(pal.text_muted),
+                        Space::new().width(Length::Fill),
+                        open_rules_btn,
+                        reset_rules_btn,
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center),
+                )
+                .width(Length::Fill)
+                .padding([6, 10])
+                .style(move |_| card_style(pal)),
+            );
         }
 
         // 1. Override DNS (OFF default: duotone -> fill when enabled)

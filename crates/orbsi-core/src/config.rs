@@ -69,6 +69,11 @@ impl MiniStyle {
 pub struct AppSettings {
     #[serde(default)]
     pub mode: ProxyMode,
+    /// Whether Orbsi applies its built-in global routing rules (`global-rules.yaml`) instead of
+    /// relying on each subscription's bundled rules. Enabled by default so users only need to
+    /// import proxy nodes; advanced users can edit `global-rules.yaml` externally.
+    #[serde(default = "default_true")]
+    pub use_global_rules: bool,
     /// Override DNS is strictly OFF by default.
     #[serde(default)]
     pub override_dns: bool,
@@ -107,6 +112,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             mode: ProxyMode::Rule,
+            use_global_rules: true,
             override_dns: false,
             ipv6: false,
             theme: ThemeMode::Light,
@@ -156,6 +162,7 @@ pub struct AppPaths {
     pub core_dir: PathBuf,
     pub updates_dir: PathBuf,
     pub settings_file: PathBuf,
+    pub global_rules_file: PathBuf,
     pub profiles_index_file: PathBuf,
     pub update_state_file: PathBuf,
 }
@@ -203,6 +210,7 @@ impl AppPaths {
         fs::create_dir_all(&updates_dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
         Ok(Self {
             settings_file: root.join("settings.json"),
+            global_rules_file: root.join("global-rules.yaml"),
             profiles_index_file: profiles_dir.join("index.json"),
             update_state_file: root.join("update-state.json"),
             root,
@@ -237,6 +245,31 @@ impl AppPaths {
         let json = serde_json::to_string_pretty(settings)
             .map_err(|e| format!("序列化设置失败: {e}"))?;
         atomic_write(&self.settings_file, json.as_bytes())
+    }
+
+    /// Materializes `global-rules.yaml` with Orbsi's built-in template if it does not exist yet.
+    pub fn ensure_global_rules_file(&self) -> Result<PathBuf, String> {
+        if !self.global_rules_file.exists() {
+            atomic_write(
+                &self.global_rules_file,
+                crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.as_bytes(),
+            )?;
+        }
+        Ok(self.global_rules_file.clone())
+    }
+
+    /// Ensures `global-rules.yaml` exists and reads its current contents (including any user edits).
+    pub fn load_global_rules_yaml(&self) -> Result<String, String> {
+        let path = self.ensure_global_rules_file()?;
+        fs::read_to_string(&path).map_err(|e| format!("读取全局规则文件失败: {e}"))
+    }
+
+    /// Overwrites `global-rules.yaml` back to Orbsi's built-in default template.
+    pub fn reset_global_rules_file(&self) -> Result<(), String> {
+        atomic_write(
+            &self.global_rules_file,
+            crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.as_bytes(),
+        )
     }
 
     pub fn load_profiles(&self) -> Vec<ProfileMeta> {
