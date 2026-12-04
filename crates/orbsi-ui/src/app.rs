@@ -1904,7 +1904,7 @@ impl OrbsiApp {
                     // Never auto-switch silently; alert the user clearly so they choose manually.
                     self.banner_msg = Some((
                         true,
-                        format!("测速完成：{alive}/{total} 可用 · 当前节点超时，请点选下方绿色节点"),
+                        format!("{alive}/{total} 可用 · 当前节点超时，可点选下方可用节点"),
                     ));
                 } else if alive == 0 && total > 0 {
                     self.banner_msg = Some((true, "测速完成：所有节点均超时，请检查网络或更新订阅".to_string()));

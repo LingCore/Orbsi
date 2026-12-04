@@ -239,12 +239,16 @@ impl<'a, Message> SlideUpClip<'a, Message> {
 
     fn visible_height(&self) -> f32 {
         let t = self.progress;
-        // Symmetric smoothstep S-curve: silky 60fps acceleration & deceleration on BOTH open and
-        // close (no abrupt end-of-close jump, no 1px tail-crawl), snapped to even logical pixels
-        // (2px) so 100%/150%/200%/250% DPI always land on exact integer physical pixels.
-        let eased = t * t * (3.0 - 2.0 * t);
+        // Direction-aware cubic ease-out: opening (`interactive`) uses `1-(1-t)^3`, closing uses the
+        // mirrored `t^3`, so the card leaves at full speed in BOTH directions (an ease-in start reads
+        // as input lag) and decelerates into its resting position. Snapped to whole logical pixels.
+        let eased = if self.interactive {
+            1.0 - (1.0 - t).powi(3)
+        } else {
+            t * t * t
+        };
         let total = self.full_height + self.lift_gap;
-        ((total * eased) * 0.5).round() * 2.0
+        (total * eased).round()
     }
 }
 
@@ -596,6 +600,7 @@ pub fn banner_box<'a, M: Clone + 'a>(
         text(msg)
             .font(FONT_REGULAR)
             .size(12)
+            .line_height(text::LineHeight::Relative(1.5))
             .color(fg)
             .wrapping(text::Wrapping::WordOrGlyph)
             .width(Length::Fill),
