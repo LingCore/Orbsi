@@ -1469,7 +1469,7 @@ impl<'a, M> canvas::Program<M> for DonateCharmCanvas<'a> {
                 0.0
             };
             let hop_y = if hv > 0.005 {
-                -(self.phase * 5.2).sin().abs() * 1.45 * hv
+                -(self.phase * 5.2).sin().abs() * 1.25 * hv
             } else {
                 0.0
             };
@@ -1478,7 +1478,13 @@ impl<'a, M> canvas::Program<M> for DonateCharmCanvas<'a> {
             } else {
                 0.0
             };
-            let sc = (1.0 + hv * 0.09 + burst_pop).clamp(0.84, 1.22);
+            let pulse = if hv > 0.005 {
+                (self.phase * 5.2).sin().abs() * 0.06 * hv
+            } else {
+                0.0
+            };
+            // Noticeable, joyful grow (+30%..+36%) on hover with elastic click pop (no circle halo!)
+            let sc = (1.0 + hv * 0.30 + pulse + burst_pop).clamp(0.86, 1.42);
 
             let heart_col = if self.is_dark {
                 lerp_color(
@@ -1501,16 +1507,7 @@ impl<'a, M> canvas::Program<M> for DonateCharmCanvas<'a> {
             };
             let eye_col = Color::from_rgb8(76, 12, 28);
 
-            // Soft warm halo behind heart when hovered or bursting
-            let glow_a = (hv * 0.22 + if bt > 0.0 { (1.0 - bt) * 0.28 } else { 0.0 }).min(0.36);
-            if glow_a > 0.005 {
-                frame.fill(
-                    &Path::circle(Point::new(cx, cy + hop_y), 8.2 * sc),
-                    Fill::from(with_alpha(heart_col, glow_a)),
-                );
-            }
-
-            // 1. Rising mini-sparkles & micro-heart while hovered (strictly inside 22x22)
+            // 1. Rising mini-sparkles & micro-heart while hovered (strictly inside 24x24)
             if hv > 0.05 {
                 for i in 0..3 {
                     let p = ((self.phase * 1.15 + i as f32 * 0.333) % 1.0).clamp(0.0, 1.0);
@@ -1519,33 +1516,33 @@ impl<'a, M> canvas::Program<M> for DonateCharmCanvas<'a> {
                         continue;
                     }
                     let px = cx + match i {
-                        0 => -6.2 + (p * 3.0).sin() * 0.9,
-                        1 => 6.4 - (p * 3.0).sin() * 0.9,
+                        0 => -8.0 + (p * 3.0).sin() * 0.9,
+                        1 => 8.2 - (p * 3.0).sin() * 0.9,
                         _ => 0.8 + (p * 4.0).cos() * 1.1,
                     };
-                    let py = (cy - 2.6) - p * 5.8;
+                    let py = (cy - 3.6) - p * 6.0;
                     if i == 1 {
                         draw_kawaii_heart(
                             frame,
                             px,
                             py,
-                            1.95 * (0.7 + 0.3 * fade),
+                            1.85 * (0.7 + 0.3 * fade),
                             0.12,
                             with_alpha(Color::from_rgb8(255, 128, 156), fade * 0.92),
                         );
                     } else {
-                        draw_tiny_spark(frame, px, py, 1.75 * (0.7 + 0.3 * fade), with_alpha(gold, fade * 0.95));
+                        draw_tiny_spark(frame, px, py, 1.70 * (0.7 + 0.3 * fade), with_alpha(gold, fade * 0.95));
                     }
                 }
             }
 
-            // 2. Click celebration 6-particle burst (alternating golden stars + mini hearts, strictly inside 22x22)
+            // 2. Click celebration 6-particle burst (alternating golden stars + mini hearts, strictly inside 24x24)
             if bt > 0.01 && bt < 0.99 {
                 let spread = 1.0 - (1.0 - bt).powi(3);
                 let alpha = (1.0 - bt).powf(1.4);
                 for k in 0..6 {
                     let ang = (k as f32 / 6.0) * TAU - PI * 0.5 + 0.22;
-                    let dist = 4.6 + spread * 3.8;
+                    let dist = 5.4 + spread * 4.0;
                     let px = cx + ang.cos() * dist;
                     let py = cy + ang.sin() * dist;
                     if k % 2 == 0 {
@@ -1565,7 +1562,7 @@ impl<'a, M> canvas::Program<M> for DonateCharmCanvas<'a> {
 
             // 3. Plump kawaii heart body
             let hy = cy + hop_y;
-            let heart_r = 6.7 * sc;
+            let heart_r = 6.4 * sc;
             draw_kawaii_heart(frame, cx, hy, heart_r, tilt, heart_col);
 
             // Glossy enamel pin specular highlight on upper-left lobe

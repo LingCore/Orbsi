@@ -5396,8 +5396,8 @@ impl OrbsiApp {
                 phase: self.donate_phase,
                 burst_t: self.donate_burst_t,
             })
-            .width(22)
-            .height(22);
+            .width(24)
+            .height(24);
 
             let pill_content = row![
                 charm,
