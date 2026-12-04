@@ -1752,24 +1752,6 @@ impl OrbsiApp {
                     node.delay_ms = delay_ms;
                     node.delay_failed = delay_ms.is_none();
                 }
-                let still_selected = self
-                    .active_node()
-                    .is_some_and(|n| n.name == node_name);
-                if still_selected && delay_ms.is_none() && self.settings.mode != ProxyMode::Direct {
-                    self.banner_msg = Some((
-                        true,
-                        "已开启 TUN，但当前节点无响应，请点击下方其他节点切换或先测速".to_string(),
-                    ));
-                } else if still_selected && delay_ms.is_some() {
-                    // Clear any previous dead-node alert once the newly active node responds cleanly
-                    if self
-                        .banner_msg
-                        .as_ref()
-                        .is_some_and(|(is_err, m)| *is_err && m.contains("当前节点"))
-                    {
-                        self.banner_msg = None;
-                    }
-                }
                 Task::none()
             }
             Message::DisconnectDone => {
@@ -1894,20 +1876,6 @@ impl OrbsiApp {
                         node.delay_ms = delay;
                         node.delay_failed = delay.is_none();
                     }
-                }
-                let total = self.nodes.len();
-                let alive = self.nodes.iter().filter(|n| n.delay_ms.is_some()).count();
-                let current_dead = self
-                    .active_node()
-                    .is_some_and(|n| n.delay_ms.is_none() && n.delay_failed);
-                if alive > 0 && current_dead {
-                    // Never auto-switch silently; alert the user clearly so they choose manually.
-                    self.banner_msg = Some((
-                        true,
-                        format!("{alive}/{total} 可用 · 当前节点超时，可点选下方可用节点"),
-                    ));
-                } else if alive == 0 && total > 0 {
-                    self.banner_msg = Some((true, "测速完成：所有节点均超时，请检查网络或更新订阅".to_string()));
                 }
                 Task::none()
             }
@@ -4961,7 +4929,7 @@ impl OrbsiApp {
             pane_col = pane_col.push(
                 container(banner_box(
                     *is_err,
-                    msg,
+                    msg.as_str(),
                     pal,
                     eff,
                     Some(Message::DismissBanner),
@@ -4969,8 +4937,36 @@ impl OrbsiApp {
                 .padding([4, 12])
                 .width(Length::Fill),
             );
+        } else if let Some(auto_alert) = self.active_node_timeout_banner() {
+            pane_col = pane_col.push(
+                container(banner_box(true, auto_alert, pal, eff, None))
+                    .padding([4, 12])
+                    .width(Length::Fill),
+            );
         }
         pane_col.push(list_area).into()
+    }
+
+    /// Reactive alert derived purely from the currently selected node:
+    /// automatically appears when the selected node timed out, and disappears as soon as
+    /// the user selects an available/untested node (or switches to Direct mode).
+    fn active_node_timeout_banner(&self) -> Option<String> {
+        if self.settings.mode == ProxyMode::Direct {
+            return None;
+        }
+        let active = self.active_node()?;
+        if active.delay_ms.is_some() || !active.delay_failed {
+            return None;
+        }
+        let total = self.nodes.len();
+        let alive = self.nodes.iter().filter(|n| n.delay_ms.is_some()).count();
+        if alive > 0 {
+            Some(format!("{alive}/{total} 可用 · 当前节点超时，可点选下方可用节点"))
+        } else if total > 0 && self.nodes.iter().all(|n| n.delay_failed) {
+            Some("所有节点均超时，请检查网络或更新订阅".to_string())
+        } else {
+            Some("当前节点超时，可切换其他节点或点击测速".to_string())
+        }
     }
 
     /// 336px Import & Profiles Drawer (URL subscription + Local YAML + saved profile list).

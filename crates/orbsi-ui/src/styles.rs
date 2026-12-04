@@ -584,7 +584,7 @@ pub fn card_style(pal: OrbsiPalette) -> container::Style {
 
 pub fn banner_box<'a, M: Clone + 'a>(
     is_err: bool,
-    msg: &'a str,
+    msg: impl AsRef<str>,
     pal: OrbsiPalette,
     effective_scale: f32,
     on_dismiss: Option<M>,
@@ -597,7 +597,7 @@ pub fn banner_box<'a, M: Clone + 'a>(
     };
     let mut content = row![
         phosphor(lead_icon, 14.0, effective_scale, fg),
-        text(msg)
+        text(msg.as_ref().to_owned())
             .font(FONT_REGULAR)
             .size(12)
             .line_height(text::LineHeight::Relative(1.5))
