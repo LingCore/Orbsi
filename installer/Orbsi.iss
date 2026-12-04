@@ -18,7 +18,7 @@
 #define AppName "Orbsi"
 #define AppExe "orbsi.exe"
 #define AppGuid "8F3C9A1E-6D4B-4E2A-9B7F-3C5E8A1D4B20"
-#define ProjectUrl "https://lcstp.com/projects/orbsi"
+#define ProjectUrl "https://github.com/LingCore/Orbsi"
 
 [Setup]
 ; Never change AppId: in-app updater and upgrades locate existing installs via this GUID.
@@ -29,7 +29,7 @@ AppVerName={#AppName} {#AppVersion}
 AppPublisher=LingCore
 AppPublisherURL={#ProjectUrl}
 AppSupportURL={#ProjectUrl}
-AppUpdatesURL={#ProjectUrl}#downloads
+AppUpdatesURL={#ProjectUrl}/releases
 AppCopyright=Copyright (C) 2026 LingCore
 VersionInfoVersion={#AppVersion}
 VersionInfoProductName={#AppName}

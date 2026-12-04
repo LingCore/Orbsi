@@ -25,9 +25,9 @@ use crate::config::{now_epoch_secs, AppPaths};
 pub const ORBSI_APP_GUID: &str = "8F3C9A1E-6D4B-4E2A-9B7F-3C5E8A1D4B20";
 pub const UNINSTALL_REG_SUBKEY: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{8F3C9A1E-6D4B-4E2A-9B7F-3C5E8A1D4B20}_is1";
-pub const PROJECT_PAGE_URL: &str = "https://lcstp.com/projects/orbsi";
-pub const DOWNLOADS_PAGE_URL: &str = "https://lcstp.com/projects/orbsi#downloads";
-pub const DEFAULT_FEED_BASE: &str = "https://lcstp.com/updates/orbsi/stable.json";
+pub const PROJECT_PAGE_URL: &str = "https://github.com/LingCore/Orbsi";
+pub const DOWNLOADS_PAGE_URL: &str = "https://github.com/LingCore/Orbsi/releases";
+pub const DEFAULT_FEED_BASE: &str = "https://api.github.com/repos/LingCore/Orbsi/releases/latest";
 pub const UPDATING_MUTEX_NAME: &str = "Local\\Orbsi.Updating";
 pub const STAGE_FOLDER_NAME: &str = ".orbsi-update-new";
 pub const BACKUP_FOLDER_NAME: &str = ".orbsi-update-old";
@@ -221,19 +221,19 @@ pub fn same_version(a: &str, b: &str) -> bool {
 }
 
 pub fn build_feed_url(kind: InstallKind) -> String {
-    let mut url = std::env::var("ORBSI_UPDATE_FEED")
+    if let Some(custom) = std::env::var("ORBSI_UPDATE_FEED")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            let os_ver = windows_os_version_string();
-            format!("{DEFAULT_FEED_BASE}?platform=windows&arch=x64&osVersion={os_ver}")
-        });
-    if kind.is_portable() && !url.contains("package=") {
-        let sep = if url.contains('?') { '&' } else { '?' };
-        url.push_str(&format!("{sep}package=portable"));
+    {
+        let mut url = custom;
+        if kind.is_portable() && !url.contains("package=") {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            url.push_str(&format!("{sep}package=portable"));
+        }
+        return url;
     }
-    url
+    DEFAULT_FEED_BASE.to_string()
 }
 
 pub fn loopback_http_allowed() -> bool {
@@ -260,9 +260,7 @@ pub fn safe_release_page_url(page_url: &str) -> String {
     if let Ok(u) = url::Url::parse(page_url.trim()) {
         if u.scheme() == "https" && u.username().is_empty() && u.password().is_none() {
             if let Some(host) = u.host_str() {
-                if host.eq_ignore_ascii_case("lcstp.com")
-                    || host.eq_ignore_ascii_case("github.com")
-                {
+                if host.eq_ignore_ascii_case("github.com") {
                     return u.to_string();
                 }
             }
@@ -1286,44 +1284,6 @@ fn same_folder(reg_path: Option<&str>, app_dir: &Path) -> bool {
     let a = clean(reg);
     let b = clean(&app_dir.to_string_lossy());
     !a.is_empty() && a == b
-}
-
-#[cfg(windows)]
-fn windows_os_version_string() -> String {
-    use windows_sys::Win32::System::Registry::{
-        RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
-    };
-    let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\0"
-        .encode_utf16()
-        .collect();
-    let read_sz = |name: &str| -> Option<String> {
-        let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut buf = [0u16; 64];
-        let mut bytes = (buf.len() * 2) as u32;
-        let rc = unsafe {
-            RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                subkey.as_ptr(),
-                name_w.as_ptr(),
-                RRF_RT_REG_SZ,
-                std::ptr::null_mut(),
-                buf.as_mut_ptr() as *mut _,
-                &mut bytes,
-            )
-        };
-        if rc != 0 {
-            return None;
-        }
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        Some(String::from_utf16_lossy(&buf[..len]).trim().to_string())
-    };
-    let build = read_sz("CurrentBuildNumber").unwrap_or_else(|| "19045".to_string());
-    format!("10.0.{build}")
-}
-
-#[cfg(not(windows))]
-fn windows_os_version_string() -> String {
-    "10.0.19045".to_string()
 }
 
 #[cfg(test)]

@@ -67,7 +67,7 @@ use crate::window_win;
 pub const MAIN_WINDOW_TITLE: &str = "Orbsi";
 pub const MINI_WINDOW_TITLE: &str = "Orbsi · 网速";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const SITE_URL: &str = "https://lcstp.com";
+const SITE_URL: &str = "https://github.com/LingCore/Orbsi";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollArea {

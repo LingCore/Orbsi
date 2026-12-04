@@ -1,5 +1,7 @@
 /target
 /dist
+/design
+/orbsi-logo-proposals.html
 /tools/gen-icons/target
 /core/mihomo.exe
 /core/*.zip

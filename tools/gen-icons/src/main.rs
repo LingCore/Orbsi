@@ -1,156 +1,74 @@
-use std::f64::consts::PI;
 use std::fs::{self, File};
 use std::path::Path;
 
-const REAL_CONTINENTS_GEO: &[&[(f64, f64)]] = &[
-    // Europe
-    &[(70.0,28.0),(65.0,42.0),(56.0,42.0),(47.0,40.0),(45.0,29.0),(41.0,28.0),(37.0,23.0),(40.0,18.0),(44.0,12.0),(43.0,4.0),(36.0,-5.0),(43.0,-9.0),(48.0,-5.0),(51.0,2.0),(55.0,8.0),(60.0,5.0),(68.0,15.0)],
-    // Africa
-    &[(36.0,-6.0),(37.0,10.0),(32.0,15.0),(31.0,32.0),(22.0,37.0),(12.0,44.0),(11.0,51.0),(2.0,45.0),(-10.0,40.0),(-24.0,35.0),(-34.0,25.0),(-34.0,18.0),(-20.0,13.0),(-6.0,12.0),(4.0,9.0),(5.0,-4.0),(14.0,-17.0),(28.0,-13.0)],
-    // Madagascar
-    &[(-13.0,49.0),(-18.0,49.0),(-25.0,46.0),(-22.0,44.0),(-16.0,45.0)],
-    // Asia (Siberia, China, Korea, Indochina, India, Arabia)
-    &[(66.0,42.0),(72.0,72.0),(74.0,105.0),(70.0,138.0),(65.0,168.0),(59.0,162.0),(53.0,140.0),(44.0,135.0),(39.0,128.0),(35.0,129.0),(38.0,121.0),(31.0,122.0),(22.0,114.0),(19.0,106.0),(10.0,106.0),(1.0,104.0),(10.0,99.0),(17.0,97.0),(22.0,90.0),(15.0,80.0),(8.0,77.0),(22.0,69.0),(25.0,62.0),(29.0,48.0),(22.0,59.0),(13.0,45.0),(28.0,35.0),(37.0,27.0),(41.0,29.0),(42.0,41.0),(52.0,42.0)],
-    // Japan
-    &[(44.0,145.0),(40.0,141.0),(35.0,140.0),(33.0,131.0),(36.0,136.0),(41.0,140.0)],
-    // Taiwan
-    &[(25.3,122.0),(21.9,121.0),(24.0,120.0)],
-    // Philippines
-    &[(18.5,122.5),(13.0,124.0),(7.0,126.0),(9.5,122.0),(15.5,120.0)],
-    // Indonesia
-    &[(5.0,96.0),(-5.0,105.0),(-7.5,114.0),(-8.5,106.0),(-1.0,100.0)],
-    &[(6.5,118.0),(1.0,118.5),(-3.5,115.0),(-2.5,110.0),(3.5,112.0)],
-    // Australia
-    &[(-12.0,131.0),(-12.0,136.0),(-16.0,141.0),(-11.0,143.0),(-20.0,149.0),(-28.0,153.0),(-37.0,150.0),(-38.0,141.0),(-32.0,132.0),(-35.0,118.0),(-32.0,115.0),(-22.0,114.0),(-15.0,124.0)],
-    // New Zealand
-    &[(-36.0,175.0),(-41.0,176.0),(-46.0,168.0),(-42.0,171.0),(-37.0,174.0)],
-];
-
-fn build_continents_path(cx: f64, cy: f64, r: f64, center_lon: f64, tilt_deg: f64) -> String {
-    let deg = PI / 180.0;
-    let rot_y = -center_lon * deg;
-    let tilt_x = tilt_deg * deg;
-    let (cos_t, sin_t) = (tilt_x.cos(), tilt_x.sin());
-    let mut out = String::new();
-
-    for raw in REAL_CONTINENTS_GEO {
-        let mut sub = Vec::new();
-        for i in 0..raw.len() {
-            let (la1, lo1) = raw[i];
-            let (la2, lo2) = raw[(i + 1) % raw.len()];
-            let steps = (((la2 - la1).hypot(lo2 - lo1) / 6.0).ceil() as usize).max(1);
-            for s in 0..steps {
-                let t = s as f64 / steps as f64;
-                sub.push(((la1 + (la2 - la1) * t) * deg, (lo1 + (lo2 - lo1) * t) * deg));
-            }
-        }
-        let mut any_front = false;
-        let mut proj = Vec::with_capacity(sub.len());
-        for (lat, lon) in sub {
-            let (cl, sl) = (lat.cos(), lat.sin());
-            let x0 = cl * (lon + rot_y).sin();
-            let y0 = -sl;
-            let z0 = cl * (lon + rot_y).cos();
-            let y1 = y0 * cos_t - z0 * sin_t;
-            let z1 = y0 * sin_t + z0 * cos_t;
-            if z1 > 0.04 {
-                any_front = true;
-            }
-            if z1 >= 0.0 {
-                proj.push((cx + x0 * r, cy + y1 * r));
-            } else {
-                let len = x0.hypot(y1).max(1e-6);
-                proj.push((cx + (x0 / len) * (r * 1.04), cy + (y1 / len) * (r * 1.04)));
-            }
-        }
-        if !any_front {
-            continue;
-        }
-        let n = proj.len();
-        let mx0 = (proj[n - 1].0 + proj[0].0) * 0.5;
-        let my0 = (proj[n - 1].1 + proj[0].1) * 0.5;
-        out.push_str(&format!("M {mx0:.1} {my0:.1}"));
-        for i in 0..n {
-            let cur = proj[i];
-            let nxt = proj[(i + 1) % n];
-            let mx = (cur.0 + nxt.0) * 0.5;
-            let my = (cur.1 + nxt.0 * 0.0 + nxt.1) * 0.5;
-            out.push_str(&format!(" Q {:.1} {:.1} {:.1} {:.1}", cur.0, cur.1, mx, my));
-        }
-        out.push_str(" Z ");
-    }
-    out
-}
-
-fn orbit_pt(cx: f64, cy: f64, rx: f64, ry: f64, rot_deg: f64, ang_deg: f64) -> (f64, f64) {
-    let a = ang_deg.to_radians();
-    let r = rot_deg.to_radians();
-    let (ex, ey) = (rx * a.cos(), ry * a.sin());
-    (cx + ex * r.cos() - ey * r.sin(), cy + ex * r.sin() + ey * r.cos())
-}
-
-fn star_path(x: f64, y: f64, outer_r: f64, inner_r: f64) -> String {
-    let mut s = String::new();
-    for i in 0..8 {
-        let r = if i % 2 == 0 { outer_r } else { inner_r };
-        let a = i as f64 * PI / 4.0;
-        let cmd = if i == 0 { "M" } else { "L" };
-        s.push_str(&format!("{cmd} {:.1} {:.1} ", x + a.cos() * r, y + a.sin() * r));
-    }
-    s.push('Z');
-    s
-}
-
-/// Full-bleed transparent borderless Orbsi globe (fills ~93% x 80% of 1024x1024 canvas
-/// so taskbar & titlebar icons match standard Windows 11 visual weight and stay razor-sharp).
-fn build_orbsi_svg() -> String {
-    let cx = 492.0; // Optical center balanced with right-side 4-point star
-    let cy = 514.0;
-    let r = 408.0; // Diameter 816 / 1024 = 79.7% vertical presence!
-    let rx = 458.0;
-    let ry = 170.0;
-    let rot = -24.0;
-
-    let cont = build_continents_path(cx, cy, r, 96.0, 17.0);
-    let (sx, sy) = orbit_pt(cx, cy, rx, ry, rot, 16.0);
-    let (bx, by) = orbit_pt(cx, cy, rx, ry, rot, 164.0);
-    let star_outer = star_path(sx, sy, 88.0, 29.0);
-    let star_inner = star_path(sx, sy, 54.0, 17.0);
-    let x_left = cx - rx;
-    let x_right = cx + rx;
+/// Orbsi「日冕」图标：日全食 —— 纯黑月面遮住光源，只留一圈日冕与右上角的钻石环柔光。
+///
+/// `small = true` 生成 ≤32px 用的简化版：去掉星点，把日食整体放大并加一道清晰的亮环，
+/// 保证任务栏 / 托盘尺寸下仍能看清「黑盘 + 光环 + 亮点」。
+fn build_orbsi_svg(small: bool) -> String {
+    let stars = if small {
+        ""
+    } else {
+        r##"<g fill="#fff"><circle cx="70" cy="96" r="1.6" opacity="0.7"/><circle cx="118" cy="410" r="1.2" opacity="0.5"/><circle cx="432" cy="398" r="1.5" opacity="0.6"/><circle cx="452" cy="300" r="1" opacity="0.45"/><circle cx="92" cy="236" r="1" opacity="0.4"/><circle cx="196" cy="60" r="1.2" opacity="0.5"/><circle cx="398" cy="470" r="1" opacity="0.4"/><circle cx="60" cy="330" r="1.3" opacity="0.5"/></g>"##
+    };
+    let (zoom, crisp_ring) = if small {
+        (
+            r#"<g transform="translate(256 256) scale(1.26) translate(-256 -256)">"#,
+            r##"<circle cx="254" cy="258" r="128" fill="none" stroke="#fff" stroke-width="13"/>"##,
+        )
+    } else {
+        ("<g>", "")
+    };
+    let core = if small {
+        r##"<circle cx="346" cy="175" r="30" fill="#fff"/>"##
+    } else {
+        ""
+    };
 
     format!(
-        r##"<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+        r##"<svg width="1024" height="1024" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
   <defs>
-    <radialGradient id="oc" cx="33%" cy="27%" r="72%">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="52%" stop-color="#0284C7"/>
-      <stop offset="100%" stop-color="#0A2968"/>
-    </radialGradient>
-    <radialGradient id="sh" cx="30%" cy="24%" r="54%">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.30"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
-    </radialGradient>
-    <clipPath id="clip"><circle cx="{cx:.1}" cy="{cy:.1}" r="{r:.1}"/></clipPath>
+    <clipPath id="sq"><rect width="512" height="512" rx="120"/></clipPath>
+    <filter id="b1" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="1.2"/></filter>
+    <filter id="b3" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="3"/></filter>
+    <filter id="b10" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="10"/></filter>
+    <filter id="b18" x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="18"/></filter>
+    <radialGradient id="hBg" cx="50%" cy="50%" r="72%"><stop offset="0" stop-color="#0a1030"/><stop offset=".62" stop-color="#03040b"/><stop offset="1" stop-color="#000"/></radialGradient>
+    <radialGradient id="hDisc" cx="38%" cy="40%" r="70%"><stop offset="0" stop-color="#0e1118"/><stop offset="1" stop-color="#010102"/></radialGradient>
+    <radialGradient id="hHalo" gradientUnits="userSpaceOnUse" cx="254" cy="258" r="256"><stop offset=".45" stop-color="#6f95ff" stop-opacity=".5"/><stop offset=".62" stop-color="#3f63d8" stop-opacity=".26"/><stop offset=".82" stop-color="#2440a8" stop-opacity=".09"/><stop offset="1" stop-color="#1b2f86" stop-opacity="0"/></radialGradient>
+    <radialGradient id="hWarm"><stop offset="0" stop-color="#bcd0ff" stop-opacity=".34"/><stop offset=".5" stop-color="#7f9eff" stop-opacity=".1"/><stop offset="1" stop-color="#7f9eff" stop-opacity="0"/></radialGradient>
+    <radialGradient id="hInner" gradientUnits="userSpaceOnUse" cx="254" cy="258" r="150"><stop offset=".8" stop-color="#fff" stop-opacity=".85"/><stop offset=".9" stop-color="#e6edff" stop-opacity=".32"/><stop offset="1" stop-color="#cfdcff" stop-opacity="0"/></radialGradient>
+    <radialGradient id="hBloom"><stop offset="0" stop-color="#fff" stop-opacity=".95"/><stop offset=".18" stop-color="#f4f7ff" stop-opacity=".6"/><stop offset=".5" stop-color="#bcd0ff" stop-opacity=".16"/><stop offset="1" stop-color="#bcd0ff" stop-opacity="0"/></radialGradient>
+    <radialGradient id="hRay" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="120"><stop offset="0" stop-color="#fff"/><stop offset=".35" stop-color="#fff" stop-opacity=".75"/><stop offset="1" stop-color="#cfdcff" stop-opacity="0"/></radialGradient>
   </defs>
-  <g transform="rotate({rot:.1} {cx:.1} {cy:.1})">
-    <path d="M {x_left:.1} {cy:.1} A {rx:.1} {ry:.1} 0 0 1 {x_right:.1} {cy:.1}" stroke="#0EA5E9" stroke-width="46" stroke-linecap="round"/>
+  <rect width="512" height="512" rx="120" fill="url(#hBg)"/>
+  <g clip-path="url(#sq)">
+    {stars}
+    {zoom}
+    <circle cx="254" cy="258" r="256" fill="url(#hHalo)"/>
+    <circle cx="318" cy="200" r="210" fill="url(#hWarm)"/>
+    <ellipse cx="256" cy="256" rx="250" ry="50" transform="rotate(-33 256 256)" fill="#cfe0ff" opacity=".30" filter="url(#b18)"/>
+    <ellipse cx="256" cy="256" rx="216" ry="38" transform="rotate(52 256 256)" fill="#cfe0ff" opacity=".17" filter="url(#b18)"/>
+    <ellipse cx="256" cy="256" rx="196" ry="30" transform="rotate(8 256 256)" fill="#e8eeff" opacity=".14" filter="url(#b18)"/>
+    <circle cx="256" cy="256" r="142" fill="#fff" opacity=".4" filter="url(#b18)"/>
+    <circle cx="254" cy="258" r="150" fill="url(#hInner)"/>
+    <circle cx="257" cy="255" r="127" fill="#fff6e2" filter="url(#b3)"/>
+    {crisp_ring}
+    <circle cx="346" cy="175" r="58" fill="#dfe8ff" opacity=".55" filter="url(#b18)"/>
+    <circle cx="255.2" cy="257" r="123" fill="#fff" filter="url(#b1)"/>
+    <circle cx="252" cy="260" r="123" fill="url(#hDisc)"/>
+    <circle cx="346" cy="175" r="74" fill="url(#hBloom)"/>
+    <g transform="translate(346 175) rotate(-14)" fill="url(#hRay)" filter="url(#b3)" opacity=".7">
+      <ellipse cx="22" cy="0" rx="104" ry="5"/>
+      <ellipse cx="0" cy="-20" rx="5" ry="92"/>
+    </g>
+    <circle cx="346" cy="175" r="34" fill="#fff" opacity=".75" filter="url(#b10)"/>
+    <circle cx="346" cy="175" r="15" fill="#fff" filter="url(#b3)"/>
+    {core}
+    </g>
   </g>
-  <circle cx="{cx:.1}" cy="{cy:.1}" r="{r:.1}" fill="url(#oc)"/>
-  <g clip-path="url(#clip)">
-    <path d="{cont}" fill="#34D399"/>
-    <circle cx="{cx:.1}" cy="{cy:.1}" r="{r:.1}" fill="url(#sh)"/>
-  </g>
-  <circle cx="{cx:.1}" cy="{cy:.1}" r="{r_rim:.1}" stroke="#7DD3FC" stroke-opacity="0.35" stroke-width="10"/>
-  <g transform="rotate({rot:.1} {cx:.1} {cy:.1})">
-    <path d="M {x_left:.1} {cy:.1} A {rx:.1} {ry:.1} 0 0 0 {x_right:.1} {cy:.1}" stroke="#38BDF8" stroke-width="46" stroke-linecap="round"/>
-  </g>
-  <path d="{star_outer}" fill="#0EA5E9"/>
-  <path d="{star_inner}" fill="#FFFFFF"/>
-  <circle cx="{bx:.1}" cy="{by:.1}" r="46" fill="#22C58B"/>
 </svg>
-"##,
-        r_rim = r - 5.0
+"##
     )
 }
 
@@ -236,16 +154,19 @@ fn main() {
     let assets_dir = Path::new(r"D:\orbsi\assets");
     fs::create_dir_all(assets_dir).expect("mkdir assets");
 
-    let svg = build_orbsi_svg();
+    let svg = build_orbsi_svg(false);
     fs::write(assets_dir.join("orbsi.svg"), svg.as_bytes()).expect("write orbsi.svg");
 
     let opts = resvg::usvg::Options::default();
-    let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &opts).expect("parse svg");
+    let tree_full = resvg::usvg::Tree::from_data(svg.as_bytes(), &opts).expect("parse svg");
+    let tree_small = resvg::usvg::Tree::from_data(build_orbsi_svg(true).as_bytes(), &opts).expect("parse small svg");
+    // ≤32px 用简化放大版，其余用完整版。
+    let pick = |sz: u32| if sz <= 32 { &tree_small } else { &tree_full };
 
     // 1. Multi-resolution Windows .ico covering EVERY Windows 100%-250% DPI taskbar/titlebar size!
     let mut icon_dir = ico::IconDir::new(ico::ResourceType::Icon);
     for &sz in &[256u32, 128, 64, 48, 40, 32, 24, 20, 16] {
-        let rgba = render_rgba(&tree, sz);
+        let rgba = render_rgba(pick(sz), sz);
         let img = ico::IconImage::from_rgba_data(sz, sz, rgba);
         icon_dir.add_entry(ico::IconDirEntry::encode(&img).expect("encode ico entry"));
     }
@@ -254,17 +175,17 @@ fn main() {
 
     // 2. Exact DPI-bucketed supersampled PNGs for crisp titlebar logo (zero >1.3x GPU downscale!)
     for &sz in &[24u32, 32, 40, 48, 64, 256] {
-        let rgba = render_rgba(&tree, sz);
+        let rgba = render_rgba(pick(sz), sz);
         write_png(&assets_dir.join(format!("orbsi-{sz}.png")), sz, &rgba);
     }
 
     // 3. System tray active & dormant 32px RGBA + preview PNG
-    let rgba_32 = render_rgba(&tree, 32);
+    let rgba_32 = render_rgba(pick(32), 32);
     write_png(&assets_dir.join("orbsi-tray-on.png"), 32, &rgba_32);
     let gray_32 = to_dormant_grayscale(&rgba_32);
     write_png(&assets_dir.join("orbsi-tray-off.png"), 32, &gray_32);
     fs::write(assets_dir.join("tray-on-32.rgba"), &rgba_32).expect("write tray-on");
     fs::write(assets_dir.join("tray-off-32.rgba"), &gray_32).expect("write tray-off");
 
-    println!("Generated full-bleed supersampled Orbsi icons successfully!");
+    println!("Generated Orbsi corona icons successfully!");
 }
