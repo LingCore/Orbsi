@@ -90,6 +90,9 @@ pub struct AppSettings {
     /// Whether the playful Donate ("捐赠") button is shown in the footer (toggleable in Settings).
     #[serde(default = "default_true")]
     pub show_donate: bool,
+    /// Whether Orbsi checks 拾穗发布服务 automatically for newer releases.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     #[serde(default)]
     pub active_profile_id: Option<String>,
     #[serde(default)]
@@ -111,6 +114,7 @@ impl Default for AppSettings {
             ui_scale_percent: None,
             onboarding_done: false,
             show_donate: true,
+            auto_check_updates: true,
             active_profile_id: None,
             selected_node: None,
         }
@@ -146,34 +150,67 @@ pub struct NodeItem {
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub root: PathBuf,
+    pub is_portable: bool,
     pub profiles_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub core_dir: PathBuf,
+    pub updates_dir: PathBuf,
     pub settings_file: PathBuf,
     pub profiles_index_file: PathBuf,
+    pub update_state_file: PathBuf,
+}
+
+/// Portable mode follows Win顺's exact convention: when a `data` directory exists next to
+/// `orbsi.exe`, all settings, profiles, runtime configs and update downloads stay inside
+/// `<exe_dir>\data` instead of `%LOCALAPPDATA%\Orbsi`.
+pub fn detect_portable_data_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let candidate = dir.join("data");
+    let meta = fs::symlink_metadata(&candidate).ok()?;
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        Some(candidate)
+    } else {
+        None
+    }
 }
 
 impl AppPaths {
     pub fn default_app() -> Result<Self, String> {
+        if let Some(custom) = std::env::var_os("ORBSI_DATA_DIR").filter(|s| !s.is_empty()) {
+            return Self::from_root_with_mode(PathBuf::from(custom), false);
+        }
+        if let Some(portable_dir) = detect_portable_data_dir() {
+            return Self::from_root_with_mode(portable_dir, true);
+        }
         let base = dirs::data_local_dir()
             .ok_or_else(|| "无法定位系统 LocalAppData 目录".to_string())?;
-        Self::from_root(base.join("Orbsi"))
+        Self::from_root_with_mode(base.join("Orbsi"), false)
     }
 
     pub fn from_root(root: PathBuf) -> Result<Self, String> {
+        Self::from_root_with_mode(root, false)
+    }
+
+    pub fn from_root_with_mode(root: PathBuf, is_portable: bool) -> Result<Self, String> {
         let profiles_dir = root.join("profiles");
         let runtime_dir = root.join("runtime");
         let core_dir = root.join("core");
+        let updates_dir = root.join("Updates");
         fs::create_dir_all(&profiles_dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
         fs::create_dir_all(&runtime_dir).map_err(|e| format!("创建运行目录失败: {e}"))?;
         fs::create_dir_all(&core_dir).map_err(|e| format!("创建内核目录失败: {e}"))?;
+        fs::create_dir_all(&updates_dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
         Ok(Self {
             settings_file: root.join("settings.json"),
             profiles_index_file: profiles_dir.join("index.json"),
+            update_state_file: root.join("update-state.json"),
             root,
+            is_portable,
             profiles_dir,
             runtime_dir,
             core_dir,
+            updates_dir,
         })
     }
 

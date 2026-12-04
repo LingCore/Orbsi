@@ -8,7 +8,8 @@ description = "Orbsi proxy engine: Mihomo TUN lifecycle, subscription parser, an
 [dependencies]
 base64 = "0.22"
 dirs = "6"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"

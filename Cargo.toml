@@ -2,6 +2,7 @@
 members = [
   "crates/orbsi-core",
   "crates/orbsi-helper",
+  "crates/orbsi-updater",
   "crates/orbsi-ui",
 ]
 exclude = ["tools/gen-icons"]
@@ -18,9 +19,9 @@ repository = "https://github.com/orbsi-app/orbsi"
 incremental = true
 
 [profile.release]
-opt-level = "s"
-lto = "thin"
-codegen-units = 4
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
 strip = true
 panic = "abort"
 

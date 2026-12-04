@@ -725,13 +725,92 @@ pub fn show_fatal_error(title: &str, message: &str) {
 }
 
 #[cfg(windows)]
+pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\OrbsiSingleInstanceMutex";
+#[cfg(windows)]
+pub const QUIT_EVENT_NAME: &str = "Local\\OrbsiQuitEvent";
+
+/// Signals any running `orbsi.exe` instance to stop TUN cleanly and exit (`--quit`),
+/// then waits up to 12 s for its single-instance mutex to release. Used by Inno Setup
+/// upgrades and in-app updates so `orbsi.exe` and `mihomo.exe` never hold files locked.
+#[cfg(windows)]
+pub fn request_running_instance_quit() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+    use windows::Win32::System::Threading::{
+        CreateEventW, OpenMutexW, SetEvent, SYNCHRONIZATION_ACCESS_RIGHTS,
+    };
+
+    let mutex_w: Vec<u16> = SINGLE_INSTANCE_MUTEX_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let is_running = || unsafe {
+        match OpenMutexW(SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000), false, PCWSTR(mutex_w.as_ptr())) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(_) => GetLastError() == ERROR_ACCESS_DENIED,
+        }
+    };
+
+    if !is_running() {
+        return true;
+    }
+
+    let ev_w: Vec<u16> = QUIT_EVENT_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        if let Ok(ev) = CreateEventW(None, false, false, PCWSTR(ev_w.as_ptr())) {
+            let _ = SetEvent(ev);
+            let _ = CloseHandle(ev);
+        }
+    }
+
+    for _ in 0..120 {
+        if !is_running() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    !is_running()
+}
+
+/// Blocks on `Local\OrbsiQuitEvent` with 0% CPU until another process runs `orbsi.exe --quit`.
+#[cfg(windows)]
+pub fn wait_for_quit_event_blocking() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject, INFINITE};
+
+    let ev_w: Vec<u16> = QUIT_EVENT_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let Ok(ev) = CreateEventW(None, false, false, PCWSTR(ev_w.as_ptr())) else {
+            return false;
+        };
+        let _ = ResetEvent(ev);
+        let signaled = WaitForSingleObject(ev, INFINITE) == WAIT_OBJECT_0;
+        let _ = CloseHandle(ev);
+        signaled
+    }
+}
+
+#[cfg(windows)]
 pub fn acquire_single_instance(main_title: &str, mini_title: &str) -> Option<SingleInstanceGuard> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
-    let name: Vec<u16> = "Local\\OrbsiSingleInstanceMutex\0".encode_utf16().collect();
+    let name: Vec<u16> = SINGLE_INSTANCE_MUTEX_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     unsafe {
         let Ok(handle) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) else {
             return None;

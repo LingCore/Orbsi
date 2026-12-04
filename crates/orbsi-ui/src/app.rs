@@ -16,12 +16,19 @@ use orbsi_core::config::{
 use orbsi_core::core_binary::{locate_and_verify_core, locate_helper_exe};
 use orbsi_core::mihomo::{FetchedSubscription, ProxyEngine, TrafficSample};
 use orbsi_core::parser::{looks_like_proxy_uri_list, parse_subscription_content};
+use orbsi_core::updater::{
+    check_for_update, detect_install_kind, download_and_verify_asset, launch_prepared_update,
+    package_target_path, startup_post_update_check, CheckOutcome, InstallKind, ReleaseAsset,
+    ReleaseInfo, UpdateState, DOWNLOADS_PAGE_URL,
+};
 use orbsi_core::win_net::{
     detect_system_proxy_warning, install_helper_via_uac, is_process_elevated, query_helper_state,
     uninstall_helper_via_uac, HelperServiceState,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::assets::{
@@ -77,6 +84,13 @@ enum ConnState {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateStage {
+    Idle,
+    Downloading { received: u64, total: u64 },
+    Installing,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     WindowOpened(window::Id),
@@ -97,6 +111,7 @@ pub enum Message {
     DragMiniWindow,
     MinimizeWindow,
     CloseRequested(window::Id),
+    ForceQuit,
     GracefulExitDone,
 
     OpenPane(ActivePane),
@@ -142,11 +157,29 @@ pub enum Message {
     ToggleOverrideDns,
     ToggleIpv6,
     ToggleShowDonate,
+    ToggleAutoCheckUpdates,
     DonateHoverChanged(bool),
     DonateClicked,
     TitleToolsHoverChanged(bool),
     ToggleTitleTools,
     OpenExternalUrl(&'static str),
+    CheckForUpdates(bool),
+    UpdateCheckDone {
+        manual: bool,
+        result: Result<CheckOutcome, String>,
+    },
+    StartUpdateDownload,
+    CancelUpdateDownload,
+    UpdateProgressTick,
+    UpdateDownloadDone {
+        version: String,
+        result: Result<PathBuf, String>,
+    },
+    UpdateHandoffReady {
+        version: String,
+        package_path: PathBuf,
+    },
+    SkipAvailableUpdate,
     SetTheme(ThemeMode),
     ToggleThemeQuick,
     SetUiScale(Option<u16>),
@@ -218,6 +251,15 @@ pub struct OrbsiApp {
     donate_cache: canvas::Cache,
     title_tools_hovered: bool,
     title_tools_t: f32,
+    install_kind: InstallKind,
+    update_state: UpdateState,
+    update_checking: bool,
+    update_available: Option<(ReleaseInfo, Option<ReleaseAsset>)>,
+    update_error: Option<String>,
+    update_status_msg: Option<String>,
+    update_stage: UpdateStage,
+    update_cancel: Option<Arc<AtomicBool>>,
+    update_progress_shared: Arc<(AtomicU64, AtomicU64)>,
     tutorial_step: Option<u8>,
     tutorial_cache: canvas::Cache,
     earth_cache: canvas::Cache,
@@ -299,6 +341,12 @@ impl OrbsiApp {
         };
         let (main_id, open_main) = window::open(main_settings);
 
+        let install_kind = detect_install_kind(&paths);
+        let post_notice = startup_post_update_check(&paths, APP_VERSION);
+        let update_state = UpdateState::load(&paths);
+        let auto_updates = settings.auto_check_updates;
+        let startup_banner = post_notice.map(|n| (n.is_error, n.message));
+
         let app = Self {
             paths,
             engine,
@@ -318,7 +366,7 @@ impl OrbsiApp {
             testing_delays: false,
             importing_busy: false,
             helper_busy: false,
-            banner_msg: None,
+            banner_msg: startup_banner,
             url_draft: String::new(),
             node_query: String::new(),
             sort_by_delay: false,
@@ -347,6 +395,15 @@ impl OrbsiApp {
             donate_cache: canvas::Cache::new(),
             title_tools_hovered: false,
             title_tools_t: 0.0,
+            install_kind,
+            update_state,
+            update_checking: false,
+            update_available: None,
+            update_error: None,
+            update_status_msg: None,
+            update_stage: UpdateStage::Idle,
+            update_cancel: None,
+            update_progress_shared: Arc::new((AtomicU64::new(0), AtomicU64::new(0))),
             tutorial_step,
             tutorial_cache: canvas::Cache::new(),
             earth_cache: canvas::Cache::new(),
@@ -369,7 +426,33 @@ impl OrbsiApp {
         };
         app.sync_tray();
 
-        (app, open_main.discard())
+        let startup_task = if auto_updates {
+            let delay = if std::env::var_os("ORBSI_UPDATE_FEED").is_some() {
+                Duration::from_millis(600)
+            } else {
+                Duration::from_secs(15)
+            };
+            Task::batch([
+                open_main.discard(),
+                Task::perform(
+                    async move {
+                        tokio::time::sleep(delay).await;
+                    },
+                    |_| Message::CheckForUpdates(false),
+                ),
+            ])
+        } else {
+            open_main.discard()
+        };
+
+        (app, startup_task)
+    }
+
+    fn has_unskipped_update(&self) -> bool {
+        let Some((info, _)) = &self.update_available else {
+            return false;
+        };
+        self.update_state.skipped_version.as_deref() != Some(info.version.as_str())
     }
 
     pub fn title(&self, window_id: window::Id) -> String {
@@ -641,9 +724,27 @@ impl OrbsiApp {
             }));
         }
 
-        // Windows System Tray event stream (zero polling!)
+        // Windows System Tray & graceful `--quit` event streams (both kernel-blocked, 0% CPU!)
         #[cfg(windows)]
-        subs.push(Subscription::run(tray_event_stream));
+        {
+            subs.push(Subscription::run(tray_event_stream));
+            subs.push(Subscription::run(quit_event_stream));
+        }
+
+        // Periodic ETag-based update check when enabled (304 Not Modified costs ~200 B)
+        if self.settings.auto_check_updates {
+            subs.push(
+                iced::time::every(Duration::from_secs(30 * 60))
+                    .map(|_| Message::CheckForUpdates(false)),
+            );
+        }
+
+        // Live download progress tick ONLY while an update package is actively downloading
+        if matches!(self.update_stage, UpdateStage::Downloading { .. }) {
+            subs.push(
+                iced::time::every(Duration::from_millis(200)).map(|_| Message::UpdateProgressTick),
+            );
+        }
 
         // Display-VSync animation subscription (Windows DwmFlush kernel VSync):
         // Disabled in Mini mode and dropped at rest -> 0.0% idle CPU & 0 redundant frames!
@@ -1061,6 +1162,15 @@ impl OrbsiApp {
                         return Task::none();
                     }
                 }
+                let engine = self.engine.clone();
+                Task::perform(
+                    async move {
+                        engine.stop_tun().await;
+                    },
+                    |_| Message::GracefulExitDone,
+                )
+            }
+            Message::ForceQuit => {
                 let engine = self.engine.clone();
                 Task::perform(
                     async move {
@@ -1545,6 +1655,11 @@ impl OrbsiApp {
                 self.save_settings_quiet();
                 Task::none()
             }
+            Message::ToggleAutoCheckUpdates => {
+                self.settings.auto_check_updates = !self.settings.auto_check_updates;
+                self.save_settings_quiet();
+                Task::none()
+            }
             Message::DonateHoverChanged(hovered) => {
                 if self.donate_hovered != hovered {
                     self.donate_hovered = hovered;
@@ -1589,6 +1704,195 @@ impl OrbsiApp {
                 window_win::open_external_url(url);
                 #[cfg(not(windows))]
                 let _ = url;
+                Task::none()
+            }
+            Message::CheckForUpdates(manual) => {
+                if self.update_checking || self.update_stage != UpdateStage::Idle {
+                    return Task::none();
+                }
+                self.update_checking = true;
+                if manual {
+                    self.update_error = None;
+                    self.update_status_msg = Some("正在检查更新…".to_string());
+                }
+                let kind = self.install_kind;
+                let etag = if manual {
+                    None
+                } else {
+                    self.update_state.etag.clone()
+                };
+                Task::perform(
+                    async move { check_for_update(APP_VERSION, kind, etag.as_deref()).await },
+                    move |result| Message::UpdateCheckDone { manual, result },
+                )
+            }
+            Message::UpdateCheckDone { manual, result } => {
+                self.update_checking = false;
+                self.update_state.last_checked_secs = now_epoch_secs();
+                match result {
+                    Ok(CheckOutcome::NotModified) => {
+                        if manual {
+                            self.update_status_msg = Some(format!("已是最新版本 v{APP_VERSION}"));
+                        }
+                    }
+                    Ok(CheckOutcome::UpToDate { etag }) => {
+                        if etag.is_some() {
+                            self.update_state.etag = etag;
+                        }
+                        self.update_available = None;
+                        self.update_error = None;
+                        if manual {
+                            self.update_status_msg = Some(format!("已是最新版本 v{APP_VERSION}"));
+                        }
+                        let _ = self.update_state.save(&self.paths);
+                    }
+                    Ok(CheckOutcome::UpdateAvailable {
+                        release,
+                        asset,
+                        etag,
+                    }) => {
+                        if etag.is_some() {
+                            self.update_state.etag = etag;
+                        }
+                        if manual && self.update_state.skipped_version.as_deref() == Some(release.version.as_str()) {
+                            self.update_state.skipped_version = None;
+                        }
+                        self.update_error = None;
+                        self.update_status_msg = None;
+                        self.update_available = Some((release, asset));
+                        let _ = self.update_state.save(&self.paths);
+                    }
+                    Err(e) => {
+                        if manual {
+                            self.update_status_msg = None;
+                            self.update_error = Some(e);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::StartUpdateDownload => {
+                if self.update_stage != UpdateStage::Idle {
+                    return Task::none();
+                }
+                let Some((release, maybe_asset)) = self.update_available.clone() else {
+                    return Task::none();
+                };
+                let Some(asset) = maybe_asset else {
+                    #[cfg(windows)]
+                    window_win::open_external_url(&release.page_url);
+                    return Task::none();
+                };
+                if !self.install_kind.can_self_update() {
+                    #[cfg(windows)]
+                    window_win::open_external_url(&release.page_url);
+                    return Task::none();
+                }
+
+                let target = package_target_path(&self.paths, &release.version, self.install_kind);
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.update_cancel = Some(cancel.clone());
+                self.update_progress_shared.0.store(0, Ordering::Relaxed);
+                self.update_progress_shared
+                    .1
+                    .store(asset.size, Ordering::Relaxed);
+                self.update_stage = UpdateStage::Downloading {
+                    received: 0,
+                    total: asset.size,
+                };
+                self.update_error = None;
+                self.update_status_msg = Some("正在下载并校验更新包…".to_string());
+
+                let shared = self.update_progress_shared.clone();
+                let ver = release.version.clone();
+                Task::perform(
+                    async move {
+                        download_and_verify_asset(&asset, &target, cancel, |rec, tot| {
+                            shared.0.store(rec, Ordering::Relaxed);
+                            shared.1.store(tot, Ordering::Relaxed);
+                        })
+                        .await
+                    },
+                    move |result| Message::UpdateDownloadDone {
+                        version: ver,
+                        result,
+                    },
+                )
+            }
+            Message::CancelUpdateDownload => {
+                if let Some(flag) = &self.update_cancel {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                self.update_stage = UpdateStage::Idle;
+                self.update_cancel = None;
+                self.update_status_msg = Some("已取消下载".to_string());
+                Task::none()
+            }
+            Message::UpdateProgressTick => {
+                if matches!(self.update_stage, UpdateStage::Downloading { .. }) {
+                    let rec = self.update_progress_shared.0.load(Ordering::Relaxed);
+                    let tot = self.update_progress_shared.1.load(Ordering::Relaxed);
+                    self.update_stage = UpdateStage::Downloading {
+                        received: rec,
+                        total: tot,
+                    };
+                }
+                Task::none()
+            }
+            Message::UpdateDownloadDone { version, result } => {
+                self.update_cancel = None;
+                match result {
+                    Ok(package_path) => {
+                        self.update_stage = UpdateStage::Installing;
+                        self.update_error = None;
+                        self.update_status_msg = Some("校验通过，正在准备重启更新…".to_string());
+                        let engine = self.engine.clone();
+                        Task::perform(
+                            async move {
+                                engine.stop_tun().await;
+                                (version, package_path)
+                            },
+                            |(version, package_path)| Message::UpdateHandoffReady {
+                                version,
+                                package_path,
+                            },
+                        )
+                    }
+                    Err(e) => {
+                        self.update_stage = UpdateStage::Idle;
+                        self.update_status_msg = None;
+                        self.update_error = Some(e);
+                        Task::none()
+                    }
+                }
+            }
+            Message::UpdateHandoffReady {
+                version,
+                package_path,
+            } => {
+                match launch_prepared_update(
+                    &self.paths,
+                    self.install_kind,
+                    &version,
+                    &package_path,
+                ) {
+                    Ok(()) => iced::exit(),
+                    Err(e) => {
+                        self.update_stage = UpdateStage::Idle;
+                        self.update_status_msg = None;
+                        self.update_error = Some(e);
+                        Task::none()
+                    }
+                }
+            }
+            Message::SkipAvailableUpdate => {
+                if let Some((info, _)) = &self.update_available {
+                    self.update_state.skipped_version = Some(info.version.clone());
+                    let _ = self.update_state.save(&self.paths);
+                }
+                self.update_available = None;
+                self.update_error = None;
+                self.update_status_msg = None;
                 Task::none()
             }
             Message::SetTheme(mode) => {
@@ -2621,7 +2925,49 @@ impl OrbsiApp {
             pal.text_secondary
         };
 
-        let gear_btn = button(
+        let has_update_badge = self.has_unskipped_update();
+        let gear_icon_el: Element<'_, Message> = if has_update_badge {
+            let dot = container(Space::new().width(5.0).height(5.0)).style(move |_| {
+                container::Style {
+                    background: Some(Background::Color(pal.accent)),
+                    border: Border {
+                        radius: Radius::from(3.0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            });
+            stack![
+                container(phosphor(
+                    if gear_pane_active {
+                        PhosphorIcon::GearSixFill
+                    } else {
+                        PhosphorIcon::GearSixDuotone
+                    },
+                    15.0,
+                    eff,
+                    gear_icon_col,
+                ))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(Vertical::Center),
+                container(dot)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(Padding {
+                        top: 3.0,
+                        right: 4.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .align_x(Horizontal::Right)
+                    .align_y(Vertical::Top),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        } else {
             container(phosphor(
                 if gear_pane_active {
                     PhosphorIcon::GearSixFill
@@ -2635,8 +2981,11 @@ impl OrbsiApp {
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(iced::alignment::Horizontal::Center)
-            .align_y(Vertical::Center),
-        )
+            .align_y(Vertical::Center)
+            .into()
+        };
+
+        let gear_btn = button(gear_icon_el)
         .width(26)
         .height(24)
         .padding(0)
@@ -2712,7 +3061,7 @@ impl OrbsiApp {
             let about_pill = make_pill(
                 PhosphorIcon::InfoDuotone,
                 "关于",
-                self.pane == ActivePane::About,
+                self.pane == ActivePane::About || has_update_badge,
                 Message::OpenPane(ActivePane::About),
             );
             let inner_div = container(Space::new().width(1.0).height(12.0)).style(move |_| {
@@ -4068,6 +4417,21 @@ impl OrbsiApp {
             Message::ToggleShowDonate,
         ));
 
+        // 4c. Auto check updates toggle (Win顺-compatible 拾穗发布服务)
+        body = body.push(toggle_card(
+            if self.settings.auto_check_updates {
+                PhosphorIcon::CloudArrowDownFill
+            } else {
+                PhosphorIcon::ArrowsClockwiseDuotone
+            },
+            "自动检查更新",
+            "启动时静默检查新版本 · 校验 SHA-256 后更新",
+            self.settings.auto_check_updates,
+            pal,
+            eff,
+            Message::ToggleAutoCheckUpdates,
+        ));
+
         // 5. TUN Helper Service Card
         let helper_running = matches!(self.helper_state, HelperServiceState::Running { .. });
         let install_btn = button(
@@ -4275,6 +4639,66 @@ impl OrbsiApp {
             ..Default::default()
         });
 
+        let edition_label = self.install_kind.label_zh();
+        let check_btn_label = if self.update_checking {
+            "检查中…"
+        } else {
+            "检查更新"
+        };
+        let check_btn = button(
+            container(
+                row![
+                    phosphor(PhosphorIcon::ArrowsClockwiseDuotone, 12.0, eff, warm_accent),
+                    text(check_btn_label)
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .color(warm_accent)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(4)
+                .align_y(Vertical::Center),
+            )
+            .height(Length::Fill)
+            .align_y(Vertical::Center),
+        )
+        .height(23)
+        .padding([0, 8])
+        .style(move |_, status| {
+            let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if hot {
+                    Color {
+                        a: (warm_chip_bg.a + 0.10).min(0.42),
+                        ..warm_chip_bg
+                    }
+                } else {
+                    warm_chip_bg
+                })),
+                text_color: warm_accent,
+                border: Border {
+                    width: 1.0,
+                    color: if hot {
+                        Color {
+                            a: 0.50,
+                            ..warm_accent
+                        }
+                    } else {
+                        Color {
+                            a: 0.25,
+                            ..warm_accent
+                        }
+                    },
+                    radius: Radius::from(12.0),
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            }
+        })
+        .on_press_maybe(
+            (!self.update_checking && self.update_stage == UpdateStage::Idle)
+                .then_some(Message::CheckForUpdates(true)),
+        );
+
         let author_card = container(
             column![
                 row![
@@ -4290,7 +4714,7 @@ impl OrbsiApp {
                                 .color(warm_ink),
                             author_tag,
                             Space::new().width(Length::Fill),
-                            text(format!("v{APP_VERSION}"))
+                            text(format!("v{APP_VERSION} · {edition_label}"))
                                 .font(FONT_REGULAR)
                                 .size(12)
                                 .color(warm_muted),
@@ -4324,13 +4748,15 @@ impl OrbsiApp {
                     ),
                     make_warm_chip(
                         PhosphorIcon::ChatsCircleDuotone,
-                        "麦田 QQ 群",
+                        "QQ 群",
                         warm_ink,
                         warm_chip_bg,
                         QQ_GROUP_URL,
                     ),
+                    Space::new().width(Length::Fill),
+                    check_btn,
                 ]
-                .spacing(6)
+                .spacing(5)
                 .align_y(Vertical::Center),
             ]
             .spacing(7),
@@ -4346,6 +4772,249 @@ impl OrbsiApp {
             },
             ..Default::default()
         });
+
+        // Optional inline Update Card (visible when a newer release, progress, or status exists)
+        let update_section: Option<Element<'_, Message>> = if let Some((release, maybe_asset)) =
+            &self.update_available
+        {
+            let can_auto = self.install_kind.can_self_update() && maybe_asset.is_some();
+            let mut card_col = column![].spacing(5);
+
+            let mut head_row = row![
+                phosphor(PhosphorIcon::CloudArrowDownFill, 14.0, eff, pal.accent),
+                text(format!("发现新版本 v{}", release.version))
+                    .font(FONT_SEMIBOLD)
+                    .size(14)
+                    .color(pal.text_primary),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center);
+            if release.urgent {
+                head_row = head_row.push(
+                    container(
+                        text("重要")
+                            .font(FONT_SEMIBOLD)
+                            .size(12)
+                            .color(pal.danger),
+                    )
+                    .padding([0, 6])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(Color {
+                            a: 0.14,
+                            ..pal.danger
+                        })),
+                        border: Border {
+                            radius: Radius::from(10.0),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                );
+            }
+            if let Some(asset) = maybe_asset {
+                let mb = asset.size as f64 / 1_048_576.0;
+                head_row = head_row.push(Space::new().width(Length::Fill)).push(
+                    text(format!("{mb:.1} MB"))
+                        .font(FONT_REGULAR)
+                        .size(12)
+                        .color(pal.text_muted),
+                );
+            }
+            card_col = card_col.push(head_row);
+
+            if !release.summary.is_empty() {
+                card_col = card_col.push(
+                    text(release.summary.as_str())
+                        .font(FONT_REGULAR)
+                        .size(12)
+                        .color(pal.text_secondary)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                );
+            }
+            for item in release.highlights.iter().take(2) {
+                card_col = card_col.push(
+                    text(format!("· {item}"))
+                        .font(FONT_REGULAR)
+                        .size(12)
+                        .color(pal.text_muted)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                );
+            }
+
+            match self.update_stage {
+                UpdateStage::Downloading { received, total } => {
+                    let frac = if total > 0 {
+                        (received as f32 / total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let rec_mb = received as f64 / 1_048_576.0;
+                    let tot_mb = total as f64 / 1_048_576.0;
+                    let pct = (frac * 100.0).round() as u32;
+                    let fill_portion = ((frac * 1000.0).round() as u16).max(1);
+                    let rest_portion = 1000u16.saturating_sub(fill_portion);
+                    let bar_row = if rest_portion > 0 {
+                        row![
+                            container(Space::new().width(Length::Fill).height(4.0))
+                                .width(Length::FillPortion(fill_portion))
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(pal.accent)),
+                                    border: Border {
+                                        radius: Radius::from(2.0),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }),
+                            Space::new().width(Length::FillPortion(rest_portion)),
+                        ]
+                    } else {
+                        row![container(Space::new().width(Length::Fill).height(4.0))
+                            .width(Length::Fill)
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(pal.accent)),
+                                border: Border {
+                                    radius: Radius::from(2.0),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            })]
+                    };
+                    let progress_track = container(bar_row)
+                        .width(Length::Fill)
+                        .height(4.0)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(pal.pill_bg)),
+                            border: Border {
+                                radius: Radius::from(2.0),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        });
+                    card_col = card_col.push(progress_track).push(
+                        row![
+                            text(format!("下载中 {rec_mb:.1} / {tot_mb:.1} MB ({pct}%)"))
+                                .font(FONT_REGULAR)
+                                .size(12)
+                                .color(pal.text_secondary),
+                            Space::new().width(Length::Fill),
+                            button(
+                                text("取消")
+                                    .font(FONT_SEMIBOLD)
+                                    .size(12)
+                                    .color(pal.text_secondary),
+                            )
+                            .height(22)
+                            .padding([2, 8])
+                            .style(move |_, status| secondary_btn_style(pal, status))
+                            .on_press(Message::CancelUpdateDownload),
+                        ]
+                        .align_y(Vertical::Center),
+                    );
+                }
+                UpdateStage::Installing => {
+                    card_col = card_col.push(
+                        text(
+                            self.update_status_msg
+                                .as_deref()
+                                .unwrap_or("正在校验并启动更新…"),
+                        )
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .color(pal.accent),
+                    );
+                }
+                UpdateStage::Idle => {
+                    if let Some(err) = &self.update_error {
+                        card_col = card_col.push(
+                            text(err.as_str())
+                                .font(FONT_REGULAR)
+                                .size(12)
+                                .color(pal.danger)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                        );
+                    }
+                    let primary_label = if can_auto {
+                        if self.install_kind.is_portable() {
+                            "下载并更新"
+                        } else {
+                            "下载并安装"
+                        }
+                    } else {
+                        "前往官网下载"
+                    };
+                    let act_row = row![
+                        button(
+                            container(
+                                text(primary_label)
+                                    .font(FONT_SEMIBOLD)
+                                    .size(12)
+                                    .color(Color::WHITE),
+                            )
+                            .height(Length::Fill)
+                            .align_y(Vertical::Center),
+                        )
+                        .height(24)
+                        .padding([0, 10])
+                        .style(move |_, status| primary_btn_style(pal, status))
+                        .on_press(Message::StartUpdateDownload),
+                        button(
+                            container(
+                                text("手动下载")
+                                    .font(FONT_SEMIBOLD)
+                                    .size(12)
+                                    .color(pal.text_secondary),
+                            )
+                            .height(Length::Fill)
+                            .align_y(Vertical::Center),
+                        )
+                        .height(24)
+                        .padding([0, 8])
+                        .style(move |_, status| secondary_btn_style(pal, status))
+                        .on_press(Message::OpenExternalUrl(DOWNLOADS_PAGE_URL)),
+                        Space::new().width(Length::Fill),
+                        button(
+                            container(
+                                text("跳过")
+                                    .font(FONT_REGULAR)
+                                    .size(12)
+                                    .color(pal.text_muted),
+                            )
+                            .height(Length::Fill)
+                            .align_y(Vertical::Center),
+                        )
+                        .height(24)
+                        .padding([0, 6])
+                        .style(move |_, status| flat_icon_btn_style(pal, status, false))
+                        .on_press(Message::SkipAvailableUpdate),
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center);
+                    card_col = card_col.push(act_row);
+                }
+            }
+
+            Some(
+                container(card_col)
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(pal.surface_card)),
+                        border: Border {
+                            width: 1.0,
+                            color: pal.accent,
+                            radius: Radius::from(8.0),
+                        },
+                        ..Default::default()
+                    })
+                    .into(),
+            )
+        } else if let Some(err) = &self.update_error {
+            Some(banner_box(true, err, pal, eff, None))
+        } else if let Some(msg) = &self.update_status_msg {
+            Some(banner_box(false, msg, pal, eff, None))
+        } else {
+            None
+        };
 
         let make_work_card = |icon_handle: image::Handle,
                               name: &'static str,
@@ -4477,48 +5146,54 @@ impl OrbsiApp {
         ]
         .align_y(Vertical::Center);
 
-        let body = column![
-            author_card,
-            section_head,
-            column![
-                make_work_card(
-                    self.logo_handle.clone(),
-                    "Orbsi",
-                    "正在使用",
-                    true,
-                    "纯 TUN 虚拟网卡桌面代理工具",
-                    None,
-                ),
-                make_work_card(
-                    self.gleaning_winshun.clone(),
-                    "Win顺",
-                    "开源",
-                    false,
-                    "让 Windows 用起来更顺手",
-                    Some(WINSHUN_URL),
-                ),
-                make_work_card(
-                    self.gleaning_macshun.clone(),
-                    "Mac顺",
-                    "开源",
-                    false,
-                    "把 Windows 的顺手带到 Mac",
-                    Some(MACSHUN_URL),
-                ),
-            ]
-            .spacing(5),
-            container(
-                text("每一个作品，都是认真生活留下的痕迹")
-                    .font(FONT_REGULAR)
-                    .size(12)
-                    .color(pal.text_muted),
+        let mut body = column![author_card]
+            .spacing(6)
+            .padding([7, 12])
+            .width(Length::Fill);
+        if let Some(upd) = update_section {
+            body = body.push(upd);
+        }
+        body = body
+            .push(section_head)
+            .push(
+                column![
+                    make_work_card(
+                        self.logo_handle.clone(),
+                        "Orbsi",
+                        "正在使用",
+                        true,
+                        "纯 TUN 虚拟网卡桌面代理工具",
+                        None,
+                    ),
+                    make_work_card(
+                        self.gleaning_winshun.clone(),
+                        "Win顺",
+                        "开源",
+                        false,
+                        "让 Windows 用起来更顺手",
+                        Some(WINSHUN_URL),
+                    ),
+                    make_work_card(
+                        self.gleaning_macshun.clone(),
+                        "Mac顺",
+                        "开源",
+                        false,
+                        "把 Windows 的顺手带到 Mac",
+                        Some(MACSHUN_URL),
+                    ),
+                ]
+                .spacing(5),
             )
-            .width(Length::Fill)
-            .align_x(Horizontal::Center),
-        ]
-        .spacing(6)
-        .padding([7, 12])
-        .width(Length::Fill);
+            .push(
+                container(
+                    text("每一个作品，都是认真生活留下的痕迹")
+                        .font(FONT_REGULAR)
+                        .size(12)
+                        .color(pal.text_muted),
+                )
+                .width(Length::Fill)
+                .align_x(Horizontal::Center),
+            );
 
         column![
             header,
@@ -4899,6 +5574,25 @@ fn tray_event_stream() -> impl iced::futures::Stream<Item = Message> {
         };
         while let Some(cmd) = rx.recv().await {
             let _ = output.try_send(Message::Tray(cmd));
+        }
+    })
+}
+
+/// Kernel-blocked listener for `orbsi.exe --quit` (0% CPU until signaled by Setup/updater).
+#[cfg(windows)]
+fn quit_event_stream() -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(2, async |mut output: iced::futures::channel::mpsc::Sender<Message>| {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        std::thread::Builder::new()
+            .name("orbsi-quit-wait".to_string())
+            .spawn(move || {
+                if window_win::wait_for_quit_event_blocking() {
+                    let _ = tx.blocking_send(());
+                }
+            })
+            .ok();
+        if rx.recv().await.is_some() {
+            let _ = output.try_send(Message::ForceQuit);
         }
     })
 }

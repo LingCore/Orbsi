@@ -1,0 +1,20 @@
+[package]
+name = "orbsi-updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tiny standalone Win32 swap & rollback helper for Orbsi portable and installer updates"
+
+[[bin]]
+name = "orbsi-updater"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }

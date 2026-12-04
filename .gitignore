@@ -1,4 +1,5 @@
 /target
+/dist
 /tools/gen-icons/target
 /core/mihomo.exe
 /core/*.zip

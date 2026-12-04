@@ -3,7 +3,7 @@ name = "orbsi-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Orbsi iced.rs desktop client for SI users (pure TUN, Mihomo core, Sarasa UI SC)"
+description = "Orbsi iced.rs desktop client (pure TUN, Mihomo core, native Windows UI typography)"
 
 [[bin]]
 name = "orbsi"
@@ -15,7 +15,6 @@ iced = { version = "0.14.0", default-features = false, features = [
   "crisp",
   "web-colors",
   "advanced",
-  "advanced-shaping",
   "canvas",
   "image-without-codecs",
   "tokio",
@@ -29,7 +28,7 @@ url = "2"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
-tray-icon = { version = "0.24.1", default-features = false, features = ["serde", "gtk"] }
+tray-icon = { version = "0.24.1", default-features = false }
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
