@@ -481,15 +481,30 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                     orbit_star,
                 );
 
-                // Obsidian sphere body + warm crimson inner shading when ON/hovered
-                let body_col = lerp_color(Color::from_rgb8(24, 27, 34), Color::from_rgb8(24, 13, 14), wake);
-                frame.fill(&Path::circle(Point::new(cx, cy), r), body_col);
-                if wake > 0.02 {
-                    frame.fill(
-                        &Path::circle(Point::new(cx - r * 0.22, cy - r * 0.22), r * 0.64),
-                        with_alpha(Color::from_rgb8(255, 95, 55), 0.14 * wake),
-                    );
-                }
+                // Obsidian sphere body with smooth diagonal spherical shading (zero hard inner circle)
+                let body_hi = lerp_color(
+                    Color::from_rgb8(36, 40, 50),
+                    Color::from_rgb8(64, 28, 24),
+                    wake,
+                );
+                let body_mid = lerp_color(
+                    Color::from_rgb8(22, 25, 32),
+                    Color::from_rgb8(26, 14, 15),
+                    wake,
+                );
+                let body_lo = lerp_color(
+                    Color::from_rgb8(13, 15, 20),
+                    Color::from_rgb8(13, 8, 10),
+                    wake,
+                );
+                let dark_sphere_grad = gradient::Linear::new(
+                    Point::new(cx - r * 0.92, cy - r * 0.92),
+                    Point::new(cx + r * 0.92, cy + r * 0.92),
+                )
+                .add_stop(0.0, body_hi)
+                .add_stop(0.46, body_mid)
+                .add_stop(1.0, body_lo);
+                frame.fill(&Path::circle(Point::new(cx, cy), r), dark_sphere_grad);
 
                 // Solid 3D Vermilion-Crimson Continents
                 let land_col =
@@ -597,21 +612,26 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                     orbit_star,
                 );
 
-                // Matte Architectural Ceramic Porcelain Sphere
-                let p_rim =
-                    lerp_color(Color::from_rgb8(218, 224, 234), Color::from_rgb8(212, 228, 252), wake);
-                let p_mid =
-                    lerp_color(Color::from_rgb8(240, 243, 248), Color::from_rgb8(240, 246, 255), wake);
+                // Matte Architectural Ceramic Porcelain Sphere (smooth spherical gradient — zero hard rings)
                 let p_hi = Color::from_rgb8(255, 255, 255);
-                frame.fill(&Path::circle(Point::new(cx, cy), r), p_rim);
-                frame.fill(
-                    &Path::circle(Point::new(cx - r * 0.07, cy - r * 0.07), r * 0.90),
-                    p_mid,
+                let p_mid = lerp_color(
+                    Color::from_rgb8(239, 243, 249),
+                    Color::from_rgb8(236, 244, 255),
+                    wake,
                 );
-                frame.fill(
-                    &Path::circle(Point::new(cx - r * 0.24, cy - r * 0.24), r * 0.56),
-                    p_hi,
+                let p_rim = lerp_color(
+                    Color::from_rgb8(214, 222, 234),
+                    Color::from_rgb8(204, 222, 250),
+                    wake,
                 );
+                let light_sphere_grad = gradient::Linear::new(
+                    Point::new(cx - r * 0.92, cy - r * 0.92),
+                    Point::new(cx + r * 0.92, cy + r * 0.92),
+                )
+                .add_stop(0.0, p_hi)
+                .add_stop(0.48, p_mid)
+                .add_stop(1.0, p_rim);
+                frame.fill(&Path::circle(Point::new(cx, cy), r), light_sphere_grad);
 
                 // Minimal architectural latitude/longitude hairline drafting grid
                 let wire_col = lerp_color(Color::from_rgb8(186, 194, 208), cobalt_soft, wake);

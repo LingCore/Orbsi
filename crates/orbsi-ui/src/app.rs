@@ -28,9 +28,14 @@ use orbsi_core::win_net::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+static ACTIVE_MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+#[cfg(windows)]
+static LAST_MAIN_HMONITOR: AtomicIsize = AtomicIsize::new(0);
 
 use crate::assets::{
     gleaning_avatar_handle, gleaning_macshun_handle, gleaning_winshun_handle, FONT_REGULAR,
@@ -235,6 +240,9 @@ pub enum Message {
     ToggleIpv6,
     ToggleShowDonate,
     HideDonate,
+    CancelHideDonateDialog,
+    ConfirmHideDonate,
+    ConfirmDonateFromDialog,
     ToggleAutoCheckUpdates,
     DonateHoverChanged(bool),
     DonateClicked,
@@ -348,6 +356,7 @@ pub struct OrbsiApp {
     donate_phase: f32,
     donate_burst_t: f32,
     donate_thanks_t: f32,
+    donate_close_dialog_open: bool,
     donate_cache: canvas::Cache,
     title_tools_hovered: bool,
     title_tools_open: bool,
@@ -532,6 +541,7 @@ impl OrbsiApp {
             donate_phase: 0.0,
             donate_burst_t: 0.0,
             donate_thanks_t: 0.0,
+            donate_close_dialog_open: false,
             donate_cache: canvas::Cache::new(),
             title_tools_hovered: false,
             title_tools_open: false,
@@ -872,13 +882,29 @@ impl OrbsiApp {
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = Vec::new();
 
-        // Window lifecycle, focus & cross-monitor DPI events (tagged by window::Id)
+        // Window lifecycle, focus & cross-monitor DPI events (tagged by window::Id).
+        // `Moved` is filtered to actual monitor changes so dragging on the same monitor never
+        // triggers per-pixel `update()`/`view()` software repaints during Windows' native drag loop.
         subs.push(window::events().filter_map(|(id, ev)| match ev {
             window::Event::Opened { .. } => Some(Message::WindowOpened(id)),
             window::Event::Focused => Some(Message::WindowFocused(id, true)),
             window::Event::Unfocused => Some(Message::WindowFocused(id, false)),
             window::Event::Rescaled(_) => Some(Message::WindowRescaled(id)),
-            window::Event::Moved(_) => Some(Message::WindowMoved(id)),
+            window::Event::Moved(_) => {
+                #[cfg(windows)]
+                {
+                    let h = ACTIVE_MAIN_HWND.load(Ordering::Relaxed);
+                    if h != 0 {
+                        let cur_mon = window_win::monitor_handle_for_window(h);
+                        let prev_mon = LAST_MAIN_HMONITOR.load(Ordering::Relaxed);
+                        if cur_mon == 0 || cur_mon == prev_mon {
+                            return None;
+                        }
+                        LAST_MAIN_HMONITOR.store(cur_mon, Ordering::Relaxed);
+                    }
+                }
+                Some(Message::WindowMoved(id))
+            }
             window::Event::CloseRequested => Some(Message::CloseRequested(id)),
             _ => None,
         }));
@@ -1039,12 +1065,8 @@ impl OrbsiApp {
                 || self.donate_hover_t > 0.001
                 || self.donate_burst_t > 0.0
                 || self.donate_thanks_t > 0.0);
-        if !self.is_mini_active() {
-            if finite_ui_animating {
-                subs.push(window::frames().map(Message::AnimTick));
-            } else if continuous_animating {
-                subs.push(Subscription::run(vsync_60fps_stream));
-            }
+        if !self.is_mini_active() && (finite_ui_animating || continuous_animating) {
+            subs.push(Subscription::run(vsync_60fps_stream));
         }
 
         // Live Mihomo /traffic polling while connected
@@ -1102,6 +1124,11 @@ impl OrbsiApp {
                     }
                     if Some(id) == self.main_window_id {
                         self.main_hwnd = Some(h);
+                        ACTIVE_MAIN_HWND.store(h, Ordering::Relaxed);
+                        LAST_MAIN_HMONITOR.store(
+                            window_win::monitor_handle_for_window(h),
+                            Ordering::Relaxed,
+                        );
                         self.apply_win11_theme_frame();
                         window_win::apply_win32_window_icons(h, self.display_plan.monitor.dpi);
                         let task = self.refit_display_plan(false);
@@ -1241,6 +1268,7 @@ impl OrbsiApp {
                 self.donate_hover_t = 0.0;
                 self.donate_burst_t = 0.0;
                 self.donate_thanks_t = 0.0;
+                self.donate_close_dialog_open = false;
                 self.donate_cache.clear();
                 self.close_title_tools(true);
                 self.close_view_menu(true);
@@ -1403,6 +1431,8 @@ impl OrbsiApp {
                 Task::none()
             }
             Message::DragMainWindow => {
+                self.close_view_menu(true);
+                self.close_title_tools(true);
                 if let Some(id) = self.main_window_id {
                     window::drag(id)
                 } else {
@@ -1533,7 +1563,9 @@ impl OrbsiApp {
                 Task::none()
             }
             Message::EscapePressed => {
-                if self.view_menu_open {
+                if self.donate_close_dialog_open {
+                    self.donate_close_dialog_open = false;
+                } else if self.view_menu_open {
                     self.close_view_menu(false);
                 } else if self.title_tools_open || self.title_tools_hovered {
                     self.close_title_tools(false);
@@ -1545,6 +1577,7 @@ impl OrbsiApp {
 
             Message::OpenTutorial => {
                 self.pane = ActivePane::Nodes;
+                self.donate_close_dialog_open = false;
                 self.close_view_menu(true);
                 self.tutorial_step = Some(0);
                 self.tutorial_cache.clear();
@@ -2119,6 +2152,19 @@ impl OrbsiApp {
             }
             Message::HideDonate => {
                 if self.settings.show_donate {
+                    self.close_view_menu(true);
+                    self.close_title_tools(true);
+                    self.donate_close_dialog_open = true;
+                }
+                Task::none()
+            }
+            Message::CancelHideDonateDialog => {
+                self.donate_close_dialog_open = false;
+                Task::none()
+            }
+            Message::ConfirmHideDonate => {
+                self.donate_close_dialog_open = false;
+                if self.settings.show_donate {
                     self.settings.show_donate = false;
                     self.toggle_donate_t = 0.0;
                     self.donate_hovered = false;
@@ -2129,6 +2175,16 @@ impl OrbsiApp {
                     self.tutorial_cache.clear();
                     self.save_settings_quiet();
                 }
+                Task::none()
+            }
+            Message::ConfirmDonateFromDialog => {
+                self.donate_close_dialog_open = false;
+                self.donate_burst_t = 0.01;
+                self.donate_thanks_t = 1.0;
+                self.anim_last_tick = Instant::now();
+                self.donate_cache.clear();
+                #[cfg(windows)]
+                window_win::open_external_url(DONATE_URL);
                 Task::none()
             }
             Message::ToggleAutoCheckUpdates => {
@@ -2576,13 +2632,12 @@ impl OrbsiApp {
                     self.mode_slider_cache.clear();
                 }
 
-                // 5. Upward ViewMenu rigid-clip slide (finite linear timeline: 155ms open /
-                // 125ms close; `SlideUpClip` applies ease-out-quad + 2px-aligned steps so there
-                // is zero slow 1px tail-crawl and zero subpixel jitter at the end of opening).
+                // 5. Upward ViewMenu rigid-clip slide (60fps DWM VSync linear timeline: 190ms open /
+                // 170ms close; `SlideUpClip` applies symmetric smoothstep + 2px-aligned steps).
                 if self.view_menu_open && self.view_menu_t < 1.0 {
-                    self.view_menu_t = (self.view_menu_t + dt / 0.155).min(1.0);
+                    self.view_menu_t = (self.view_menu_t + dt / 0.19).min(1.0);
                 } else if !self.view_menu_open && self.view_menu_t > 0.0 {
-                    self.view_menu_t = (self.view_menu_t - dt / 0.125).max(0.0);
+                    self.view_menu_t = (self.view_menu_t - dt / 0.17).max(0.0);
                 }
 
                 // 6. Settings liquid toggle switch glides (~150ms)
@@ -2872,7 +2927,7 @@ impl OrbsiApp {
         let root = column![
             self.view_titlebar(window_id, pal),
             self.view_hero(pal),
-            container(body).width(Length::Fill).height(Length::Fixed(336.0)),
+            container(body).width(Length::Fill).height(Length::Fixed(328.0)),
             self.view_footer(pal),
         ]
         .width(Length::Fill)
@@ -2897,6 +2952,11 @@ impl OrbsiApp {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
+        } else if self.donate_close_dialog_open {
+            stack![base, self.view_donate_close_dialog(pal)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
         } else if self.view_menu_open || self.view_menu_t > 0.0 {
             stack![base, self.view_view_menu_overlay(pal)]
                 .width(Length::Fill)
@@ -2907,14 +2967,255 @@ impl OrbsiApp {
         }
     }
 
+    /// Warm, sincere Win顺-inspired confirmation modal shown when clicking `×` on the Donate pill.
+    /// Keeps `Shadow::default()` (2-layer crisp border) for 100% artifact-free `tiny-skia` rendering.
+    fn view_donate_close_dialog(&self, pal: OrbsiPalette) -> Element<'_, Message> {
+        let eff = self.display_plan.effective_scale();
+        let backdrop_col = if pal.is_dark {
+            Color::from_rgba(0.0, 0.0, 0.0, 0.56)
+        } else {
+            Color::from_rgba(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.34)
+        };
+        let card_bg = if pal.is_dark {
+            Color::from_rgb8(26, 30, 40)
+        } else {
+            Color::WHITE
+        };
+        let card_border = if pal.is_dark {
+            Color::from_rgb8(56, 65, 84)
+        } else {
+            Color::from_rgb8(212, 220, 234)
+        };
+        let outer_rim = if pal.is_dark {
+            Color::from_rgba(0.0, 0.0, 0.0, 0.42)
+        } else {
+            Color::from_rgba(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.10)
+        };
+        let rose_hi = if pal.is_dark {
+            Color::from_rgb8(251, 113, 133)
+        } else {
+            Color::from_rgb8(225, 29, 72)
+        };
+        let rose_btn_bg = Color::from_rgb8(225, 29, 72);
+        let rose_btn_hover = Color::from_rgb8(244, 63, 94);
+        let rose_btn_press = Color::from_rgb8(190, 18, 60);
+
+        let highlight_line = row![
+            text("不弹窗、不塞广告，只做")
+                .font(FONT_REGULAR)
+                .size(12.5)
+                .color(pal.text_secondary),
+            text("轻快")
+                .font(FONT_SEMIBOLD)
+                .size(12.5)
+                .color(rose_hi),
+            text("又")
+                .font(FONT_REGULAR)
+                .size(12.5)
+                .color(pal.text_secondary),
+            text("稳当")
+                .font(FONT_SEMIBOLD)
+                .size(12.5)
+                .color(rose_hi),
+            text("的工具。")
+                .font(FONT_REGULAR)
+                .size(12.5)
+                .color(pal.text_secondary),
+        ]
+        .spacing(0)
+        .align_y(Vertical::Center);
+
+        let header_row = row![
+            image(self.gleaning_avatar.clone())
+                .width(44)
+                .height(44)
+                .filter_method(image::FilterMethod::Linear),
+            column![
+                text("先把捐赠按钮收起来？")
+                    .font(FONT_SEMIBOLD)
+                    .size(15)
+                    .color(pal.text_primary),
+                highlight_line,
+                text("如果 Orbsi 替你省下过折腾网络的时间，欢迎请我喝杯咖啡，给下个版本续续电 ~")
+                    .font(FONT_REGULAR)
+                    .size(12)
+                    .line_height(text::LineHeight::Relative(1.45))
+                    .color(pal.text_secondary)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+        ]
+        .spacing(12)
+        .align_y(Vertical::Top);
+
+        let hint_line = container(
+            text("点「收起」，它就藏进「关于 · 拾穗计划」，底栏更清爽。")
+                .font(FONT_REGULAR)
+                .size(11.5)
+                .color(pal.text_muted),
+        )
+        .width(Length::Fill)
+        .align_x(Horizontal::Center);
+
+        let site_link = button(
+            row![
+                text("来官网坐坐")
+                    .font(FONT_REGULAR)
+                    .size(12)
+                    .color(pal.accent),
+                phosphor(PhosphorIcon::ArrowSquareOutDuotone, 12.0, eff, pal.accent),
+            ]
+            .spacing(3)
+            .align_y(Vertical::Center),
+        )
+        .padding([4, 6])
+        .style(move |_, status| {
+            let bg = match status {
+                button::Status::Hovered | button::Status::Pressed => {
+                    Some(Background::Color(pal.accent_soft))
+                }
+                _ => None,
+            };
+            button::Style {
+                background: bg,
+                text_color: pal.accent,
+                border: Border {
+                    radius: Radius::from(6.0),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            }
+        })
+        .on_press(Message::OpenExternalUrl(SITE_URL));
+
+        let donate_btn = button(
+            container(
+                row![
+                    phosphor(PhosphorIcon::HeartDuotone, 13.0, eff, Color::WHITE),
+                    text("请喝一杯")
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .line_height(text::LineHeight::Relative(1.5))
+                        .color(Color::WHITE),
+                ]
+                .spacing(5)
+                .align_y(Vertical::Center),
+            )
+            .height(Length::Fill)
+            .align_y(Vertical::Center),
+        )
+        .height(Length::Fixed(30.0))
+        .padding([0, 12])
+        .style(move |_, status| {
+            let bg = match status {
+                button::Status::Pressed => rose_btn_press,
+                button::Status::Hovered => rose_btn_hover,
+                _ => rose_btn_bg,
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: Color::WHITE,
+                border: Border {
+                    radius: Radius::from(7.0),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            }
+        })
+        .on_press(Message::ConfirmDonateFromDialog);
+
+        let confirm_hide_btn = button(
+            container(
+                text("收起")
+                    .font(FONT_SEMIBOLD)
+                    .size(12)
+                    .line_height(text::LineHeight::Relative(1.5))
+                    .color(pal.text_primary),
+            )
+            .height(Length::Fill)
+            .align_y(Vertical::Center),
+        )
+        .height(Length::Fixed(30.0))
+        .padding([0, 14])
+        .style(move |_, status| secondary_btn_style(pal, status))
+        .on_press(Message::ConfirmHideDonate);
+
+        let actions = row![
+            site_link,
+            Space::new().width(Length::Fill),
+            donate_btn,
+            confirm_hide_btn,
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center);
+
+        let inner_card = container(
+            column![header_row, hint_line, actions]
+                .spacing(12)
+                .width(Length::Fill),
+        )
+        .width(Length::Fixed(334.0))
+        .padding([14, 15])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(card_bg)),
+            border: Border {
+                width: 1.0,
+                color: card_border,
+                radius: Radius::from(11.0),
+            },
+            shadow: Shadow::default(),
+            ..Default::default()
+        });
+
+        let modal_box = mouse_area(
+            container(inner_card)
+                .padding(1)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(outer_rim)),
+                    border: Border {
+                        radius: Radius::from(12.0),
+                        ..Default::default()
+                    },
+                    shadow: Shadow::default(),
+                    ..Default::default()
+                }),
+        )
+        .on_press(Message::Noop);
+
+        let backdrop = mouse_area(
+            container(Space::new().width(Length::Fill).height(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(backdrop_col)),
+                    ..Default::default()
+                }),
+        )
+        .on_press(Message::CancelHideDonateDialog);
+
+        let centered = container(modal_box)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center);
+
+        stack![backdrop, centered]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
     /// 2-step interactive spotlight onboarding tutorial (Step 1: Import & Mode, Step 2: Click 3D Earth to connect).
     fn view_tutorial_overlay(&self, step: u8, pal: OrbsiPalette) -> Element<'_, Message> {
         let is_step2 = step >= 1;
         let cutout = if !is_step2 {
-            // Symmetric 3px halo around bottom-left Tokline ViewSwitcher (x=12..142, y=510..538)
+            // Symmetric 3px halo around bottom-left Tokline ViewSwitcher (x=10..140, y=506..534)
             Rectangle {
-                x: 9.0,
-                y: 507.0,
+                x: 7.0,
+                y: 503.0,
                 width: 136.0,
                 height: 34.0,
             }
@@ -4613,7 +4914,7 @@ impl OrbsiApp {
 
         let mut pane_col = column![mode_row, subhead]
             .width(Length::Fill)
-            .height(Length::Fixed(336.0));
+            .height(Length::Fixed(328.0));
         if let Some((is_err, msg)) = &self.banner_msg {
             pane_col = pane_col.push(
                 container(banner_box(
@@ -4886,10 +5187,10 @@ impl OrbsiApp {
                 scroll_fade_overlay(pal.window_bg, top_s, bot_s),
             ]
             .width(Length::Fill)
-            .height(Length::Fixed(300.0)),
+            .height(Length::Fixed(292.0)),
         ]
         .width(Length::Fill)
-        .height(Length::Fixed(336.0))
+        .height(Length::Fixed(328.0))
         .into()
     }
 
@@ -5279,10 +5580,10 @@ impl OrbsiApp {
                 scroll_fade_overlay(pal.window_bg, top_s, bot_s),
             ]
             .width(Length::Fill)
-            .height(Length::Fixed(300.0)),
+            .height(Length::Fixed(292.0)),
         ]
         .width(Length::Fill)
-        .height(Length::Fixed(336.0))
+        .height(Length::Fixed(328.0))
         .into()
     }
 
@@ -5821,8 +6122,9 @@ impl OrbsiApp {
 
             let badge = container(
                 text(tag)
-                    .font(FONT_SEMIBOLD)
-                    .size(12)
+                    .font(FONT_REGULAR)
+                    .size(10.5)
+                    .line_height(text::LineHeight::Relative(1.4))
                     .color(if is_current {
                         pal.accent
                     } else {
@@ -5830,7 +6132,7 @@ impl OrbsiApp {
                     })
                     .wrapping(text::Wrapping::None),
             )
-            .padding([0, 6])
+            .padding([1, 6])
             .style(move |_| container::Style {
                 background: Some(Background::Color(if is_current {
                     pal.accent_soft
@@ -6011,10 +6313,10 @@ impl OrbsiApp {
                 scroll_fade_overlay(pal.window_bg, top_s, bot_s),
             ]
             .width(Length::Fill)
-            .height(Length::Fixed(300.0)),
+            .height(Length::Fixed(292.0)),
         ]
         .width(Length::Fill)
-        .height(Length::Fixed(336.0))
+        .height(Length::Fixed(328.0))
         .into()
     }
 
@@ -6252,12 +6554,12 @@ impl OrbsiApp {
                 top: 0.0,
                 right: 0.0,
                 bottom: 0.0,
-                left: 11.0,
+                left: 9.0,
             })
             .align_x(Horizontal::Left)
             .align_y(Vertical::Bottom);
 
-        // Click-away covers ONLY the region above the 40px footer and ONLY while open, so the
+        // Click-away covers ONLY the region above the 48px footer and ONLY while open, so the
         // footer switcher stays interactive and clicks pass through immediately during close glide.
         let upper_layer: Element<'_, Message> = if self.view_menu_open {
             let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
@@ -6270,7 +6572,7 @@ impl OrbsiApp {
             anchored_menu.into()
         };
 
-        column![upper_layer, Space::new().width(Length::Fill).height(40.0)]
+        column![upper_layer, Space::new().width(Length::Fill).height(48.0)]
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -6696,7 +6998,7 @@ impl OrbsiApp {
             Space::new().width(Length::Fill),
             right_group,
         ]
-        .padding([0, 12])
+        .padding([0, 10])
         .align_y(Vertical::Center)
         .height(Length::Fill)
         .width(Length::Fill);
@@ -6705,13 +7007,13 @@ impl OrbsiApp {
             hairline(pal.footer_border),
             container(footer_row)
                 .width(Length::Fill)
-                .height(Length::Fixed(39.0))
+                .height(Length::Fixed(47.0))
                 .style(move |_| container::Style {
                     background: Some(Background::Color(pal.footer_bg)),
                     ..Default::default()
                 }),
         ]
-        .height(Length::Fixed(40.0))
+        .height(Length::Fixed(48.0))
         .into()
     }
 }

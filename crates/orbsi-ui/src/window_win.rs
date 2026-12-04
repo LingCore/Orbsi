@@ -157,6 +157,16 @@ pub fn in_move_size_loop(hwnd_raw: isize) -> bool {
     }
 }
 
+/// Returns the raw `HMONITOR` handle currently hosting `hwnd_raw` (0 if unavailable).
+#[cfg(windows)]
+pub fn monitor_handle_for_window(hwnd_raw: isize) -> isize {
+    if hwnd_raw == 0 {
+        return 0;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize }
+}
+
 #[cfg(windows)]
 pub fn window_client_physical_size(hwnd_raw: isize) -> Option<(u32, u32)> {
     let hwnd = HWND(hwnd_raw as *mut _);

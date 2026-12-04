@@ -239,9 +239,10 @@ impl<'a, Message> SlideUpClip<'a, Message> {
 
     fn visible_height(&self) -> f32 {
         let t = self.progress;
-        // Quadratic ease-out has zero slow 1px tail-crawl; snapping to even logical pixels (2px)
-        // guarantees exact integer physical pixels at 100%/150%/200%/250% DPI (zero end jitter).
-        let eased = 1.0 - (1.0 - t).powi(2);
+        // Symmetric smoothstep S-curve: silky 60fps acceleration & deceleration on BOTH open and
+        // close (no abrupt end-of-close jump, no 1px tail-crawl), snapped to even logical pixels
+        // (2px) so 100%/150%/200%/250% DPI always land on exact integer physical pixels.
+        let eased = t * t * (3.0 - 2.0 * t);
         let total = self.full_height + self.lift_gap;
         ((total * eased) * 0.5).round() * 2.0
     }
