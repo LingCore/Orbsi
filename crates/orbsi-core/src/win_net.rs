@@ -295,6 +295,30 @@ pub fn detect_system_proxy_warning() -> Option<String> {
     None
 }
 
+/// Flushes Windows' OS-level DNS client resolver cache (`DnsFlushResolverCache` in `dnsapi.dll`)
+/// in <1ms with zero subprocess spawn, preventing stale pre-TUN or post-TUN DNS records.
+#[cfg(windows)]
+pub fn flush_windows_dns_cache() {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    type DnsFlushFn = unsafe extern "system" fn() -> i32;
+    let dll = to_wide("dnsapi.dll");
+    unsafe {
+        let module = LoadLibraryW(dll.as_ptr());
+        if module.is_null() {
+            return;
+        }
+        if let Some(proc_fn) = GetProcAddress(module, b"DnsFlushResolverCache\0".as_ptr()) {
+            let flush: DnsFlushFn = std::mem::transmute(proc_fn);
+            let _ = flush();
+        }
+        FreeLibrary(module);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn flush_windows_dns_cache() {}
+
 #[cfg(windows)]
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

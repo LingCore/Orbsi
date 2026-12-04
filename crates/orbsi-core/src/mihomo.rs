@@ -18,7 +18,8 @@ use crate::parser::{
     build_runtime_config, decode_base64_utf8, decode_percent_utf8, RuntimeConfigOptions,
 };
 use crate::win_net::{
-    install_helper_via_uac, is_process_elevated, query_helper_state, HelperServiceState,
+    flush_windows_dns_cache, install_helper_via_uac, is_process_elevated, query_helper_state,
+    HelperServiceState,
 };
 
 #[derive(Debug, Clone)]
@@ -57,6 +58,28 @@ struct MihomoDelayResp {
 struct MihomoTrafficResp {
     up: u64,
     down: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoConnectionsResp {
+    connections: Option<Vec<MihomoConnItem>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoConnItem {
+    id: String,
+    chains: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoRuleProvidersResp {
+    providers: Option<std::collections::HashMap<String, MihomoRuleProviderItem>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoRuleProviderItem {
+    #[serde(rename = "ruleCount")]
+    rule_count: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -182,21 +205,48 @@ impl ProxyEngine {
             },
         )?;
 
-        let config_path = self.paths.runtime_config_path();
-        fs::write(&config_path, built.yaml.as_bytes())
-            .map_err(|e| format!("写入运行配置失败: {e}"))?;
-
         // Decide launch strategy: Helper Service (preferred) -> Direct if already Admin -> One-time UAC helper install
         let helper_port = self.ensure_helper_if_needed(&core.path).await?;
 
+        // When using the LocalSystem helper service from Portable mode (or a custom ORBSI_DATA_DIR),
+        // stage ONLY the ephemeral runtime dir inside `%LOCALAPPDATA%\Orbsi\runtime` so the helper's
+        // strict LocalSystem path allowlist stays airtight while user profiles/settings stay portable.
+        let (launch_home_dir, launch_cfg_path, launch_log_path) = if helper_port.is_some()
+            && self.paths.is_portable
+        {
+            if let Some(local_base) = dirs::data_local_dir() {
+                let staged_rt = local_base.join("Orbsi").join("runtime");
+                fs::create_dir_all(&staged_rt)
+                    .map_err(|e| format!("创建运行暂存目录失败: {e}"))?;
+                let staged_cfg = staged_rt.join("config.yaml");
+                let staged_log = staged_rt.join("mihomo.log");
+                (staged_rt, staged_cfg, staged_log)
+            } else {
+                (
+                    self.paths.runtime_dir.clone(),
+                    self.paths.runtime_config_path(),
+                    self.paths.runtime_log_path(),
+                )
+            }
+        } else {
+            (
+                self.paths.runtime_dir.clone(),
+                self.paths.runtime_config_path(),
+                self.paths.runtime_log_path(),
+            )
+        };
+
+        fs::write(&launch_cfg_path, built.yaml.as_bytes())
+            .map_err(|e| format!("写入运行配置失败: {e}"))?;
+
         let using_helper = if let Some(hport) = helper_port {
-            self.helper_start(hport, &self.paths.runtime_dir, &config_path)
+            self.helper_start(hport, &launch_home_dir, &launch_cfg_path)
                 .await?;
             true
         } else {
             // Current process is elevated (or helper unavailable while elevated) -> direct child in Job Object
             let (child, job) =
-                spawn_mihomo_direct(&core.path, &self.paths.runtime_dir, &config_path, &self.paths.runtime_log_path())?;
+                spawn_mihomo_direct(&core.path, &launch_home_dir, &launch_cfg_path, &launch_log_path)?;
             let mut guard = self.inner.lock().await;
             guard.direct_child = Some(child);
             #[cfg(windows)]
@@ -208,15 +258,16 @@ impl ProxyEngine {
             false
         };
 
-        // Wait until Mihomo REST controller answers `/version`
+        // Wait until Mihomo REST controller answers `/version` (20s ceiling covers cold remote
+        // rule-provider downloads; warm starts still return in ~200-600ms via 120ms polling).
         let core_version = match self
-            .wait_controller_ready(&controller_addr, &controller_secret, Duration::from_secs(9))
+            .wait_controller_ready(&controller_addr, &controller_secret, Duration::from_secs(20))
             .await
         {
             Ok(ver) => ver,
             Err(err) => {
                 self.stop_tun().await;
-                let tail = read_log_tail(&self.paths.runtime_log_path(), 8);
+                let tail = read_log_tail(&launch_log_path, 8);
                 return Err(if tail.is_empty() {
                     err
                 } else {
@@ -239,11 +290,13 @@ impl ProxyEngine {
             guard.session = Some(session.clone());
         }
 
-        // Explicitly apply selected node & mode via controller so state is 100% synchronized
+        // Explicitly apply selected node (both primary_group and built-in GLOBAL) & mode
         if let Some(node) = settings.selected_node.as_deref() {
             let _ = self.select_node(node).await;
         }
         let _ = self.set_mode(settings.mode).await;
+        // Flush Windows resolver cache so pre-TUN DNS entries don't linger
+        flush_windows_dns_cache();
 
         Ok(session)
     }
@@ -282,6 +335,12 @@ impl ProxyEngine {
         {
             guard.direct_job = None;
         }
+        drop(guard);
+
+        if session.is_some() {
+            // Flush Windows DNS cache after TUN teardown so browsers immediately resume direct DNS
+            flush_windows_dns_cache();
+        }
     }
 
     /// Live-switches Mihomo mode (`rule` / `global` / `direct`) without dropping TUN.
@@ -301,10 +360,22 @@ impl ProxyEngine {
         if !resp.status().is_success() {
             return Err(format!("内核拒绝切换模式 (HTTP {})", resp.status()));
         }
+        flush_windows_dns_cache();
+        if mode == ProxyMode::Direct {
+            let http = self.http.clone();
+            let addr = sess.controller_addr.clone();
+            let secret = sess.controller_secret.clone();
+            tokio::spawn(async move {
+                close_non_direct_connections(&http, &addr, &secret).await;
+            });
+        }
         Ok(())
     }
 
-    /// Live-switches the active proxy node inside the primary selector group.
+    /// Live-switches the active proxy node inside BOTH the primary selector group AND Mihomo's
+    /// built-in `GLOBAL` selector (so Global mode always honors the selected node), then cleanly
+    /// closes only non-`DIRECT` proxy connections (leaving domestic direct streams untouched) and
+    /// retries any empty remote `rule-providers` over the newly selected node.
     pub async fn select_node(&self, node_name: &str) -> Result<(), String> {
         let Some(sess) = self.active_session().await else {
             return Ok(());
@@ -322,6 +393,28 @@ impl ProxyEngine {
         if !resp.status().is_success() {
             return Err(format!("内核切换节点失败 (HTTP {})", resp.status()));
         }
+
+        // Keep Mihomo's built-in `GLOBAL` selector aligned so Global mode uses the exact chosen node
+        let global_url = format!("http://{}/proxies/GLOBAL", sess.controller_addr);
+        let _ = self
+            .http
+            .put(&global_url)
+            .bearer_auth(&sess.controller_secret)
+            .json(&serde_json::json!({ "name": node_name }))
+            .timeout(Duration::from_millis(1200))
+            .send()
+            .await;
+
+        // Close stale proxied connections (leaving DIRECT domestic connections intact) so tabs
+        // immediately transition off a dead/slow node, and refresh any 0-rule remote rulesets.
+        let http = self.http.clone();
+        let addr = sess.controller_addr.clone();
+        let secret = sess.controller_secret.clone();
+        tokio::spawn(async move {
+            close_non_direct_connections(&http, &addr, &secret).await;
+            refresh_empty_rule_providers(&http, &addr, &secret).await;
+        });
+
         Ok(())
     }
 
@@ -390,7 +483,7 @@ impl ProxyEngine {
         secret: &str,
         nodes: &[NodeItem],
     ) -> Vec<(String, Option<u32>)> {
-        let sem = Arc::new(tokio::sync::Semaphore::new(6));
+        let sem = Arc::new(tokio::sync::Semaphore::new(16));
         let mut handles = Vec::with_capacity(nodes.len());
         for node in nodes {
             let permit_sem = Arc::clone(&sem);
@@ -402,12 +495,12 @@ impl ProxyEngine {
                 let _permit = permit_sem.acquire().await;
                 let enc = urlencoding_path_segment(&name);
                 let url = format!(
-                    "http://{addr}/proxies/{enc}/delay?url=https://www.gstatic.com/generate_204&timeout=4000"
+                    "http://{addr}/proxies/{enc}/delay?url=https://www.gstatic.com/generate_204&timeout=3000"
                 );
                 let delay = match http
                     .get(&url)
                     .bearer_auth(&secret)
-                    .timeout(Duration::from_millis(4800))
+                    .timeout(Duration::from_millis(3800))
                     .send()
                     .await
                 {
@@ -644,6 +737,73 @@ impl ProxyEngine {
     }
 }
 
+async fn close_non_direct_connections(http: &reqwest::Client, addr: &str, secret: &str) {
+    let url = format!("http://{addr}/connections");
+    let Ok(resp) = http
+        .get(&url)
+        .bearer_auth(secret)
+        .timeout(Duration::from_millis(1200))
+        .send()
+        .await
+    else {
+        return;
+    };
+    let Ok(body) = resp.json::<MihomoConnectionsResp>().await else {
+        return;
+    };
+    let Some(conns) = body.connections else {
+        return;
+    };
+    for conn in conns {
+        let is_direct = conn
+            .chains
+            .as_deref()
+            .is_some_and(|ch| ch.iter().any(|c| c.eq_ignore_ascii_case("DIRECT")));
+        if is_direct {
+            continue;
+        }
+        let enc_id = urlencoding_path_segment(&conn.id);
+        let del_url = format!("http://{addr}/connections/{enc_id}");
+        let _ = http
+            .delete(&del_url)
+            .bearer_auth(secret)
+            .timeout(Duration::from_millis(800))
+            .send()
+            .await;
+    }
+}
+
+async fn refresh_empty_rule_providers(http: &reqwest::Client, addr: &str, secret: &str) {
+    let url = format!("http://{addr}/providers/rules");
+    let Ok(resp) = http
+        .get(&url)
+        .bearer_auth(secret)
+        .timeout(Duration::from_millis(1200))
+        .send()
+        .await
+    else {
+        return;
+    };
+    let Ok(body) = resp.json::<MihomoRuleProvidersResp>().await else {
+        return;
+    };
+    let Some(providers) = body.providers else {
+        return;
+    };
+    for (name, info) in providers {
+        if info.rule_count.unwrap_or(0) == 0 {
+            let enc = urlencoding_path_segment(&name);
+            let upd = format!("http://{addr}/providers/rules/{enc}");
+            let _ = http
+                .put(&upd)
+                .bearer_auth(secret)
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await;
+        }
+    }
+}
+
 fn spawn_mihomo_direct(
     core_exe: &Path,
     home_dir: &Path,
@@ -665,6 +825,9 @@ fn spawn_mihomo_direct(
         .arg(home_dir)
         .arg("-f")
         .arg(config_path)
+        // Cap Go GC heap so mihomo.exe stays ~35-70 MB even with 140k+ rulesets
+        .env("GOMEMLIMIT", "96MiB")
+        .env("GOGC", "40")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));

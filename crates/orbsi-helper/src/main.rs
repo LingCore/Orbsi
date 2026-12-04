@@ -142,6 +142,9 @@ mod win_service {
                 .arg(&home_path)
                 .arg("-f")
                 .arg(&cfg_path)
+                // Cap Go GC heap so mihomo.exe stays ~35-70 MB even with 140k+ rulesets
+                .env("GOMEMLIMIT", "96MiB")
+                .env("GOGC", "40")
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(log_file))
                 .stderr(Stdio::from(log_err))

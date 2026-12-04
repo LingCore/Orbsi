@@ -25,7 +25,7 @@ pub fn register_ui_fonts() -> Result<(), String> {
     let fonts_dir = windir.join("Fonts");
 
     let mut loaded_primary = false;
-    for file in ["msyh.ttc", "msyhbd.ttc", "seguisym.ttf"] {
+    for file in ["msyh.ttc", "msyhbd.ttc", "seguisym.ttf", "seguiemj.ttf"] {
         let path = fonts_dir.join(file);
         if path.is_file() && db.load_font_file(&path).is_ok() && file == "msyh.ttc" {
             loaded_primary = true;

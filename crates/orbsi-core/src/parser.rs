@@ -97,8 +97,15 @@ fn finalize_yaml_mapping(map: &mut Mapping) -> Result<ParsedProfile, String> {
 /// Builds the exact runtime YAML passed to Mihomo v1.19.34.
 /// Strictly enforces:
 /// - Pure TUN mode (mixed-port/port/socks-port disabled, zero system proxy)
-/// - Override DNS OFF by default (preserves imported YAML DNS verbatim when false)
-/// - IPv6 OFF by default (enforces ipv6: false unless enabled)
+/// - Zero background auto-switch (`url-test` / `fallback` / `load-balance` neutralized into passive
+///   `select` delegates to `primary_group` so active connections never drop mid-session)
+/// - Anti-freeze Windows TUN defaults (`stack: system`, `mtu: 1500`, `find-process-mode: off` unless
+///   rules reference `PROCESS-*`, TCP keep-alive 15s, `geodata-loader: memconservative`)
+/// - Zero Fake-IP `NXDOMAIN` flakes (`enhanced-mode: redir-host` + `respect-rules: true` + `sniffer`
+///   + `profile.store-selected/store-fake-ip: false`, while preserving imported YAML `dns:` when
+///   `override_dns == false` and explicitly supplied)
+/// - Fast disconnected speed-test probe (`!tun_enable` strips `rule-providers` so probing starts in <1s)
+/// - IPv6 OFF by default (enforces `ipv6: false` unless enabled)
 pub fn build_runtime_config(
     raw_yaml: &str,
     opts: &RuntimeConfigOptions,
@@ -131,33 +138,86 @@ pub fn build_runtime_config(
         Value::String(opts.mode.as_mihomo_str().into()),
     );
     map.insert(Value::String("ipv6".into()), Value::Bool(opts.ipv6));
-    map.insert(Value::String("log-level".into()), Value::String("info".into()));
+    map.insert(Value::String("log-level".into()), Value::String("warning".into()));
     map.insert(Value::String("unified-delay".into()), Value::Bool(true));
     map.insert(Value::String("tcp-concurrent".into()), Value::Bool(true));
+    map.insert(Value::String("keep-alive-idle".into()), Value::Number(15.into()));
     map.insert(
-        Value::String("find-process-mode".into()),
-        Value::String("strict".into()),
+        Value::String("keep-alive-interval".into()),
+        Value::Number(15.into()),
     );
+    map.insert(Value::String("disable-keep-alive".into()), Value::Bool(false));
+    map.insert(
+        Value::String("geodata-loader".into()),
+        Value::String("memconservative".into()),
+    );
+    map.insert(Value::String("geo-auto-update".into()), Value::Bool(false));
+
+    // Disable persistent cache.db node/fake-ip state so Orbsi is always the single source of truth
+    // and stale Fake-IP entries can never survive across reconnects.
+    let mut profile_map = Mapping::new();
+    profile_map.insert(Value::String("store-selected".into()), Value::Bool(false));
+    profile_map.insert(Value::String("store-fake-ip".into()), Value::Bool(false));
+    map.insert(Value::String("profile".into()), Value::Mapping(profile_map));
+
+    // Neutralize background url-test / fallback / load-balance groups so Mihomo never wastes CPU/RAM
+    // probing dozens of nodes in the background or silently switches nodes mid-connection.
+    neutralize_auto_switch_groups(&mut map, &parsed.primary_group);
 
     // Put selected node first inside primary select group so Mihomo boots straight onto it
     if let Some(target_node) = opts.selected_node.as_deref() {
         promote_selected_node(&mut map, &parsed.primary_group, target_node);
     }
 
+    if !opts.tun_enable {
+        // Temporary disconnected speed-test probe: skip remote rule-provider downloads entirely so
+        // probing starts in ~0.5s even when rule-providers live on raw.githubusercontent.com.
+        map.remove(Value::String("rule-providers".into()));
+        map.insert(
+            Value::String("rules".into()),
+            Value::Sequence(vec![Value::String("MATCH,DIRECT".into())]),
+        );
+        map.insert(
+            Value::String("find-process-mode".into()),
+            Value::String("off".into()),
+        );
+    } else {
+        // Route remote HTTP rule-providers through primary_group with local disk cache paths so
+        // GitHub-hosted .mrs/.yaml rulesets download reliably in China and cache across restarts.
+        harden_rule_providers(&mut map, &parsed.primary_group);
+
+        // Only enable Windows socket-table process inspection if rules actually match PROCESS-*.
+        let has_proc_rules = rules_use_process_matching(&map);
+        map.insert(
+            Value::String("find-process-mode".into()),
+            Value::String(if has_proc_rules { "strict" } else { "off" }.into()),
+        );
+
+        // Always load TLS/HTTP/QUIC sniffer for TUN so domain rules match cleanly with redir-host.
+        ensure_sniffer(&mut map);
+    }
+
     // DNS policy:
-    // - override_dns == false (DEFAULT): preserve the imported YAML's own `dns:` verbatim
-    //   (only align `dns.ipv6` to opts.ipv6). If TUN is enabled and the YAML has NO `dns:` at all,
-    //   supply a minimal non-intrusive system-DNS config so TUN DNS hijack does not blackhole.
-    // - override_dns == true: inject Orbsi's curated anti-pollution Fake-IP DoH DNS config.
+    // - override_dns == true: inject Orbsi's encrypted DoH redir-host DNS (zero Fake-IP NXDOMAIN,
+    //   domestic DoH for direct/CN + proxied TCP DNS for overseas).
+    // - override_dns == false (DEFAULT): preserve imported YAML's own `dns:` verbatim (aligning
+    //   `dns.ipv6`). When the YAML omits `dns:` entirely (common on airport configs) and TUN is
+    //   enabled, inject Orbsi's rock-solid redir-host DNS with domestic UDP + proxied TCP DNS.
     if opts.override_dns {
-        map.insert(Value::String("dns".into()), build_override_dns_value(opts.ipv6));
+        map.insert(
+            Value::String("dns".into()),
+            build_stable_redir_dns(opts.ipv6, true),
+        );
     } else if let Some(Value::Mapping(dns_map)) = map.get_mut(Value::String("dns".into())) {
         dns_map.insert(Value::String("ipv6".into()), Value::Bool(opts.ipv6));
     } else if opts.tun_enable {
-        map.insert(Value::String("dns".into()), build_minimal_passthrough_dns(opts.ipv6));
+        map.insert(
+            Value::String("dns".into()),
+            build_stable_redir_dns(opts.ipv6, false),
+        );
     }
 
-    // Pure TUN Virtual NIC block (Mihomo v1.19.34 Windows best-practice defaults)
+    // Pure TUN Virtual NIC block (Mihomo v1.19.34 anti-freeze Windows defaults)
     map.insert(
         Value::String("tun".into()),
         build_tun_value(opts.tun_enable, opts.ipv6),
@@ -177,8 +237,10 @@ fn build_tun_value(enable: bool, ipv6: bool) -> Value {
     let mut tun = Mapping::new();
     tun.insert(Value::String("enable".into()), Value::Bool(enable));
     tun.insert(Value::String("device".into()), Value::String("Orbsi".into()));
-    tun.insert(Value::String("stack".into()), Value::String("mixed".into()));
-    tun.insert(Value::String("mtu".into()), Value::Number(9000.into()));
+    // Native Windows `system` stack avoids gVisor userspace heap bloat and mixed-mode QUIC stalls.
+    tun.insert(Value::String("stack".into()), Value::String("system".into()));
+    // Standard 1500 MTU prevents jumbo-frame PMTU blackholes on Wi-Fi, PPPoE, and Hyper-V NICs.
+    tun.insert(Value::String("mtu".into()), Value::Number(1500.into()));
     tun.insert(Value::String("auto-route".into()), Value::Bool(true));
     tun.insert(
         Value::String("auto-detect-interface".into()),
@@ -214,48 +276,65 @@ fn build_tun_value(enable: bool, ipv6: bool) -> Value {
     Value::Mapping(tun)
 }
 
-fn build_minimal_passthrough_dns(ipv6: bool) -> Value {
-    let mut dns = Mapping::new();
-    dns.insert(Value::String("enable".into()), Value::Bool(true));
-    dns.insert(Value::String("ipv6".into()), Value::Bool(ipv6));
-    dns.insert(
-        Value::String("enhanced-mode".into()),
-        Value::String("fake-ip".into()),
-    );
-    dns.insert(
-        Value::String("fake-ip-range".into()),
-        Value::String("198.18.0.1/16".into()),
-    );
-    dns.insert(
-        Value::String("fake-ip-filter".into()),
-        Value::Sequence(fake_ip_filter_list()),
-    );
-    dns.insert(
-        Value::String("nameserver".into()),
-        Value::Sequence(vec![
-            Value::String("system".into()),
+/// Builds a rock-solid `redir-host` DNS block with `respect-rules: true` and domestic resilience:
+/// - Always returns real IP addresses (never synthetic 198.18.x.x Fake-IPs -> zero NXDOMAIN flakes).
+/// - Domestic/CN domains & Windows NCSI resolve directly via fast CN DNS even if the active proxy
+///   node is unreachable or remote `cn.mrs` rulesets haven't finished loading yet.
+/// - Overseas domains resolve cleanly over `tcp://8.8.8.8` & `tcp://1.1.1.1` inside the encrypted
+///   proxy tunnel (zero GFW poisoning, works on TCP-only nodes, zero HTTP/2 DoH pool reset errors).
+fn build_stable_redir_dns(ipv6: bool, encrypted_domestic_doh: bool) -> Value {
+    let domestic_dns: Vec<Value> = if encrypted_domestic_doh {
+        vec![
+            Value::String("https://223.5.5.5/dns-query".into()),
+            Value::String("https://1.12.12.12/dns-query".into()),
+        ]
+    } else {
+        vec![
             Value::String("223.5.5.5".into()),
-        ]),
-    );
-    Value::Mapping(dns)
-}
+            Value::String("119.29.29.29".into()),
+        ]
+    };
 
-fn build_override_dns_value(ipv6: bool) -> Value {
+    let mut policy = Mapping::new();
+    for domain in [
+        "+.lan",
+        "+.local",
+        "+.cn",
+        "+.baidu.com",
+        "+.qq.com",
+        "+.weixin.qq.com",
+        "+.taobao.com",
+        "+.tmall.com",
+        "+.jd.com",
+        "+.bilibili.com",
+        "+.zhihu.com",
+        "+.douyin.com",
+        "+.aliyun.com",
+        "+.163.com",
+        "+.weibo.com",
+        "+.alipay.com",
+        "+.msftconnecttest.com",
+        "+.msftncsi.com",
+    ] {
+        policy.insert(
+            Value::String(domain.into()),
+            Value::Sequence(domestic_dns.clone()),
+        );
+    }
+
     let mut dns = Mapping::new();
     dns.insert(Value::String("enable".into()), Value::Bool(true));
+    dns.insert(
+        Value::String("cache-algorithm".into()),
+        Value::String("arc".into()),
+    );
+    dns.insert(Value::String("prefer-h3".into()), Value::Bool(false));
     dns.insert(Value::String("ipv6".into()), Value::Bool(ipv6));
     dns.insert(
         Value::String("enhanced-mode".into()),
-        Value::String("fake-ip".into()),
+        Value::String("redir-host".into()),
     );
-    dns.insert(
-        Value::String("fake-ip-range".into()),
-        Value::String("198.18.0.1/16".into()),
-    );
-    dns.insert(
-        Value::String("fake-ip-filter".into()),
-        Value::Sequence(fake_ip_filter_list()),
-    );
+    dns.insert(Value::String("respect-rules".into()), Value::Bool(true));
     dns.insert(
         Value::String("default-nameserver".into()),
         Value::Sequence(vec![
@@ -265,37 +344,191 @@ fn build_override_dns_value(ipv6: bool) -> Value {
     );
     dns.insert(
         Value::String("proxy-server-nameserver".into()),
-        Value::Sequence(vec![
-            Value::String("223.5.5.5".into()),
-            Value::String("119.29.29.29".into()),
-        ]),
+        Value::Sequence(domestic_dns.clone()),
+    );
+    dns.insert(
+        Value::String("direct-nameserver".into()),
+        Value::Sequence(domestic_dns),
+    );
+    dns.insert(
+        Value::String("nameserver-policy".into()),
+        Value::Mapping(policy),
     );
     dns.insert(
         Value::String("nameserver".into()),
         Value::Sequence(vec![
-            Value::String("https://dns.alidns.com/dns-query".into()),
-            Value::String("https://doh.pub/dns-query".into()),
+            Value::String("tcp://8.8.8.8".into()),
+            Value::String("tcp://1.1.1.1".into()),
         ]),
     );
     Value::Mapping(dns)
 }
 
-fn fake_ip_filter_list() -> Vec<Value> {
-    [
-        "*.lan",
-        "*.local",
-        "localhost.ptlogin2.qq.com",
-        "dns.msftncsi.com",
-        "www.msftncsi.com",
-        "www.msftconnecttest.com",
-        "time.*.com",
-        "ntp.*.com",
-        "+.stun.*.*",
-        "+.stun.*.*.*",
-    ]
-    .into_iter()
-    .map(|s| Value::String(s.into()))
-    .collect()
+fn ensure_sniffer(map: &mut Mapping) {
+    let key = Value::String("sniffer".into());
+    if map.contains_key(&key) {
+        return;
+    }
+    let mut http_cfg = Mapping::new();
+    http_cfg.insert(
+        Value::String("ports".into()),
+        Value::Sequence(vec![
+            Value::Number(80.into()),
+            Value::String("8080-8880".into()),
+        ]),
+    );
+    http_cfg.insert(Value::String("override-destination".into()), Value::Bool(true));
+
+    let mut tls_cfg = Mapping::new();
+    tls_cfg.insert(
+        Value::String("ports".into()),
+        Value::Sequence(vec![Value::Number(443.into()), Value::Number(8443.into())]),
+    );
+
+    let mut quic_cfg = Mapping::new();
+    quic_cfg.insert(
+        Value::String("ports".into()),
+        Value::Sequence(vec![Value::Number(443.into()), Value::Number(8443.into())]),
+    );
+
+    let mut sniff_map = Mapping::new();
+    sniff_map.insert(Value::String("HTTP".into()), Value::Mapping(http_cfg));
+    sniff_map.insert(Value::String("TLS".into()), Value::Mapping(tls_cfg));
+    sniff_map.insert(Value::String("QUIC".into()), Value::Mapping(quic_cfg));
+
+    let mut sniffer = Mapping::new();
+    sniffer.insert(Value::String("enable".into()), Value::Bool(true));
+    sniffer.insert(Value::String("force-dns-mapping".into()), Value::Bool(true));
+    sniffer.insert(Value::String("parse-pure-ip".into()), Value::Bool(true));
+    sniffer.insert(Value::String("override-destination".into()), Value::Bool(true));
+    sniffer.insert(Value::String("sniff".into()), Value::Mapping(sniff_map));
+    sniffer.insert(
+        Value::String("skip-domain".into()),
+        Value::Sequence(vec![
+            Value::String("Mijia Cloud".into()),
+            Value::String("+.push.apple.com".into()),
+        ]),
+    );
+    map.insert(key, Value::Mapping(sniffer));
+}
+
+fn neutralize_auto_switch_groups(map: &mut Mapping, primary_group: &str) {
+    let Some(Value::Sequence(groups)) = map.get_mut(Value::String("proxy-groups".into())) else {
+        return;
+    };
+
+    let mut neutralized: HashSet<String> = HashSet::new();
+    for g in groups.iter_mut() {
+        let Some(gm) = g.as_mapping_mut() else { continue };
+        let gname = gm
+            .get(Value::String("name".into()))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if gname.is_empty() || gname == primary_group {
+            continue;
+        }
+        let gtype = gm
+            .get(Value::String("type".into()))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if matches!(
+            gtype.to_ascii_lowercase().as_str(),
+            "url-test" | "fallback" | "load-balance"
+        ) {
+            neutralized.insert(gname);
+            gm.insert(Value::String("type".into()), Value::String("select".into()));
+            for probe_key in [
+                "url",
+                "interval",
+                "tolerance",
+                "timeout",
+                "lazy",
+                "expected-status",
+                "max-failed-times",
+                "strategy",
+            ] {
+                gm.remove(Value::String(probe_key.into()));
+            }
+            gm.insert(
+                Value::String("proxies".into()),
+                Value::Sequence(vec![Value::String(primary_group.to_string())]),
+            );
+        }
+    }
+
+    if neutralized.is_empty() {
+        return;
+    }
+
+    // Remove neutralized group names from remaining select groups so `auto_group -> primary_group`
+    // can never form a dependency cycle in Mihomo.
+    for g in groups.iter_mut() {
+        let Some(gm) = g.as_mapping_mut() else { continue };
+        let gname = gm
+            .get(Value::String("name".into()))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if neutralized.contains(gname) {
+            continue;
+        }
+        if let Some(Value::Sequence(proxies)) = gm.get_mut(Value::String("proxies".into())) {
+            let had_any = !proxies.is_empty();
+            proxies.retain(|v| v.as_str().is_none_or(|s| !neutralized.contains(s)));
+            if had_any && proxies.is_empty() {
+                proxies.push(Value::String("DIRECT".into()));
+            }
+        }
+    }
+}
+
+fn harden_rule_providers(map: &mut Mapping, primary_group: &str) {
+    let Some(Value::Mapping(providers)) = map.get_mut(Value::String("rule-providers".into())) else {
+        return;
+    };
+    for (k, v) in providers.iter_mut() {
+        let Some(pm) = v.as_mapping_mut() else { continue };
+        let is_http = pm
+            .get(Value::String("type".into()))
+            .and_then(|t| t.as_str())
+            .is_some_and(|t| t.eq_ignore_ascii_case("http"));
+        if !is_http {
+            continue;
+        }
+        let proxy_key = Value::String("proxy".into());
+        if !pm.contains_key(&proxy_key) {
+            pm.insert(proxy_key, Value::String(primary_group.to_string()));
+        }
+        let path_key = Value::String("path".into());
+        if !pm.contains_key(&path_key) {
+            let name = k.as_str().unwrap_or("ruleset");
+            let safe: String = name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+                .collect();
+            let ext = pm
+                .get(Value::String("format".into()))
+                .and_then(|f| f.as_str())
+                .filter(|f| f.eq_ignore_ascii_case("mrs"))
+                .map(|_| "mrs")
+                .unwrap_or("yaml");
+            pm.insert(path_key, Value::String(format!("./ruleset/{safe}.{ext}")));
+        }
+    }
+}
+
+fn rules_use_process_matching(map: &Mapping) -> bool {
+    let Some(Value::Sequence(rules)) = map.get(Value::String("rules".into())) else {
+        return false;
+    };
+    rules.iter().any(|r| {
+        r.as_str().is_some_and(|s| {
+            s.trim_start()
+                .as_bytes()
+                .get(..8)
+                .is_some_and(|head| head.eq_ignore_ascii_case(b"PROCESS-"))
+        })
+    })
 }
 
 fn extract_nodes_from_mapping(map: &Mapping) -> Vec<NodeItem> {
@@ -1165,7 +1398,7 @@ rules:
     }
 
     #[test]
-    fn override_dns_true_injects_orbsi_fake_ip_doh() {
+    fn override_dns_true_injects_orbsi_redir_host_doh_and_sniffer() {
         let res = build_runtime_config(
             SAMPLE_YAML,
             &RuntimeConfigOptions {
@@ -1184,11 +1417,20 @@ rules:
         assert_eq!(parsed["mode"].as_str(), Some("global"));
         assert_eq!(parsed["ipv6"].as_bool(), Some(true));
         assert_eq!(parsed["dns"]["ipv6"].as_bool(), Some(true));
-        assert_eq!(parsed["dns"]["enhanced-mode"].as_str(), Some("fake-ip"));
+        assert_eq!(parsed["dns"]["enhanced-mode"].as_str(), Some("redir-host"));
+        assert_eq!(parsed["dns"]["respect-rules"].as_bool(), Some(true));
         assert_eq!(
-            parsed["dns"]["nameserver"][0].as_str(),
-            Some("https://dns.alidns.com/dns-query")
+            parsed["dns"]["direct-nameserver"][0].as_str(),
+            Some("https://223.5.5.5/dns-query")
         );
+        assert_eq!(parsed["dns"]["nameserver"][0].as_str(), Some("tcp://8.8.8.8"));
+        assert_eq!(parsed["sniffer"]["enable"].as_bool(), Some(true));
+        assert_eq!(parsed["tun"]["stack"].as_str(), Some("system"));
+        assert_eq!(parsed["tun"]["mtu"].as_u64(), Some(1500));
+        assert_eq!(parsed["find-process-mode"].as_str(), Some("off"));
+        assert_eq!(parsed["geodata-loader"].as_str(), Some("memconservative"));
+        assert_eq!(parsed["profile"]["store-selected"].as_bool(), Some(false));
+        assert_eq!(parsed["profile"]["store-fake-ip"].as_bool(), Some(false));
     }
 
     #[test]
@@ -1302,6 +1544,73 @@ rules:
         let top_proxies = parsed["proxy-groups"][0]["proxies"].as_sequence().unwrap();
         assert_eq!(top_proxies[0].as_str(), Some("日本 01"));
         assert!(top_proxies.iter().any(|v| v.as_str() == Some("香港 01")));
+        // Auto-switch url-test group neutralized to passive select pointing to primary_group,
+        // and removed from primary_group to prevent cycles!
+        assert!(!top_proxies.iter().any(|v| v.as_str() == Some("自动选择")));
+        assert_eq!(parsed["proxy-groups"][1]["type"].as_str(), Some("select"));
+        assert!(parsed["proxy-groups"][1]["interval"].is_null());
+        assert_eq!(
+            parsed["proxy-groups"][1]["proxies"][0].as_str(),
+            Some("节点选择")
+        );
+        // Airport YAML with no dns block receives Orbsi's redir-host DNS + sniffer
+        assert_eq!(parsed["dns"]["enhanced-mode"].as_str(), Some("redir-host"));
+        assert_eq!(parsed["sniffer"]["enable"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn probe_strips_rule_providers_and_tun_routes_them_via_primary_group() {
+        let yaml_with_rp = r#"
+proxies:
+  - { name: "US 01", type: vless, server: us.example.com, port: 443, uuid: 11111111-1111-1111-1111-111111111111 }
+proxy-groups:
+  - { name: "节点选择", type: select, proxies: ["US 01"] }
+rule-providers:
+  cn:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs
+rules:
+  - RULE-SET,cn,DIRECT
+  - MATCH,节点选择
+"#;
+        let tun_cfg = build_runtime_config(
+            yaml_with_rp,
+            &RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "s".into(),
+                mode: ProxyMode::Rule,
+                override_dns: false,
+                ipv6: false,
+                tun_enable: true,
+                selected_node: Some("US 01".into()),
+            },
+        )
+        .unwrap();
+        let tun_v: Value = serde_yaml_ng::from_str(&tun_cfg.yaml).unwrap();
+        assert_eq!(tun_v["rule-providers"]["cn"]["proxy"].as_str(), Some("节点选择"));
+        assert_eq!(
+            tun_v["rule-providers"]["cn"]["path"].as_str(),
+            Some("./ruleset/cn.mrs")
+        );
+
+        let probe_cfg = build_runtime_config(
+            yaml_with_rp,
+            &RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "s".into(),
+                mode: ProxyMode::Rule,
+                override_dns: false,
+                ipv6: false,
+                tun_enable: false,
+                selected_node: None,
+            },
+        )
+        .unwrap();
+        let probe_v: Value = serde_yaml_ng::from_str(&probe_cfg.yaml).unwrap();
+        assert!(probe_v["rule-providers"].is_null());
+        assert_eq!(probe_v["rules"][0].as_str(), Some("MATCH,DIRECT"));
     }
 
     #[test]

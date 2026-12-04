@@ -1547,7 +1547,16 @@ impl OrbsiApp {
                 let len = self.nodes.len() as i32;
                 let next_idx = ((cur as i32 + delta).rem_euclid(len)) as usize;
                 let next_name = self.nodes[next_idx].name.clone();
-                self.update(Message::SelectNode(next_name))
+                let target_y = ((next_idx as f32) * 44.0 - 88.0).max(0.0);
+                let scroll_task = iced::widget::operation::scroll_to(
+                    iced::widget::Id::new("orbsi-node-list"),
+                    scrollable::AbsoluteOffset {
+                        x: Some(0.0),
+                        y: Some(target_y),
+                    },
+                );
+                let select_task = self.update(Message::SelectNode(next_name));
+                Task::batch([select_task, scroll_task])
             }
             Message::SelectNode(name) => {
                 self.settings.selected_node = Some(name.clone());
@@ -1594,6 +1603,20 @@ impl OrbsiApp {
                         node.delay_ms = delay;
                         node.delay_failed = delay.is_none();
                     }
+                }
+                let total = self.nodes.len();
+                let alive = self.nodes.iter().filter(|n| n.delay_ms.is_some()).count();
+                let current_dead = self
+                    .active_node()
+                    .is_some_and(|n| n.delay_ms.is_none() && n.delay_failed);
+                if alive > 0 && current_dead {
+                    // Never auto-switch silently; alert the user clearly so they choose manually.
+                    self.banner_msg = Some((
+                        true,
+                        format!("测速完成：{alive}/{total} 可用 · 当前节点超时，请点选下方绿色节点"),
+                    ));
+                } else if alive == 0 && total > 0 {
+                    self.banner_msg = Some((true, "测速完成：所有节点均超时，请检查网络或更新订阅".to_string()));
                 }
                 Task::none()
             }
@@ -3481,7 +3504,7 @@ impl OrbsiApp {
         let active_node = self.active_node();
 
         let node_title = active_node
-            .map(|n| truncate_visual(&n.name, 20))
+            .map(|n| truncate_visual(&n.name, 23))
             .unwrap_or_else(|| "尚未导入订阅配置".to_string());
         let proto = active_node
             .map(|n| n.protocol.as_str())
@@ -4142,7 +4165,7 @@ impl OrbsiApp {
                         geo_badge,
                         Space::new().width(8),
                         container(
-                            text(truncate_visual(&node.name, 20))
+                            text(truncate_visual(&node.name, 26))
                                 .font(if active { FONT_SEMIBOLD } else { FONT_REGULAR })
                                 .size(14)
                                 .color(if active {
@@ -4186,6 +4209,7 @@ impl OrbsiApp {
 
                 list_stack = list_stack.push(
                     scrollable(rows_col)
+                        .id(iced::widget::Id::new("orbsi-node-list"))
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .direction(thin_v_scroll())
@@ -4513,7 +4537,7 @@ impl OrbsiApp {
                 PhosphorIcon::ShieldCheckDuotone
             },
             "覆写 DNS",
-            "默认关 · 开启注入 DoH 防污染",
+            "默认关 · 开启加密 DoH（默认已防 Fake-IP 抽风）",
             self.settings.override_dns,
             pal,
             eff,
