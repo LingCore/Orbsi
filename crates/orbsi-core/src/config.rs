@@ -89,12 +89,12 @@ pub struct AppSettings {
     /// None means Auto (follows Windows DPI × Windows TextScaleFactor, clamped to monitor work area).
     #[serde(default)]
     pub ui_scale_percent: Option<u16>,
+    /// Whether the user has explicitly accepted the non-commercial disclaimer on first launch.
+    #[serde(default)]
+    pub disclaimer_accepted: bool,
     /// Whether the 2-step onboarding tutorial has been completed or skipped.
     #[serde(default)]
     pub onboarding_done: bool,
-    /// Whether the playful Donate ("捐赠") button is shown in the footer (toggleable in Settings).
-    #[serde(default = "default_true")]
-    pub show_donate: bool,
     /// Whether Orbsi checks 拾穗发布服务 automatically for newer releases.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
@@ -118,8 +118,8 @@ impl Default for AppSettings {
             theme: ThemeMode::Light,
             mini_style: MiniStyle::Compact,
             ui_scale_percent: None,
+            disclaimer_accepted: false,
             onboarding_done: false,
-            show_donate: true,
             auto_check_updates: true,
             active_profile_id: None,
             selected_node: None,

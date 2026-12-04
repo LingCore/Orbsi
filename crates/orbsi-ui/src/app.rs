@@ -43,7 +43,7 @@ use crate::assets::{
 };
 use crate::file_dialog::pick_local_yaml_file;
 use crate::globe::{
-    DonateCharmCanvas, DonutCanvas, EarthSwitchCanvas, GlowingDotCanvas, MiniWaveCanvas,
+    DonutCanvas, EarthSwitchCanvas, GlowingDotCanvas, MiniWaveCanvas,
     ModeSliderCanvas, OrbsiLogoCanvas, SparklineCanvas, TutorialSpotlightCanvas, WorldMapCanvas,
 };
 use crate::icons::{phosphor, PhosphorIcon};
@@ -70,7 +70,6 @@ use crate::window_win;
 pub const MAIN_WINDOW_TITLE: &str = "Orbsi";
 pub const MINI_WINDOW_TITLE: &str = "Orbsi · 网速";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const DONATE_URL: &str = "https://afdian.com/a/lingcore";
 const SITE_URL: &str = "https://lcstp.com";
 const WINSHUN_URL: &str = "https://github.com/LingCore/WinShun";
 const MACSHUN_URL: &str = "https://github.com/LingCore/MacShun";
@@ -241,14 +240,11 @@ pub enum Message {
     ResetGlobalRulesFile,
     ToggleOverrideDns,
     ToggleIpv6,
-    ToggleShowDonate,
-    HideDonate,
-    CancelHideDonateDialog,
-    ConfirmHideDonate,
-    ConfirmDonateFromDialog,
+    AcceptDisclaimer,
+    DeclineDisclaimer,
+    OpenDisclaimerPreview,
+    CloseDisclaimerPreview,
     ToggleAutoCheckUpdates,
-    DonateHoverChanged(bool),
-    DonateClicked,
     TitleToolsHoverChanged(bool),
     TitleToolsHoverGraceTick(u64),
     ToggleTitleTools,
@@ -326,7 +322,6 @@ pub struct OrbsiApp {
     toggle_rules_t: f32,
     toggle_dns_t: f32,
     toggle_ipv6_t: f32,
-    toggle_donate_t: f32,
     toggle_auto_update_t: f32,
     testing_delays: bool,
     importing_busy: bool,
@@ -355,13 +350,7 @@ pub struct OrbsiApp {
     anim_last_tick: Instant,
     earth_hovered: bool,
     earth_hover_t: f32,
-    donate_hovered: bool,
-    donate_hover_t: f32,
-    donate_phase: f32,
-    donate_burst_t: f32,
-    donate_thanks_t: f32,
-    donate_close_dialog_open: bool,
-    donate_cache: canvas::Cache,
+    disclaimer_preview_open: bool,
     title_tools_hovered: bool,
     title_tools_open: bool,
     title_tools_hover_gen: u64,
@@ -439,10 +428,10 @@ impl OrbsiApp {
             history.push_back(0);
         }
 
-        let tutorial_step = if settings.onboarding_done {
-            None
-        } else {
+        let tutorial_step = if settings.disclaimer_accepted && !settings.onboarding_done {
             Some(0)
+        } else {
+            None
         };
 
         let main_settings = window::Settings {
@@ -484,7 +473,6 @@ impl OrbsiApp {
         let init_rules_t = if settings.use_global_rules { 1.0 } else { 0.0 };
         let init_dns_t = if settings.override_dns { 1.0 } else { 0.0 };
         let init_ipv6_t = if settings.ipv6 { 1.0 } else { 0.0 };
-        let init_donate_t = if settings.show_donate { 1.0 } else { 0.0 };
         let init_auto_update_t = if settings.auto_check_updates { 1.0 } else { 0.0 };
 
         let cached_user_counts = update_state.cached_user_counts.clone();
@@ -522,7 +510,6 @@ impl OrbsiApp {
             toggle_rules_t: init_rules_t,
             toggle_dns_t: init_dns_t,
             toggle_ipv6_t: init_ipv6_t,
-            toggle_donate_t: init_donate_t,
             toggle_auto_update_t: init_auto_update_t,
             testing_delays: false,
             importing_busy: false,
@@ -548,13 +535,7 @@ impl OrbsiApp {
             anim_last_tick: Instant::now(),
             earth_hovered: false,
             earth_hover_t: 0.0,
-            donate_hovered: false,
-            donate_hover_t: 0.0,
-            donate_phase: 0.0,
-            donate_burst_t: 0.0,
-            donate_thanks_t: 0.0,
-            donate_close_dialog_open: false,
-            donate_cache: canvas::Cache::new(),
+            disclaimer_preview_open: false,
             title_tools_hovered: false,
             title_tools_open: false,
             title_tools_hover_gen: 0,
@@ -812,7 +793,6 @@ impl OrbsiApp {
         self.logo_cache.clear();
         self.mode_slider_cache.clear();
         self.earth_cache.clear();
-        self.donate_cache.clear();
         self.world_map_cache.clear();
         self.sparkline_cache.clear();
         self.donut_cache.clear();
@@ -1072,7 +1052,6 @@ impl OrbsiApp {
         let rules_target = if self.settings.use_global_rules { 1.0_f32 } else { 0.0_f32 };
         let dns_target = if self.settings.override_dns { 1.0_f32 } else { 0.0_f32 };
         let ipv6_target = if self.settings.ipv6 { 1.0_f32 } else { 0.0_f32 };
-        let donate_target = if self.settings.show_donate { 1.0_f32 } else { 0.0_f32 };
         let auto_upd_target = if self.settings.auto_check_updates {
             1.0_f32
         } else {
@@ -1087,18 +1066,13 @@ impl OrbsiApp {
             || (rules_target - self.toggle_rules_t).abs() > 0.0
             || (dns_target - self.toggle_dns_t).abs() > 0.0
             || (ipv6_target - self.toggle_ipv6_t).abs() > 0.0
-            || (donate_target - self.toggle_donate_t).abs() > 0.0
             || (auto_upd_target - self.toggle_auto_update_t).abs() > 0.0;
         let continuous_animating = self.window_focused
             && (self.is_connected()
                 || self.is_connecting()
                 || self.earth_hovered
                 || self.earth_hover_t > 0.001
-                || self.tutorial_step == Some(1)
-                || self.donate_hovered
-                || self.donate_hover_t > 0.001
-                || self.donate_burst_t > 0.0
-                || self.donate_thanks_t > 0.0);
+                || self.tutorial_step == Some(1));
         if !self.is_mini_active() && (finite_ui_animating || continuous_animating) {
             subs.push(Subscription::run(vsync_60fps_stream));
         }
@@ -1187,13 +1161,6 @@ impl OrbsiApp {
                         if self.earth_hover_t > 0.0 {
                             self.earth_hover_t = 0.0;
                             self.earth_cache.clear();
-                        }
-                        self.donate_hovered = false;
-                        if self.donate_hover_t > 0.0 || self.donate_burst_t > 0.0 {
-                            self.donate_hover_t = 0.0;
-                            self.donate_burst_t = 0.0;
-                            self.donate_thanks_t = 0.0;
-                            self.donate_cache.clear();
                         }
                         self.close_title_tools(true);
                         self.close_view_menu(true);
@@ -1298,12 +1265,7 @@ impl OrbsiApp {
                 self.earth_hovered = false;
                 self.earth_hover_t = 0.0;
                 self.earth_cache.clear();
-                self.donate_hovered = false;
-                self.donate_hover_t = 0.0;
-                self.donate_burst_t = 0.0;
-                self.donate_thanks_t = 0.0;
-                self.donate_close_dialog_open = false;
-                self.donate_cache.clear();
+                self.disclaimer_preview_open = false;
                 self.close_title_tools(true);
                 self.close_view_menu(true);
                 self.view_switcher_hovered = false;
@@ -1593,8 +1555,10 @@ impl OrbsiApp {
                 Task::none()
             }
             Message::EscapePressed => {
-                if self.donate_close_dialog_open {
-                    self.donate_close_dialog_open = false;
+                if !self.settings.disclaimer_accepted {
+                    // First-launch disclaimer cannot be dismissed via Escape.
+                } else if self.disclaimer_preview_open {
+                    self.disclaimer_preview_open = false;
                 } else if self.view_menu_open {
                     self.close_view_menu(false);
                 } else if self.title_tools_open || self.title_tools_hovered {
@@ -1607,7 +1571,7 @@ impl OrbsiApp {
 
             Message::OpenTutorial => {
                 self.pane = ActivePane::Nodes;
-                self.donate_close_dialog_open = false;
+                self.disclaimer_preview_open = false;
                 self.close_view_menu(true);
                 self.tutorial_step = Some(0);
                 self.tutorial_cache.clear();
@@ -2182,78 +2146,31 @@ impl OrbsiApp {
                 }
                 Task::none()
             }
-            Message::ToggleShowDonate => {
-                self.settings.show_donate = !self.settings.show_donate;
-                self.anim_last_tick = Instant::now();
-                if !self.settings.show_donate {
-                    self.donate_hovered = false;
-                    self.donate_hover_t = 0.0;
-                    self.donate_burst_t = 0.0;
-                    self.donate_thanks_t = 0.0;
-                    self.donate_cache.clear();
+            Message::AcceptDisclaimer => {
+                self.settings.disclaimer_accepted = true;
+                self.disclaimer_preview_open = false;
+                if !self.settings.onboarding_done && self.tutorial_step.is_none() {
+                    self.tutorial_step = Some(0);
+                    self.tutorial_cache.clear();
                 }
-                self.tutorial_cache.clear();
                 self.save_settings_quiet();
                 Task::none()
             }
-            Message::HideDonate => {
-                if self.settings.show_donate {
-                    self.close_view_menu(true);
-                    self.close_title_tools(true);
-                    self.donate_close_dialog_open = true;
-                }
+            Message::DeclineDisclaimer => self.update(Message::ForceQuit),
+            Message::OpenDisclaimerPreview => {
+                self.close_view_menu(true);
+                self.close_title_tools(true);
+                self.disclaimer_preview_open = true;
                 Task::none()
             }
-            Message::CancelHideDonateDialog => {
-                self.donate_close_dialog_open = false;
-                Task::none()
-            }
-            Message::ConfirmHideDonate => {
-                self.donate_close_dialog_open = false;
-                if self.settings.show_donate {
-                    self.settings.show_donate = false;
-                    self.toggle_donate_t = 0.0;
-                    self.donate_hovered = false;
-                    self.donate_hover_t = 0.0;
-                    self.donate_burst_t = 0.0;
-                    self.donate_thanks_t = 0.0;
-                    self.donate_cache.clear();
-                    self.tutorial_cache.clear();
-                    self.save_settings_quiet();
-                }
-                Task::none()
-            }
-            Message::ConfirmDonateFromDialog => {
-                self.donate_close_dialog_open = false;
-                self.donate_burst_t = 0.01;
-                self.donate_thanks_t = 1.0;
-                self.anim_last_tick = Instant::now();
-                self.donate_cache.clear();
-                #[cfg(windows)]
-                window_win::open_external_url(DONATE_URL);
+            Message::CloseDisclaimerPreview => {
+                self.disclaimer_preview_open = false;
                 Task::none()
             }
             Message::ToggleAutoCheckUpdates => {
                 self.settings.auto_check_updates = !self.settings.auto_check_updates;
                 self.anim_last_tick = Instant::now();
                 self.save_settings_quiet();
-                Task::none()
-            }
-            Message::DonateHoverChanged(hovered) => {
-                if self.donate_hovered != hovered {
-                    self.donate_hovered = hovered;
-                    self.anim_last_tick = Instant::now();
-                    self.donate_cache.clear();
-                }
-                Task::none()
-            }
-            Message::DonateClicked => {
-                self.donate_burst_t = 0.01;
-                self.donate_thanks_t = 1.0;
-                self.anim_last_tick = Instant::now();
-                self.donate_cache.clear();
-                #[cfg(windows)]
-                window_win::open_external_url(DONATE_URL);
                 Task::none()
             }
             Message::TitleToolsHoverChanged(hovered) => {
@@ -2638,31 +2555,6 @@ impl OrbsiApp {
                     self.earth_cache.clear();
                 }
 
-                // 2. Cute interactive Donate charm animation (hover bounce + one-shot click burst)
-                let donate_active = self.donate_hovered
-                    || self.donate_hover_t > 0.0
-                    || self.donate_burst_t > 0.0
-                    || self.donate_thanks_t > 0.0;
-                if donate_active {
-                    if self.donate_hovered {
-                        self.donate_hover_t = (self.donate_hover_t + dt * 5.2).min(1.0);
-                        self.donate_phase = (self.donate_phase + dt * 1.45) % 1000.0;
-                    } else if self.donate_hover_t > 0.0 {
-                        let next = self.donate_hover_t - dt * 4.6;
-                        self.donate_hover_t = if next <= 0.002 { 0.0 } else { next };
-                        self.donate_phase = (self.donate_phase + dt * self.donate_hover_t) % 1000.0;
-                    }
-                    if self.donate_burst_t > 0.0 {
-                        let next = self.donate_burst_t + dt * 1.85; // ~540ms cheerful burst
-                        self.donate_burst_t = if next >= 1.0 { 0.0 } else { next };
-                    }
-                    if self.donate_thanks_t > 0.0 {
-                        let next = self.donate_thanks_t - dt * 0.85; // ~1.18s "比心" label
-                        self.donate_thanks_t = if next <= 0.002 { 0.0 } else { next };
-                    }
-                    self.donate_cache.clear();
-                }
-
                 // 3. Titlebar hover-expanding tools capsule (clean linear timeline 190ms open /
                 // 160ms close; `SlideClip` applies cubic ease-out + integer-pixel rigid clip ->
                 // zero tail-crawl, zero text reflow, zero jitter, 0% CPU once settled).
@@ -2690,12 +2582,10 @@ impl OrbsiApp {
                 let rules_target = if self.settings.use_global_rules { 1.0 } else { 0.0 };
                 let dns_target = if self.settings.override_dns { 1.0 } else { 0.0 };
                 let ipv6_target = if self.settings.ipv6 { 1.0 } else { 0.0 };
-                let donate_target = if self.settings.show_donate { 1.0 } else { 0.0 };
                 let auto_upd_target = if self.settings.auto_check_updates { 1.0 } else { 0.0 };
                 step_exp_toward(&mut self.toggle_rules_t, rules_target, 22.0, dt);
                 step_exp_toward(&mut self.toggle_dns_t, dns_target, 22.0, dt);
                 step_exp_toward(&mut self.toggle_ipv6_t, ipv6_target, 22.0, dt);
-                step_exp_toward(&mut self.toggle_donate_t, donate_target, 22.0, dt);
                 step_exp_toward(&mut self.toggle_auto_update_t, auto_upd_target, 22.0, dt);
 
                 Task::none()
@@ -2995,13 +2885,13 @@ impl OrbsiApp {
                 ..Default::default()
             });
 
-        if let Some(step) = self.tutorial_step {
-            stack![base, opaque(self.view_tutorial_overlay(step, pal))]
+        if !self.settings.disclaimer_accepted || self.disclaimer_preview_open {
+            stack![base, opaque(self.view_disclaimer_dialog(pal))]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
-        } else if self.donate_close_dialog_open {
-            stack![base, opaque(self.view_donate_close_dialog(pal))]
+        } else if let Some(step) = self.tutorial_step {
+            stack![base, opaque(self.view_tutorial_overlay(step, pal))]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
@@ -3015,14 +2905,15 @@ impl OrbsiApp {
         }
     }
 
-    /// Warm, sincere Win顺-inspired confirmation modal shown when clicking `×` on the Donate pill.
+    /// Clean, mandatory first-launch disclaimer modal (also viewable read-only from About).
     /// Keeps `Shadow::default()` (2-layer crisp border) for 100% artifact-free `tiny-skia` rendering.
-    fn view_donate_close_dialog(&self, pal: OrbsiPalette) -> Element<'_, Message> {
+    fn view_disclaimer_dialog(&self, pal: OrbsiPalette) -> Element<'_, Message> {
         let eff = self.display_plan.effective_scale();
+        let preview_only = self.settings.disclaimer_accepted;
         let backdrop_col = if pal.is_dark {
-            Color::from_rgba(0.0, 0.0, 0.0, 0.56)
+            Color::from_rgba(0.0, 0.0, 0.0, 0.62)
         } else {
-            Color::from_rgba(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.34)
+            Color::from_rgba(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.38)
         };
         let card_bg = if pal.is_dark {
             Color::from_rgb8(26, 30, 40)
@@ -3039,180 +2930,99 @@ impl OrbsiApp {
         } else {
             Color::from_rgba(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.10)
         };
-        let rose_hi = if pal.is_dark {
-            Color::from_rgb8(251, 113, 133)
-        } else {
-            Color::from_rgb8(225, 29, 72)
-        };
-        let rose_btn_bg = Color::from_rgb8(225, 29, 72);
-        let rose_btn_hover = Color::from_rgb8(244, 63, 94);
-        let rose_btn_press = Color::from_rgb8(190, 18, 60);
 
-        let highlight_line = row![
-            text("无广零打扰，只做")
-                .font(FONT_REGULAR)
-                .size(12)
-                .wrapping(text::Wrapping::None)
-                .color(pal.text_secondary),
-            text("轻快")
+        let title_row = row![
+            phosphor(PhosphorIcon::ShieldCheckDuotone, 18.0, eff, pal.accent),
+            text("免责声明")
                 .font(FONT_SEMIBOLD)
-                .size(12)
-                .wrapping(text::Wrapping::None)
-                .color(rose_hi),
-            text("又")
-                .font(FONT_REGULAR)
-                .size(12)
-                .wrapping(text::Wrapping::None)
-                .color(pal.text_secondary),
-            text("稳当")
-                .font(FONT_SEMIBOLD)
-                .size(12)
-                .wrapping(text::Wrapping::None)
-                .color(rose_hi),
-            text("的工具。")
-                .font(FONT_REGULAR)
-                .size(12)
-                .wrapping(text::Wrapping::None)
-                .color(pal.text_secondary),
-        ]
-        .spacing(0)
-        .align_y(Vertical::Center);
-
-        let header_row = row![
-            image(self.gleaning_avatar.clone())
-                .width(40)
-                .height(40)
-                .filter_method(image::FilterMethod::Linear),
-            column![
-                text("先把捐赠按钮收起来？")
-                    .font(FONT_SEMIBOLD)
-                    .size(15)
-                    .color(pal.text_primary),
-                highlight_line,
-                text("如果 Orbsi 帮到了你，欢迎请作者喝杯咖啡，给下个版本续续电 ~")
-                    .font(FONT_REGULAR)
-                    .size(12)
-                    .line_height(text::LineHeight::Relative(1.55))
-                    .color(pal.text_secondary)
-                    .wrapping(text::Wrapping::WordOrGlyph),
-            ]
-            .spacing(6)
-            .width(Length::Fill),
-        ]
-        .spacing(12)
-        .align_y(Vertical::Top);
-
-        let hint_line = container(
-            text("点「收起」后会移至「关于」页，底栏更清爽。")
-                .font(FONT_REGULAR)
-                .size(11.5)
-                .color(pal.text_muted),
-        )
-        .width(Length::Fill)
-        .padding([2, 0])
-        .align_x(Horizontal::Center);
-
-        let site_link = button(
-            row![
-                text("来官网坐坐")
-                    .font(FONT_REGULAR)
-                    .size(12)
-                    .color(pal.accent),
-                phosphor(PhosphorIcon::ArrowSquareOutDuotone, 12.0, eff, pal.accent),
-            ]
-            .spacing(3)
-            .align_y(Vertical::Center),
-        )
-        .padding([4, 6])
-        .style(move |_, status| {
-            let bg = match status {
-                button::Status::Hovered | button::Status::Pressed => {
-                    Some(Background::Color(pal.accent_soft))
-                }
-                _ => None,
-            };
-            button::Style {
-                background: bg,
-                text_color: pal.accent,
-                border: Border {
-                    radius: Radius::from(6.0),
-                    ..Default::default()
-                },
-                shadow: Shadow::default(),
-                snap: true,
-            }
-        })
-        .on_press(Message::OpenExternalUrl(SITE_URL));
-
-        let donate_btn = button(
-            container(
-                row![
-                    phosphor(PhosphorIcon::HeartDuotone, 13.0, eff, Color::WHITE),
-                    text("请喝一杯")
-                        .font(FONT_SEMIBOLD)
-                        .size(12)
-                        .line_height(text::LineHeight::Relative(1.5))
-                        .color(Color::WHITE),
-                ]
-                .spacing(5)
-                .align_y(Vertical::Center),
-            )
-            .height(Length::Fill)
-            .align_y(Vertical::Center),
-        )
-        .height(Length::Fixed(30.0))
-        .padding([0, 12])
-        .style(move |_, status| {
-            let bg = match status {
-                button::Status::Pressed => rose_btn_press,
-                button::Status::Hovered => rose_btn_hover,
-                _ => rose_btn_bg,
-            };
-            button::Style {
-                background: Some(Background::Color(bg)),
-                text_color: Color::WHITE,
-                border: Border {
-                    radius: Radius::from(7.0),
-                    ..Default::default()
-                },
-                shadow: Shadow::default(),
-                snap: true,
-            }
-        })
-        .on_press(Message::ConfirmDonateFromDialog);
-
-        let confirm_hide_btn = button(
-            container(
-                text("收起")
-                    .font(FONT_SEMIBOLD)
-                    .size(12)
-                    .line_height(text::LineHeight::Relative(1.5))
-                    .color(pal.text_primary),
-            )
-            .height(Length::Fill)
-            .align_y(Vertical::Center),
-        )
-        .height(Length::Fixed(30.0))
-        .padding([0, 14])
-        .style(move |_, status| secondary_btn_style(pal, status))
-        .on_press(Message::ConfirmHideDonate);
-
-        let actions = row![
-            site_link,
-            Space::new().width(Length::Fill),
-            donate_btn,
-            confirm_hide_btn,
+                .size(16)
+                .line_height(text::LineHeight::Relative(1.4))
+                .color(pal.text_primary),
         ]
         .spacing(8)
         .align_y(Vertical::Center);
 
+        let body_copy = column![
+            text("本软件仅供学习交流、科研等非商业性质的用途，严禁将本软件用于商业目的。如有任何商业行为，均与本软件无关。")
+                .font(FONT_REGULAR)
+                .size(12.5)
+                .line_height(text::LineHeight::Relative(1.6))
+                .color(pal.text_primary),
+            text("本软件本身不提供任何网络代理节点或订阅服务，使用过程中请严格遵守所在国家及地区的法律法规。")
+                .font(FONT_REGULAR)
+                .size(12)
+                .line_height(text::LineHeight::Relative(1.55))
+                .color(pal.text_secondary),
+        ]
+        .spacing(10)
+        .width(Length::Fill);
+
+        let actions: Element<'_, Message> = if preview_only {
+            let close_btn = button(
+                container(
+                    text("我知道了")
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .line_height(text::LineHeight::Relative(1.5))
+                        .color(Color::WHITE),
+                )
+                .height(Length::Fill)
+                .align_y(Vertical::Center),
+            )
+            .height(Length::Fixed(30.0))
+            .padding([0, 16])
+            .style(move |_, status| primary_btn_style(pal, status))
+            .on_press(Message::CloseDisclaimerPreview);
+
+            row![Space::new().width(Length::Fill), close_btn]
+                .align_y(Vertical::Center)
+                .into()
+        } else {
+            let exit_btn = button(
+                container(
+                    text("退出")
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .line_height(text::LineHeight::Relative(1.5))
+                        .color(pal.text_secondary),
+                )
+                .height(Length::Fill)
+                .align_y(Vertical::Center),
+            )
+            .height(Length::Fixed(30.0))
+            .padding([0, 16])
+            .style(move |_, status| secondary_btn_style(pal, status))
+            .on_press(Message::DeclineDisclaimer);
+
+            let accept_btn = button(
+                container(
+                    text("同意")
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .line_height(text::LineHeight::Relative(1.5))
+                        .color(Color::WHITE),
+                )
+                .height(Length::Fill)
+                .align_y(Vertical::Center),
+            )
+            .height(Length::Fixed(30.0))
+            .padding([0, 18])
+            .style(move |_, status| primary_btn_style(pal, status))
+            .on_press(Message::AcceptDisclaimer);
+
+            row![Space::new().width(Length::Fill), exit_btn, accept_btn]
+                .spacing(8)
+                .align_y(Vertical::Center)
+                .into()
+        };
+
         let inner_card = container(
-            column![header_row, hint_line, actions]
+            column![title_row, body_copy, actions]
                 .spacing(16)
                 .width(Length::Fill),
         )
-        .width(Length::Fixed(340.0))
-        .padding([18, 18])
+        .width(Length::Fixed(336.0))
+        .padding([18, 20])
         .style(move |_| container::Style {
             background: Some(Background::Color(card_bg)),
             border: Border {
@@ -3248,7 +3058,11 @@ impl OrbsiApp {
                     ..Default::default()
                 }),
         )
-        .on_press(Message::CancelHideDonateDialog);
+        .on_press(if preview_only {
+            Message::CloseDisclaimerPreview
+        } else {
+            Message::Noop
+        });
 
         let centered = container(modal_box)
             .width(Length::Fill)
@@ -5620,19 +5434,7 @@ impl OrbsiApp {
 
         body = body.push(scale_card);
 
-        // 4b. Toggle Donate button visibility in footer
-        body = body.push(toggle_card(
-            PhosphorIcon::HeartDuotone,
-            "底部捐赠按钮",
-            "在底部栏显示爱发电支持入口（可随时关闭）",
-            self.settings.show_donate,
-            self.toggle_donate_t,
-            pal,
-            eff,
-            Message::ToggleShowDonate,
-        ));
-
-        // 4c. Auto check updates toggle (Win顺-compatible 拾穗发布服务)
+        // 4b. Auto check updates toggle (Win顺-compatible 拾穗发布服务)
         body = body.push(toggle_card(
             if self.settings.auto_check_updates {
                 PhosphorIcon::CloudArrowDownFill
@@ -5784,22 +5586,11 @@ impl OrbsiApp {
             )
         };
 
-        let rose_fg = if pal.is_dark {
-            Color::from_rgb8(253, 164, 175)
-        } else {
-            Color::from_rgb8(225, 29, 72)
-        };
-        let rose_bg = if pal.is_dark {
-            Color::from_rgba8(244, 63, 94, 0.16)
-        } else {
-            Color::from_rgba8(244, 63, 94, 0.10)
-        };
-
         let make_warm_chip = |icon: PhosphorIcon,
                               label: &'static str,
                               fg: Color,
                               bg: Color,
-                              url: &'static str| {
+                              msg: Message| {
             button(
                 container(
                     row![
@@ -5850,7 +5641,7 @@ impl OrbsiApp {
                     snap: true,
                 }
             })
-            .on_press(Message::OpenExternalUrl(url))
+            .on_press(msg)
         };
 
         let author_tag = container(
@@ -5983,14 +5774,14 @@ impl OrbsiApp {
                         "官网",
                         warm_ink,
                         warm_chip_bg,
-                        SITE_URL,
+                        Message::OpenExternalUrl(SITE_URL),
                     ),
                     make_warm_chip(
-                        PhosphorIcon::HeartDuotone,
-                        "爱发电",
-                        rose_fg,
-                        rose_bg,
-                        DONATE_URL,
+                        PhosphorIcon::ShieldCheckDuotone,
+                        "免责声明",
+                        warm_ink,
+                        warm_chip_bg,
+                        Message::OpenDisclaimerPreview,
                     ),
                     Space::new().width(Length::Fill),
                     check_btn,
@@ -6986,198 +6777,7 @@ impl OrbsiApp {
         })
         .on_press(Message::ToggleThemeQuick);
 
-        let mut right_group = row![btn_theme].spacing(6).align_y(Vertical::Center);
-
-        if self.settings.show_donate {
-            let donate_hovered = self.donate_hovered;
-            let donate_thanks = self.donate_thanks_t > 0.0;
-            let donate_label = if donate_thanks { "比心" } else { "捐赠" };
-            let donate_fg = if is_dark {
-                if donate_hovered || donate_thanks {
-                    Color::from_rgb8(255, 205, 215)
-                } else {
-                    Color::from_rgb8(253, 164, 175)
-                }
-            } else if donate_hovered || donate_thanks {
-                Color::from_rgb8(190, 18, 60)
-            } else {
-                Color::from_rgb8(225, 29, 72)
-            };
-
-            let charm = canvas(DonateCharmCanvas {
-                cache: &self.donate_cache,
-                is_dark,
-                hover_t: self.donate_hover_t,
-                phase: self.donate_phase,
-                burst_t: self.donate_burst_t,
-            })
-            .width(24)
-            .height(24);
-
-            let pill_content = row![
-                charm,
-                text(donate_label)
-                    .font(FONT_SEMIBOLD)
-                    .size(12)
-                    .line_height(text::LineHeight::Relative(1.5))
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(2)
-            .align_y(Vertical::Center);
-
-            let donate_main_btn = button(
-                container(pill_content)
-                    .height(Length::Fill)
-                    .padding(Padding {
-                        top: 0.0,
-                        right: 4.0,
-                        bottom: 0.0,
-                        left: 4.0,
-                    })
-                    .align_x(Horizontal::Center)
-                    .align_y(Vertical::Center),
-            )
-            .height(Length::Fill)
-            .padding(0)
-            .style(move |_, status| {
-                let (bg, fg) = match status {
-                    button::Status::Pressed => (
-                        Some(Background::Color(Color {
-                            a: if is_dark { 0.24 } else { 0.14 },
-                            ..donate_fg
-                        })),
-                        donate_fg,
-                    ),
-                    button::Status::Hovered => (
-                        Some(Background::Color(Color {
-                            a: if is_dark { 0.12 } else { 0.07 },
-                            ..donate_fg
-                        })),
-                        donate_fg,
-                    ),
-                    _ => (None, donate_fg),
-                };
-                button::Style {
-                    background: bg,
-                    text_color: fg,
-                    border: Border {
-                        radius: Radius {
-                            top_left: 13.0,
-                            top_right: 0.0,
-                            bottom_right: 0.0,
-                            bottom_left: 13.0,
-                        },
-                        ..Default::default()
-                    },
-                    shadow: Shadow::default(),
-                    snap: true,
-                }
-            })
-            .on_press(Message::DonateClicked);
-
-            let close_x_col = Color {
-                a: if donate_hovered { 0.92 } else { 0.62 },
-                ..donate_fg
-            };
-            let close_donate_btn = button(
-                container(phosphor(PhosphorIcon::XRegular, 10.0, eff, close_x_col))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_x(Horizontal::Center)
-                    .align_y(Vertical::Center),
-            )
-            .width(Length::Fixed(18.0))
-            .height(Length::Fixed(18.0))
-            .padding(0)
-            .style(move |_, status| {
-                let bg = match status {
-                    button::Status::Pressed => Some(Background::Color(Color {
-                        a: if is_dark { 0.34 } else { 0.24 },
-                        ..donate_fg
-                    })),
-                    button::Status::Hovered => Some(Background::Color(Color {
-                        a: if is_dark { 0.22 } else { 0.16 },
-                        ..donate_fg
-                    })),
-                    _ => None,
-                };
-                button::Style {
-                    background: bg,
-                    text_color: donate_fg,
-                    border: Border {
-                        radius: Radius::from(9.0),
-                        ..Default::default()
-                    },
-                    shadow: Shadow::default(),
-                    snap: true,
-                }
-            })
-            .on_press(Message::HideDonate);
-
-            let hot = donate_hovered || donate_thanks;
-            let (c0, c1, border_col) = if is_dark {
-                if hot {
-                    (
-                        Color::from_rgb8(66, 28, 44),
-                        Color::from_rgb8(88, 34, 54),
-                        Color::from_rgb8(244, 114, 146),
-                    )
-                } else {
-                    (
-                        Color::from_rgb8(42, 22, 31),
-                        Color::from_rgb8(54, 25, 38),
-                        Color::from_rgb8(116, 48, 72),
-                    )
-                }
-            } else if hot {
-                (
-                    Color::from_rgb8(255, 226, 234),
-                    Color::from_rgb8(255, 206, 220),
-                    Color::from_rgb8(244, 63, 94),
-                )
-            } else {
-                (
-                    Color::from_rgb8(255, 241, 244),
-                    Color::from_rgb8(255, 228, 235),
-                    Color::from_rgb8(253, 164, 175),
-                )
-            };
-
-            let donate_capsule = container(
-                row![
-                    donate_main_btn,
-                    close_donate_btn,
-                    Space::new().width(3.0),
-                ]
-                .spacing(1)
-                .align_y(Vertical::Center)
-                .height(Length::Fill),
-            )
-            .padding(1)
-            .height(Length::Fixed(28.0))
-            .style(move |_| {
-                let grad = Gradient::Linear(
-                    Linear::new(std::f32::consts::FRAC_PI_4)
-                        .add_stop(0.0, c0)
-                        .add_stop(1.0, c1),
-                );
-                container::Style {
-                    background: Some(Background::Gradient(grad)),
-                    border: Border {
-                        width: 1.0,
-                        color: border_col,
-                        radius: Radius::from(14.0),
-                    },
-                    ..Default::default()
-                }
-            });
-
-            right_group = right_group.push(
-                mouse_area(donate_capsule)
-                    .on_enter(Message::DonateHoverChanged(true))
-                    .on_exit(Message::DonateHoverChanged(false)),
-            );
-        }
+        let right_group = row![btn_theme].spacing(6).align_y(Vertical::Center);
 
         let footer_row = row![
             view_switcher,

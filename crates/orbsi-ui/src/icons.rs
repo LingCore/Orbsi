@@ -64,7 +64,6 @@ pub enum PhosphorIcon {
     PlugsConnectedFill,
     FoldersDuotone,
     FoldersFill,
-    HeartDuotone,
 }
 
 impl PhosphorIcon {
@@ -193,9 +192,6 @@ impl PhosphorIcon {
             }
             Self::FoldersFill => {
                 include_str!("../../../assets/icons/phosphor/fill/folders-fill.svg")
-            }
-            Self::HeartDuotone => {
-                include_str!("../../../assets/icons/phosphor/duotone/heart-duotone.svg")
             }
         }
     }
@@ -771,7 +767,6 @@ mod tests {
         PhosphorIcon::PlugsConnectedFill,
         PhosphorIcon::FoldersDuotone,
         PhosphorIcon::FoldersFill,
-        PhosphorIcon::HeartDuotone,
     ];
 
     #[test]
