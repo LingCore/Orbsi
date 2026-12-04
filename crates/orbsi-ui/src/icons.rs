@@ -24,6 +24,8 @@ pub enum PhosphorIcon {
     ArrowsOutSimpleFill,
     MinusRegular,
     XRegular,
+    CaretDownRegular,
+    CaretLeftRegular,
 
     // Navigation & feedback
     ArrowLeftDuotone,
@@ -99,6 +101,12 @@ impl PhosphorIcon {
             }
             Self::XRegular => {
                 include_str!("../../../assets/icons/phosphor/regular/x.svg")
+            }
+            Self::CaretDownRegular => {
+                include_str!("../../../assets/icons/phosphor/regular/caret-down.svg")
+            }
+            Self::CaretLeftRegular => {
+                include_str!("../../../assets/icons/phosphor/regular/caret-left.svg")
             }
             Self::ArrowLeftDuotone => {
                 include_str!("../../../assets/icons/phosphor/duotone/arrow-left-duotone.svg")
@@ -739,6 +747,8 @@ mod tests {
         PhosphorIcon::ArrowsOutSimpleFill,
         PhosphorIcon::MinusRegular,
         PhosphorIcon::XRegular,
+        PhosphorIcon::CaretDownRegular,
+        PhosphorIcon::CaretLeftRegular,
         PhosphorIcon::ArrowLeftDuotone,
         PhosphorIcon::ArrowDownFill,
         PhosphorIcon::ArrowUpFill,

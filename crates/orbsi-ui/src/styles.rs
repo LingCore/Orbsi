@@ -357,22 +357,38 @@ pub fn node_row_style(pal: OrbsiPalette, active: bool, status: button::Status) -
     }
 }
 
-pub fn footer_btn_style(pal: OrbsiPalette, active: bool, status: button::Status) -> button::Style {
-    let (bg, fg) = if active {
-        (pal.footer_active_bg, pal.footer_active_text)
+pub fn tokline_segment_style(
+    pal: OrbsiPalette,
+    radius: Radius,
+    active: bool,
+    enabled: bool,
+    status: button::Status,
+) -> button::Style {
+    let (bg, fg) = if !enabled {
+        (None, Color { a: 0.34, ..pal.text_muted })
+    } else if active {
+        (Some(Background::Color(Color { a: 0.10, ..pal.accent })), pal.accent)
     } else {
         match status {
-            button::Status::Hovered | button::Status::Pressed => {
-                (pal.surface_hover, pal.text_primary)
-            }
-            button::Status::Disabled => (pal.footer_bg, pal.text_muted),
-            button::Status::Active => (pal.footer_bg, pal.text_secondary),
+            button::Status::Pressed => (
+                Some(Background::Color(Color { a: 0.16, ..pal.accent })),
+                pal.text_primary,
+            ),
+            button::Status::Hovered => (
+                Some(Background::Color(Color { a: 0.08, ..pal.accent })),
+                pal.text_primary,
+            ),
+            _ => (None, pal.text_secondary),
         }
     };
     button::Style {
-        background: Some(Background::Color(bg)),
+        background: bg,
         text_color: fg,
-        border: Border::default(),
+        border: Border {
+            width: 0.0,
+            color: Color::TRANSPARENT,
+            radius,
+        },
         shadow: Shadow::default(),
         snap: true,
     }

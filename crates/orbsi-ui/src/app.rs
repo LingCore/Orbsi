@@ -42,10 +42,10 @@ use crate::globe::{
 };
 use crate::icons::{phosphor, PhosphorIcon};
 use crate::styles::{
-    banner_box, card_style, custom_input_style, flat_icon_btn_style, footer_btn_style,
-    format_bytes, format_speed, format_speed_parts, hairline, infer_name_from_url, node_row_style,
-    primary_btn_style, secondary_btn_style, seg_btn_style, small_outline_btn_style,
-    thin_scrollbar_style, thin_v_scroll, toggle_card, truncate_visual, vline,
+    banner_box, card_style, custom_input_style, flat_icon_btn_style, format_bytes, format_speed,
+    format_speed_parts, hairline, infer_name_from_url, node_row_style, primary_btn_style,
+    secondary_btn_style, seg_btn_style, small_outline_btn_style, thin_scrollbar_style,
+    thin_v_scroll, toggle_card, tokline_segment_style, truncate_visual, vline,
 };
 use crate::theme::OrbsiPalette;
 #[cfg(windows)]
@@ -74,6 +74,55 @@ pub enum ActivePane {
     Import,
     Settings,
     About,
+}
+
+impl ActivePane {
+    const ALL: [Self; 4] = [Self::Nodes, Self::Import, Self::Settings, Self::About];
+
+    fn next(self) -> Self {
+        match self {
+            Self::Nodes => Self::Import,
+            Self::Import => Self::Settings,
+            Self::Settings => Self::Nodes,
+            Self::About => Self::Nodes,
+        }
+    }
+
+    fn label_zh(self) -> &'static str {
+        match self {
+            Self::Nodes => "节点",
+            Self::Import => "订阅",
+            Self::Settings => "设置",
+            Self::About => "关于",
+        }
+    }
+
+    fn icon(self, active: bool) -> PhosphorIcon {
+        match self {
+            Self::Nodes => {
+                if active {
+                    PhosphorIcon::GlobeSimpleFill
+                } else {
+                    PhosphorIcon::GlobeSimpleDuotone
+                }
+            }
+            Self::Import => {
+                if active {
+                    PhosphorIcon::FoldersFill
+                } else {
+                    PhosphorIcon::FoldersDuotone
+                }
+            }
+            Self::Settings => {
+                if active {
+                    PhosphorIcon::SlidersHorizontalFill
+                } else {
+                    PhosphorIcon::SlidersHorizontalDuotone
+                }
+            }
+            Self::About => PhosphorIcon::InfoDuotone,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +164,16 @@ pub enum Message {
     GracefulExitDone,
 
     OpenPane(ActivePane),
+    SelectPane(ActivePane),
+    NextPane,
+    GoBackPane,
+    ToggleViewMenu,
+    CloseViewMenu,
+    ViewCaretHoverChanged(bool),
+    ViewSwitcherHoverChanged(bool),
+    ViewMenuHoverChanged(bool),
+    ViewMenuHoverGraceTick(u64),
+    EscapePressed,
     OpenTutorial,
     TutorialNext,
     TutorialPrev,
@@ -215,6 +274,12 @@ pub struct OrbsiApp {
     system_proxy_warning: Option<String>,
 
     pane: ActivePane,
+    pane_history: Vec<ActivePane>,
+    view_menu_open: bool,
+    view_menu_pinned: bool,
+    view_switcher_hovered: bool,
+    view_menu_hovered: bool,
+    view_menu_hover_gen: u64,
     conn: ConnState,
     testing_delays: bool,
     importing_busy: bool,
@@ -362,6 +427,12 @@ impl OrbsiApp {
             helper_state,
             system_proxy_warning,
             pane: ActivePane::Nodes,
+            pane_history: Vec::new(),
+            view_menu_open: false,
+            view_menu_pinned: false,
+            view_switcher_hovered: false,
+            view_menu_hovered: false,
+            view_menu_hover_gen: 0,
             conn: ConnState::Disconnected,
             testing_delays: false,
             importing_busy: false,
@@ -453,6 +524,52 @@ impl OrbsiApp {
             return false;
         };
         self.update_state.skipped_version.as_deref() != Some(info.version.as_str())
+    }
+
+    fn close_view_menu(&mut self) {
+        self.view_menu_open = false;
+        self.view_menu_pinned = false;
+        self.view_menu_hovered = false;
+    }
+
+    fn schedule_view_menu_hover_grace(&mut self) -> Task<Message> {
+        if !self.view_menu_open || self.view_menu_pinned {
+            return Task::none();
+        }
+        if self.view_switcher_hovered || self.view_menu_hovered {
+            self.view_menu_hover_gen = self.view_menu_hover_gen.wrapping_add(1);
+            return Task::none();
+        }
+        self.view_menu_hover_gen = self.view_menu_hover_gen.wrapping_add(1);
+        let token = self.view_menu_hover_gen;
+        Task::perform(
+            async {
+                tokio::time::sleep(Duration::from_millis(140)).await;
+            },
+            move |_| Message::ViewMenuHoverGraceTick(token),
+        )
+    }
+
+    fn navigate_to_pane(&mut self, next: ActivePane, push_history: bool) {
+        if push_history && self.pane != next {
+            if self.pane_history.last().copied() != Some(self.pane) {
+                self.pane_history.push(self.pane);
+                if self.pane_history.len() > 16 {
+                    self.pane_history.remove(0);
+                }
+            }
+        }
+        self.pane = next;
+        self.banner_msg = None;
+        self.close_view_menu();
+        if self.title_tools_hovered {
+            self.title_tools_hovered = false;
+            self.anim_last_tick = Instant::now();
+        }
+        if self.pane == ActivePane::Settings {
+            self.helper_state = query_helper_state();
+            self.system_proxy_warning = detect_system_proxy_warning();
+        }
     }
 
     pub fn title(&self, window_id: window::Id) -> String {
@@ -708,7 +825,7 @@ impl OrbsiApp {
                 use keyboard::key::Named;
                 match key {
                     keyboard::Key::Named(Named::F1) => Some(Message::OpenTutorial),
-                    keyboard::Key::Named(Named::Escape) => Some(Message::OpenPane(ActivePane::Nodes)),
+                    keyboard::Key::Named(Named::Escape) => Some(Message::EscapePressed),
                     keyboard::Key::Named(Named::F2) => Some(Message::OpenPane(ActivePane::Settings)),
                     keyboard::Key::Named(Named::F3) => Some(Message::OpenPane(ActivePane::Import)),
                     keyboard::Key::Named(Named::F4) => Some(Message::ToggleThemeQuick),
@@ -717,6 +834,8 @@ impl OrbsiApp {
                     keyboard::Key::Named(Named::F7) => Some(Message::EnterMiniMode(false)),
                     keyboard::Key::Named(Named::F8) => Some(Message::ToggleTitleTools),
                     keyboard::Key::Named(Named::F9) => Some(Message::OpenPane(ActivePane::About)),
+                    keyboard::Key::Named(Named::F11) => Some(Message::ToggleViewMenu),
+                    keyboard::Key::Named(Named::BrowserBack) => Some(Message::GoBackPane),
                     keyboard::Key::Named(Named::ArrowDown) => Some(Message::StepNode(1)),
                     keyboard::Key::Named(Named::ArrowUp) => Some(Message::StepNode(-1)),
                     _ => None,
@@ -857,6 +976,10 @@ impl OrbsiApp {
                         }
                         self.title_tools_hovered = false;
                         self.title_tools_t = 0.0;
+                        self.view_menu_open = false;
+                        self.view_menu_pinned = false;
+                        self.view_switcher_hovered = false;
+                        self.view_menu_hovered = false;
                     }
                 } else if Some(id) == self.mini_window_id && !focused {
                     self.mini_hovered = false;
@@ -964,6 +1087,8 @@ impl OrbsiApp {
                 self.donate_cache.clear();
                 self.title_tools_hovered = false;
                 self.title_tools_t = 0.0;
+                self.close_view_menu();
+                self.view_switcher_hovered = false;
                 self.mini_wave_cache.clear();
 
                 // Seed physical NIC byte baseline immediately when disconnected so first 1s delta is exact
@@ -1182,25 +1307,84 @@ impl OrbsiApp {
             Message::GracefulExitDone => iced::exit(),
 
             Message::OpenPane(target) => {
-                self.pane = if self.pane == target && target != ActivePane::Nodes {
+                let next = if self.pane == target && target != ActivePane::Nodes {
                     ActivePane::Nodes
                 } else {
                     target
                 };
-                self.banner_msg = None;
-                if self.title_tools_hovered {
+                self.navigate_to_pane(next, true);
+                Task::none()
+            }
+            Message::SelectPane(target) => {
+                self.navigate_to_pane(target, true);
+                Task::none()
+            }
+            Message::NextPane => {
+                let next = self.pane.next();
+                self.navigate_to_pane(next, true);
+                Task::none()
+            }
+            Message::GoBackPane => {
+                if let Some(prev) = self.pane_history.pop() {
+                    self.navigate_to_pane(prev, false);
+                }
+                Task::none()
+            }
+            Message::ToggleViewMenu => {
+                if self.tutorial_step.is_some() {
+                    return Task::none();
+                }
+                if self.view_menu_open && self.view_menu_pinned {
+                    self.close_view_menu();
+                } else {
+                    self.view_menu_open = true;
+                    self.view_menu_pinned = true;
+                }
+                Task::none()
+            }
+            Message::CloseViewMenu => {
+                self.close_view_menu();
+                Task::none()
+            }
+            Message::ViewCaretHoverChanged(hovered) => {
+                if hovered && self.tutorial_step.is_none() {
+                    self.view_menu_open = true;
+                }
+                Task::none()
+            }
+            Message::ViewSwitcherHoverChanged(hovered) => {
+                self.view_switcher_hovered = hovered;
+                self.schedule_view_menu_hover_grace()
+            }
+            Message::ViewMenuHoverChanged(hovered) => {
+                self.view_menu_hovered = hovered;
+                self.schedule_view_menu_hover_grace()
+            }
+            Message::ViewMenuHoverGraceTick(token) => {
+                if token == self.view_menu_hover_gen
+                    && !self.view_menu_pinned
+                    && !self.view_switcher_hovered
+                    && !self.view_menu_hovered
+                {
+                    self.view_menu_open = false;
+                }
+                Task::none()
+            }
+            Message::EscapePressed => {
+                if self.view_menu_open {
+                    self.close_view_menu();
+                } else if self.title_tools_hovered {
                     self.title_tools_hovered = false;
                     self.anim_last_tick = Instant::now();
-                }
-                if self.pane == ActivePane::Settings {
-                    self.helper_state = query_helper_state();
-                    self.system_proxy_warning = detect_system_proxy_warning();
+                } else if self.pane != ActivePane::Nodes {
+                    self.navigate_to_pane(ActivePane::Nodes, true);
                 }
                 Task::none()
             }
 
             Message::OpenTutorial => {
                 self.pane = ActivePane::Nodes;
+                self.close_view_menu();
                 self.tutorial_step = Some(0);
                 self.tutorial_cache.clear();
                 self.title_tools_hovered = false;
@@ -2286,7 +2470,7 @@ impl OrbsiApp {
         let root = column![
             self.view_titlebar(window_id, pal),
             self.view_hero(pal),
-            container(body).width(Length::Fill).height(Length::Fixed(336.0)),
+            container(body).width(Length::Fill).height(Length::Fixed(332.0)),
             self.view_footer(pal),
         ]
         .width(Length::Fill)
@@ -2311,6 +2495,11 @@ impl OrbsiApp {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
+        } else if self.view_menu_open {
+            stack![base, self.view_view_menu_overlay(pal)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
         } else {
             base.into()
         }
@@ -2320,11 +2509,11 @@ impl OrbsiApp {
     fn view_tutorial_overlay(&self, step: u8, pal: OrbsiPalette) -> Element<'_, Message> {
         let is_step2 = step >= 1;
         let cutout = if !is_step2 {
-            // Highlights bottom-left "订阅" button (width adapts cleanly whether 3 or 4 footer tabs are shown)
+            // Highlights bottom-left Tokline ViewSwitcher (1-click cycles to 订阅, caret opens list)
             Rectangle {
-                x: 2.0,
-                y: 493.0,
-                width: if self.settings.show_donate { 88.0 } else { 124.0 },
+                x: 8.0,
+                y: 490.0,
+                width: 138.0,
                 height: 34.0,
             }
         } else {
@@ -2385,7 +2574,7 @@ impl OrbsiApp {
             (
                 "1 / 2",
                 "导入订阅链接或 YAML",
-                "点左下角「订阅」导入，默认「规则」模式即可。",
+                "点左下角切换至「订阅」导入，默认「规则」模式即可。",
             )
         } else {
             (
@@ -3914,7 +4103,7 @@ impl OrbsiApp {
 
         let mut pane_col = column![mode_row, subhead]
             .width(Length::Fill)
-            .height(Length::Fixed(336.0));
+            .height(Length::Fixed(332.0));
         if let Some((is_err, msg)) = &self.banner_msg {
             pane_col = pane_col.push(
                 container(banner_box(
@@ -4152,12 +4341,12 @@ impl OrbsiApp {
             header,
             scrollable(body)
                 .width(Length::Fill)
-                .height(Length::Fixed(300.0))
+                .height(Length::Fixed(296.0))
                 .direction(thin_v_scroll())
                 .style(move |_, _| thin_scrollbar_style(pal)),
         ]
         .width(Length::Fill)
-        .height(Length::Fixed(336.0))
+        .height(Length::Fixed(332.0))
         .into()
     }
 
@@ -4524,12 +4713,12 @@ impl OrbsiApp {
             header,
             scrollable(body)
                 .width(Length::Fill)
-                .height(Length::Fixed(300.0))
+                .height(Length::Fixed(296.0))
                 .direction(thin_v_scroll())
                 .style(move |_, _| thin_scrollbar_style(pal)),
         ]
         .width(Length::Fill)
-        .height(Length::Fixed(336.0))
+        .height(Length::Fixed(332.0))
         .into()
     }
 
@@ -5199,12 +5388,12 @@ impl OrbsiApp {
             header,
             scrollable(body)
                 .width(Length::Fill)
-                .height(Length::Fixed(300.0))
+                .height(Length::Fixed(296.0))
                 .direction(thin_v_scroll())
                 .style(move |_, _| thin_scrollbar_style(pal)),
         ]
         .width(Length::Fill)
-        .height(Length::Fixed(336.0))
+        .height(Length::Fixed(332.0))
         .into()
     }
 
@@ -5257,83 +5446,300 @@ impl OrbsiApp {
         .into()
     }
 
-    /// 36px architectural bottom bar: 订阅 | 设置 | 暗色/浅色 | [可爱交互 捐赠] (toggleable in Settings).
+    /// Tokline-style floating upward ViewMenu popover anchored directly over the footer ViewSwitcher
+    /// (`width = 103px`, aligning left with Segment 1 and right with the divider between `∨` and `<`).
+    fn view_view_menu_overlay(&self, pal: OrbsiPalette) -> Element<'_, Message> {
+        let eff = self.display_plan.effective_scale();
+        let has_update = self.has_unskipped_update();
+
+        let panel_bg = if pal.is_dark {
+            Color::from_rgb8(22, 25, 33)
+        } else {
+            pal.surface_card
+        };
+        let panel_border = pal.border;
+
+        let mut items = column![].spacing(2).width(Length::Fill);
+        for view in ActivePane::ALL {
+            let is_current = view == self.pane;
+            let fg = if is_current {
+                pal.accent
+            } else {
+                pal.text_secondary
+            };
+            let show_dot = view == ActivePane::About && has_update && !is_current;
+
+            let mut row_el = row![
+                phosphor(view.icon(is_current), 14.0, eff, fg),
+                text(view.label_zh())
+                    .font(FONT_SEMIBOLD)
+                    .size(12)
+                    .color(fg)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(7)
+            .align_y(Vertical::Center);
+
+            if show_dot {
+                row_el = row_el.push(
+                    container(Space::new().width(5.0).height(5.0)).style(move |_| {
+                        container::Style {
+                            background: Some(Background::Color(pal.accent)),
+                            border: Border {
+                                radius: Radius::from(3.0),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }
+                    }),
+                );
+            }
+
+            let btn = button(
+                container(row_el)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(28.0))
+            .padding([0, 7])
+            .style(move |_, status| {
+                let (bg, txt) = if is_current {
+                    (Some(Background::Color(pal.accent_soft)), pal.accent)
+                } else {
+                    match status {
+                        button::Status::Hovered | button::Status::Pressed => {
+                            (Some(Background::Color(pal.surface_hover)), pal.text_primary)
+                        }
+                        _ => (None, pal.text_secondary),
+                    }
+                };
+                button::Style {
+                    background: bg,
+                    text_color: txt,
+                    border: Border {
+                        radius: Radius::from(6.0),
+                        ..Default::default()
+                    },
+                    shadow: Shadow::default(),
+                    snap: true,
+                }
+            })
+            .on_press(Message::SelectPane(view));
+
+            items = items.push(btn);
+        }
+
+        let menu_card = mouse_area(
+            container(items)
+                .width(Length::Fixed(103.0))
+                .padding(4)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(panel_bg)),
+                    border: Border {
+                        width: 1.0,
+                        color: panel_border,
+                        radius: Radius::from(8.0),
+                    },
+                    shadow: Shadow {
+                        color: Color::from_rgba(
+                            0.0,
+                            0.0,
+                            0.0,
+                            if pal.is_dark { 0.45 } else { 0.14 },
+                        ),
+                        offset: iced::Vector::new(0.0, 4.0),
+                        blur_radius: 12.0,
+                    },
+                    ..Default::default()
+                }),
+        )
+        .on_enter(Message::ViewMenuHoverChanged(true))
+        .on_exit(Message::ViewMenuHoverChanged(false));
+
+        // Click-away covers ONLY the 488px region above the 40px footer so the footer switcher
+        // itself remains 100% interactive & hoverable underneath!
+        let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+            .on_press(Message::CloseViewMenu);
+
+        let anchored_menu = container(menu_card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 12.0,
+            })
+            .align_x(Horizontal::Left)
+            .align_y(Vertical::Bottom);
+
+        let upper_layer = stack![backdrop, anchored_menu]
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        column![upper_layer, Space::new().width(Length::Fill).height(40.0)]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// 40px Tokline-inspired bottom bar:
+    /// Left: 3-segment joined ViewSwitcher (`[icon 节点 | ∨ | <]`, 28px tall) + upward ViewMenu popover;
+    /// Right: matching 28px Theme pill + cute interactive Donate capsule (toggleable in Settings).
     fn view_footer(&self, pal: OrbsiPalette) -> Element<'_, Message> {
         let eff = self.display_plan.effective_scale();
-        let import_active = self.pane == ActivePane::Import;
-        let settings_active = self.pane == ActivePane::Settings;
         let is_dark = self.settings.theme == ThemeMode::Dark;
         let theme_label = if is_dark { "浅色" } else { "暗色" };
+        let can_go_back = !self.pane_history.is_empty();
+        let menu_open = self.view_menu_open;
+        let has_update = self.has_unskipped_update();
 
-        let import_fg = if import_active {
-            pal.footer_active_text
+        let ctrl_bg = if is_dark {
+            Color::from_rgb8(24, 27, 34)
+        } else {
+            pal.surface_card
+        };
+        let ctrl_border = pal.border;
+
+        // Segment 1: current view (click -> cycles to next view cleanly, exact Tokline on_next)
+        let mut cur_row = row![
+            phosphor(self.pane.icon(false), 14.0, eff, pal.text_secondary),
+            text(self.pane.label_zh())
+                .font(FONT_SEMIBOLD)
+                .size(12)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center);
+        if has_update && self.pane != ActivePane::About {
+            cur_row = cur_row.push(
+                container(Space::new().width(5.0).height(5.0)).style(move |_| container::Style {
+                    background: Some(Background::Color(pal.accent)),
+                    border: Border {
+                        radius: Radius::from(3.0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+
+        let seg_current = button(
+            container(cur_row)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center),
+        )
+        .width(Length::Fixed(76.0))
+        .height(Length::Fill)
+        .padding(0)
+        .style(move |_, status| {
+            tokline_segment_style(
+                pal,
+                Radius {
+                    top_left: 7.0,
+                    top_right: 0.0,
+                    bottom_right: 0.0,
+                    bottom_left: 7.0,
+                },
+                false,
+                true,
+                status,
+            )
+        })
+        .on_press(Message::NextPane);
+
+        // Segment 2: caret `∨` (hover OR click opens upward ViewMenu popover)
+        let caret_fg = if menu_open {
+            pal.accent
         } else {
             pal.text_secondary
         };
-        let settings_fg = if settings_active {
-            pal.footer_active_text
-        } else {
+        let seg_caret = mouse_area(
+            button(
+                container(phosphor(PhosphorIcon::CaretDownRegular, 11.0, eff, caret_fg))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .width(Length::Fixed(24.0))
+            .height(Length::Fill)
+            .padding(0)
+            .style(move |_, status| {
+                tokline_segment_style(pal, Radius::from(0.0), menu_open, true, status)
+            })
+            .on_press(Message::ToggleViewMenu),
+        )
+        .on_enter(Message::ViewCaretHoverChanged(true))
+        .on_exit(Message::ViewCaretHoverChanged(false));
+
+        // Segment 3: back `<` (dimmed when history is empty, pops history when available)
+        let back_fg = if can_go_back {
             pal.text_secondary
+        } else {
+            Color {
+                a: 0.34,
+                ..pal.text_muted
+            }
         };
-
-        let btn_import = button(
-            container(
-                row![
-                    phosphor(
-                        if import_active {
-                            PhosphorIcon::FoldersFill
-                        } else {
-                            PhosphorIcon::FoldersDuotone
-                        },
-                        14.0,
-                        eff,
-                        import_fg,
-                    ),
-                    text("订阅").font(FONT_SEMIBOLD).size(12),
-                ]
-                .spacing(5)
+        let seg_back = button(
+            container(phosphor(PhosphorIcon::CaretLeftRegular, 11.0, eff, back_fg))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
                 .align_y(Vertical::Center),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Horizontal::Center)
-            .align_y(Vertical::Center),
         )
-        .width(Length::FillPortion(9))
+        .width(Length::Fixed(26.0))
         .height(Length::Fill)
         .padding(0)
-        .style(move |_, status| footer_btn_style(pal, import_active, status))
-        .on_press(Message::OpenPane(ActivePane::Import));
+        .style(move |_, status| {
+            tokline_segment_style(
+                pal,
+                Radius {
+                    top_left: 0.0,
+                    top_right: 7.0,
+                    bottom_right: 7.0,
+                    bottom_left: 0.0,
+                },
+                false,
+                can_go_back,
+                status,
+            )
+        })
+        .on_press_maybe(can_go_back.then_some(Message::GoBackPane));
 
-        let btn_settings = button(
+        let view_switcher = mouse_area(
             container(
                 row![
-                    phosphor(
-                        if settings_active {
-                            PhosphorIcon::SlidersHorizontalFill
-                        } else {
-                            PhosphorIcon::SlidersHorizontalDuotone
-                        },
-                        14.0,
-                        eff,
-                        settings_fg,
-                    ),
-                    text("设置").font(FONT_SEMIBOLD).size(12),
+                    seg_current,
+                    vline(ctrl_border),
+                    seg_caret,
+                    vline(ctrl_border),
+                    seg_back,
                 ]
-                .spacing(5)
+                .height(Length::Fill)
                 .align_y(Vertical::Center),
             )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Horizontal::Center)
-            .align_y(Vertical::Center),
+            .height(Length::Fixed(28.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(ctrl_bg)),
+                border: Border {
+                    width: 1.0,
+                    color: ctrl_border,
+                    radius: Radius::from(8.0),
+                },
+                ..Default::default()
+            }),
         )
-        .width(Length::FillPortion(9))
-        .height(Length::Fill)
-        .padding(0)
-        .style(move |_, status| footer_btn_style(pal, settings_active, status))
-        .on_press(Message::OpenPane(ActivePane::Settings));
+        .on_enter(Message::ViewSwitcherHoverChanged(true))
+        .on_exit(Message::ViewSwitcherHoverChanged(false));
 
+        // Right-side Theme pill (matching 28px Tokline height & radius)
         let btn_theme = button(
             container(
                 row![
@@ -5343,35 +5749,53 @@ impl OrbsiApp {
                         } else {
                             PhosphorIcon::MoonStarsDuotone
                         },
-                        14.0,
+                        13.0,
                         eff,
                         pal.text_secondary,
                     ),
-                    text(theme_label).font(FONT_SEMIBOLD).size(12),
+                    text(theme_label)
+                        .font(FONT_SEMIBOLD)
+                        .size(12)
+                        .wrapping(text::Wrapping::None),
                 ]
                 .spacing(5)
                 .align_y(Vertical::Center),
             )
-            .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Horizontal::Center)
             .align_y(Vertical::Center),
         )
-        .width(Length::FillPortion(9))
-        .height(Length::Fill)
-        .padding(0)
-        .style(move |_, status| footer_btn_style(pal, false, status))
+        .height(Length::Fixed(28.0))
+        .padding([0, 10])
+        .style(move |_, status| {
+            let (bg, border_c, fg) = match status {
+                button::Status::Pressed => (
+                    Color { a: 0.16, ..pal.accent },
+                    Color { a: 0.36, ..pal.accent },
+                    pal.text_primary,
+                ),
+                button::Status::Hovered => (
+                    Color { a: 0.08, ..pal.accent },
+                    Color { a: 0.28, ..pal.accent },
+                    pal.text_primary,
+                ),
+                _ => (ctrl_bg, ctrl_border, pal.text_secondary),
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: fg,
+                border: Border {
+                    width: 1.0,
+                    color: border_c,
+                    radius: Radius::from(8.0),
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            }
+        })
         .on_press(Message::ToggleThemeQuick);
 
-        let mut footer_row = row![
-            btn_import,
-            vline(pal.border),
-            btn_settings,
-            vline(pal.border),
-            btn_theme,
-        ]
-        .height(Length::Fill)
-        .width(Length::Fill);
+        let mut right_group = row![btn_theme].spacing(6).align_y(Vertical::Center);
 
         if self.settings.show_donate {
             let donate_hovered = self.donate_hovered;
@@ -5412,19 +5836,17 @@ impl OrbsiApp {
 
             let donate_pill = button(
                 container(pill_content)
-                    .width(Length::Fill)
                     .height(Length::Fill)
                     .padding(Padding {
                         top: 0.0,
-                        right: 8.0,
+                        right: 10.0,
                         bottom: 0.0,
-                        left: 4.0,
+                        left: 5.0,
                     })
                     .align_x(Horizontal::Center)
                     .align_y(Vertical::Center),
             )
-            .width(Length::Fill)
-            .height(Length::Fixed(25.0))
+            .height(Length::Fixed(28.0))
             .padding(0)
             .style(move |_, status| {
                 let hot = matches!(status, button::Status::Hovered | button::Status::Pressed)
@@ -5468,7 +5890,7 @@ impl OrbsiApp {
                     border: Border {
                         width: 1.0,
                         color: border_col,
-                        radius: Radius::from(13.0),
+                        radius: Radius::from(14.0),
                     },
                     shadow: Shadow::default(),
                     snap: true,
@@ -5476,35 +5898,34 @@ impl OrbsiApp {
             })
             .on_press(Message::DonateClicked);
 
-            let donate_cell = container(
+            right_group = right_group.push(
                 mouse_area(donate_pill)
                     .on_enter(Message::DonateHoverChanged(true))
                     .on_exit(Message::DonateHoverChanged(false)),
-            )
-            .width(Length::FillPortion(11))
-            .height(Length::Fill)
-            .padding([0, 7])
-            .align_x(Horizontal::Center)
-            .align_y(Vertical::Center)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(pal.footer_bg)),
-                ..Default::default()
-            });
-
-            footer_row = footer_row.push(vline(pal.border)).push(donate_cell);
+            );
         }
 
+        let footer_row = row![
+            view_switcher,
+            Space::new().width(Length::Fill),
+            right_group,
+        ]
+        .padding([0, 12])
+        .align_y(Vertical::Center)
+        .height(Length::Fill)
+        .width(Length::Fill);
+
         column![
-            hairline(pal.border),
+            hairline(pal.border_subtle),
             container(footer_row)
                 .width(Length::Fill)
-                .height(Length::Fixed(35.0))
+                .height(Length::Fixed(39.0))
                 .style(move |_| container::Style {
                     background: Some(Background::Color(pal.footer_bg)),
                     ..Default::default()
                 }),
         ]
-        .height(Length::Fixed(36.0))
+        .height(Length::Fixed(40.0))
         .into()
     }
 }
