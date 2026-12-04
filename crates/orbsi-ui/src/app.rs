@@ -220,6 +220,7 @@ pub enum Message {
     DonateHoverChanged(bool),
     DonateClicked,
     TitleToolsHoverChanged(bool),
+    TitleToolsHoverGraceTick(u64),
     ToggleTitleTools,
     OpenExternalUrl(&'static str),
     CheckForUpdates(bool),
@@ -315,6 +316,8 @@ pub struct OrbsiApp {
     donate_thanks_t: f32,
     donate_cache: canvas::Cache,
     title_tools_hovered: bool,
+    title_tools_open: bool,
+    title_tools_hover_gen: u64,
     title_tools_t: f32,
     install_kind: InstallKind,
     update_state: UpdateState,
@@ -375,7 +378,7 @@ impl OrbsiApp {
             initial_text_scale,
             settings.ui_scale_percent,
         );
-        let logo_phys_px = (20.0 * display_plan.effective_scale()).round() as u32;
+        let logo_phys_px = (32.0 * display_plan.effective_scale()).round() as u32;
 
         #[cfg(windows)]
         let tray = OrbsiTray::create().ok();
@@ -465,6 +468,8 @@ impl OrbsiApp {
             donate_thanks_t: 0.0,
             donate_cache: canvas::Cache::new(),
             title_tools_hovered: false,
+            title_tools_open: false,
+            title_tools_hover_gen: 0,
             title_tools_t: 0.0,
             install_kind,
             update_state,
@@ -550,6 +555,17 @@ impl OrbsiApp {
         )
     }
 
+    fn close_title_tools(&mut self, immediate: bool) {
+        self.title_tools_hovered = false;
+        self.title_tools_open = false;
+        self.title_tools_hover_gen = self.title_tools_hover_gen.wrapping_add(1);
+        if immediate {
+            self.title_tools_t = 0.0;
+        } else if self.title_tools_t > 0.0 {
+            self.anim_last_tick = Instant::now();
+        }
+    }
+
     fn navigate_to_pane(&mut self, next: ActivePane, push_history: bool) {
         if push_history && self.pane != next {
             if self.pane_history.last().copied() != Some(self.pane) {
@@ -562,10 +578,7 @@ impl OrbsiApp {
         self.pane = next;
         self.banner_msg = None;
         self.close_view_menu();
-        if self.title_tools_hovered {
-            self.title_tools_hovered = false;
-            self.anim_last_tick = Instant::now();
-        }
+        self.close_title_tools(false);
         if self.pane == ActivePane::Settings {
             self.helper_state = query_helper_state();
             self.system_proxy_warning = detect_system_proxy_warning();
@@ -680,7 +693,7 @@ impl OrbsiApp {
         self.display_plan = next;
 
         // Refresh DPI-bucketed titlebar logo PNG so GPU sampling stays crisp ~1:1
-        let logo_phys_px = (20.0 * next.effective_scale()).round() as u32;
+        let logo_phys_px = (32.0 * next.effective_scale()).round() as u32;
         self.logo_handle = logo_handle_for_physical_px(logo_phys_px);
         if scale_changed || dpi_changed {
             self.clear_hero_caches();
@@ -865,26 +878,28 @@ impl OrbsiApp {
             );
         }
 
-        // Display-VSync animation subscription (Windows DwmFlush kernel VSync):
-        // Disabled in Mini mode and dropped at rest -> 0.0% idle CPU & 0 redundant frames!
-        // Note: `title_tools_animating` is a finite ~180ms one-shot slide, so allow it even
-        // when hovering an unfocused Orbsi window (still drops to 0% CPU immediately on settle).
-        let title_tools_animating = (self.title_tools_hovered && self.title_tools_t < 1.0)
-            || (!self.title_tools_hovered && self.title_tools_t > 0.0);
-        if !self.is_mini_active()
-            && (title_tools_animating
-                || (self.window_focused
-                    && (self.is_connected()
-                        || self.is_connecting()
-                        || self.earth_hovered
-                        || self.earth_hover_t > 0.001
-                        || self.tutorial_step == Some(1)
-                        || self.donate_hovered
-                        || self.donate_hover_t > 0.001
-                        || self.donate_burst_t > 0.0
-                        || self.donate_thanks_t > 0.0)))
-        {
-            subs.push(Subscription::run(vsync_60fps_stream));
+        // Animation VSync subscription:
+        // - Titlebar gear drawer is a finite ~190ms one-shot glide -> use native `window::frames()`
+        //   (zero OS thread-spawn latency, full native 60/120/144/240Hz silk, drops to 0% CPU on settle).
+        // - Longer Earth / Donate animations use the 60fps-capped `vsync_60fps_stream` (energy-efficient).
+        let title_tools_animating = (self.title_tools_open && self.title_tools_t < 1.0)
+            || (!self.title_tools_open && self.title_tools_t > 0.0);
+        let continuous_animating = self.window_focused
+            && (self.is_connected()
+                || self.is_connecting()
+                || self.earth_hovered
+                || self.earth_hover_t > 0.001
+                || self.tutorial_step == Some(1)
+                || self.donate_hovered
+                || self.donate_hover_t > 0.001
+                || self.donate_burst_t > 0.0
+                || self.donate_thanks_t > 0.0);
+        if !self.is_mini_active() {
+            if title_tools_animating {
+                subs.push(window::frames().map(Message::AnimTick));
+            } else if continuous_animating {
+                subs.push(Subscription::run(vsync_60fps_stream));
+            }
         }
 
         // Live Mihomo /traffic polling while connected
@@ -974,8 +989,7 @@ impl OrbsiApp {
                             self.donate_thanks_t = 0.0;
                             self.donate_cache.clear();
                         }
-                        self.title_tools_hovered = false;
-                        self.title_tools_t = 0.0;
+                        self.close_title_tools(true);
                         self.view_menu_open = false;
                         self.view_menu_pinned = false;
                         self.view_switcher_hovered = false;
@@ -1085,8 +1099,7 @@ impl OrbsiApp {
                 self.donate_burst_t = 0.0;
                 self.donate_thanks_t = 0.0;
                 self.donate_cache.clear();
-                self.title_tools_hovered = false;
-                self.title_tools_t = 0.0;
+                self.close_title_tools(true);
                 self.close_view_menu();
                 self.view_switcher_hovered = false;
                 self.mini_wave_cache.clear();
@@ -1373,9 +1386,8 @@ impl OrbsiApp {
             Message::EscapePressed => {
                 if self.view_menu_open {
                     self.close_view_menu();
-                } else if self.title_tools_hovered {
-                    self.title_tools_hovered = false;
-                    self.anim_last_tick = Instant::now();
+                } else if self.title_tools_open || self.title_tools_hovered {
+                    self.close_title_tools(false);
                 } else if self.pane != ActivePane::Nodes {
                     self.navigate_to_pane(ActivePane::Nodes, true);
                 }
@@ -1387,8 +1399,7 @@ impl OrbsiApp {
                 self.close_view_menu();
                 self.tutorial_step = Some(0);
                 self.tutorial_cache.clear();
-                self.title_tools_hovered = false;
-                self.title_tools_t = 0.0;
+                self.close_title_tools(true);
                 self.banner_msg = None;
                 Task::none()
             }
@@ -1865,8 +1876,34 @@ impl OrbsiApp {
                 if self.tutorial_step.is_some() && hovered {
                     return Task::none();
                 }
-                if self.title_tools_hovered != hovered {
-                    self.title_tools_hovered = hovered;
+                self.title_tools_hovered = hovered;
+                self.title_tools_hover_gen = self.title_tools_hover_gen.wrapping_add(1);
+                if hovered {
+                    let was_open = self.title_tools_open;
+                    self.title_tools_open = true;
+                    if !was_open && self.title_tools_t < 0.06 {
+                        self.title_tools_t = 0.06;
+                    }
+                    self.anim_last_tick = Instant::now();
+                    Task::none()
+                } else if self.title_tools_open {
+                    let token = self.title_tools_hover_gen;
+                    Task::perform(
+                        async {
+                            tokio::time::sleep(Duration::from_millis(180)).await;
+                        },
+                        move |_| Message::TitleToolsHoverGraceTick(token),
+                    )
+                } else {
+                    Task::none()
+                }
+            }
+            Message::TitleToolsHoverGraceTick(token) => {
+                if token == self.title_tools_hover_gen && !self.title_tools_hovered {
+                    self.title_tools_open = false;
+                    if self.title_tools_t > 0.94 {
+                        self.title_tools_t = 0.94;
+                    }
                     self.anim_last_tick = Instant::now();
                 }
                 Task::none()
@@ -1875,15 +1912,20 @@ impl OrbsiApp {
                 if self.tutorial_step.is_some() {
                     return Task::none();
                 }
-                self.title_tools_hovered = !self.title_tools_hovered;
+                self.title_tools_hover_gen = self.title_tools_hover_gen.wrapping_add(1);
+                let next_open = !self.title_tools_open;
+                self.title_tools_open = next_open;
+                self.title_tools_hovered = next_open;
+                if next_open && self.title_tools_t < 0.06 {
+                    self.title_tools_t = 0.06;
+                } else if !next_open && self.title_tools_t > 0.94 {
+                    self.title_tools_t = 0.94;
+                }
                 self.anim_last_tick = Instant::now();
                 Task::none()
             }
             Message::OpenExternalUrl(url) => {
-                if self.title_tools_hovered {
-                    self.title_tools_hovered = false;
-                    self.anim_last_tick = Instant::now();
-                }
+                self.close_title_tools(false);
                 #[cfg(windows)]
                 window_win::open_external_url(url);
                 #[cfg(not(windows))]
@@ -2236,12 +2278,18 @@ impl OrbsiApp {
                     self.donate_cache.clear();
                 }
 
-                // 3. Titlebar hover-expanding tools capsule (one-shot ~180ms slide, 0% CPU once settled)
-                if self.title_tools_hovered && self.title_tools_t < 1.0 {
-                    self.title_tools_t = (self.title_tools_t + dt * 5.8).min(1.0);
-                } else if !self.title_tools_hovered && self.title_tools_t > 0.0 {
-                    let next = self.title_tools_t - dt * 6.5;
-                    self.title_tools_t = if next <= 0.002 { 0.0 } else { next };
+                // 3. Titlebar hover-expanding tools capsule (critically-damped exponential glide,
+                // symmetric ease-out on open & close, C1-smooth reversal, 0% CPU once settled).
+                let target_tools = if self.title_tools_open { 1.0_f32 } else { 0.0_f32 };
+                if (target_tools - self.title_tools_t).abs() > 0.0 {
+                    let rate = if self.title_tools_open { 20.0_f32 } else { 22.0_f32 };
+                    let factor = 1.0 - (-rate * dt).exp();
+                    let next = self.title_tools_t + (target_tools - self.title_tools_t) * factor;
+                    self.title_tools_t = if (target_tools - next).abs() < 0.004 {
+                        target_tools
+                    } else {
+                        next
+                    };
                 }
 
                 Task::none()
@@ -2470,7 +2518,7 @@ impl OrbsiApp {
         let root = column![
             self.view_titlebar(window_id, pal),
             self.view_hero(pal),
-            container(body).width(Length::Fill).height(Length::Fixed(332.0)),
+            container(body).width(Length::Fill).height(Length::Fixed(336.0)),
             self.view_footer(pal),
         ]
         .width(Length::Fill)
@@ -2512,15 +2560,15 @@ impl OrbsiApp {
             // Highlights bottom-left Tokline ViewSwitcher (1-click cycles to 订阅, caret opens list)
             Rectangle {
                 x: 8.0,
-                y: 490.0,
+                y: 506.0,
                 width: 138.0,
                 height: 34.0,
             }
         } else {
-            // Highlights right-side 3D Earth switch centered at (314, 96)
+            // Highlights right-side 3D Earth switch centered at (314, 108)
             Rectangle {
                 x: 260.0,
-                y: 42.0,
+                y: 54.0,
                 width: 108.0,
                 height: 108.0,
             }
@@ -2690,7 +2738,7 @@ impl OrbsiApp {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .padding(Padding {
-                    top: 164.0,
+                    top: 176.0,
                     right: 16.0,
                     bottom: 0.0,
                     left: 16.0,
@@ -3077,25 +3125,27 @@ impl OrbsiApp {
             .into()
     }
 
-    /// 36px frameless custom titlebar (symmetric with 36px footer).
-    /// Hovering the right-side Settings gear unfolds quick tools (官网 / 引导 / 关于) leftward.
+    /// 48px frameless custom titlebar with even pixel dimensions (32x32 brand logo, 18px title,
+    /// 32x32 square controls, 18px/16px icons).
+    /// Hovering the Settings gear glides quick tools (官网 / 引导 / 关于) leftward in an isolated
+    /// overlay layer with 180ms leave grace and zero sibling re-layout.
     fn view_titlebar(&self, window_id: window::Id, pal: OrbsiPalette) -> Element<'_, Message> {
-        const TITLE_TRAY_W: f32 = 152.0;
+        const TITLE_TRAY_W: f32 = 134.0;
 
         let drag_area = mouse_area(
             row![
                 image(self.logo_handle.clone())
-                    .width(20)
-                    .height(20)
+                    .width(32)
+                    .height(32)
                     .filter_method(image::FilterMethod::Linear),
                 text("Orbsi")
                     .font(FONT_SEMIBOLD)
-                    .size(14)
+                    .size(18)
                     .color(pal.text_primary)
                     .wrapping(text::Wrapping::None),
                 Space::new().width(Length::Fill),
             ]
-            .spacing(7)
+            .spacing(8)
             .align_y(Vertical::Center)
             .height(Length::Fill)
             .width(Length::Fill),
@@ -3104,11 +3154,10 @@ impl OrbsiApp {
 
         let eff = self.display_plan.effective_scale();
         let t = self.title_tools_t.clamp(0.0, 1.0);
-        let ease = 1.0 - (1.0 - t).powi(3);
-        let reveal_w = (TITLE_TRAY_W * ease).round();
+        let reveal_w = TITLE_TRAY_W * t;
         let gear_pane_active =
             self.pane == ActivePane::Settings || self.pane == ActivePane::About;
-        let gear_icon_col = if gear_pane_active || self.title_tools_hovered || t > 0.2 {
+        let gear_icon_col = if gear_pane_active || self.title_tools_open || t > 0.15 {
             pal.accent
         } else {
             pal.text_secondary
@@ -3116,7 +3165,7 @@ impl OrbsiApp {
 
         let has_update_badge = self.has_unskipped_update();
         let gear_icon_el: Element<'_, Message> = if has_update_badge {
-            let dot = container(Space::new().width(5.0).height(5.0)).style(move |_| {
+            let dot = container(Space::new().width(6.0).height(6.0)).style(move |_| {
                 container::Style {
                     background: Some(Background::Color(pal.accent)),
                     border: Border {
@@ -3133,20 +3182,20 @@ impl OrbsiApp {
                     } else {
                         PhosphorIcon::GearSixDuotone
                     },
-                    15.0,
+                    18.0,
                     eff,
                     gear_icon_col,
                 ))
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .align_x(iced::alignment::Horizontal::Center)
+                .align_x(Horizontal::Center)
                 .align_y(Vertical::Center),
                 container(dot)
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .padding(Padding {
-                        top: 3.0,
-                        right: 4.0,
+                        top: 5.0,
+                        right: 5.0,
                         bottom: 0.0,
                         left: 0.0,
                     })
@@ -3163,28 +3212,28 @@ impl OrbsiApp {
                 } else {
                     PhosphorIcon::GearSixDuotone
                 },
-                15.0,
+                18.0,
                 eff,
                 gear_icon_col,
             ))
             .width(Length::Fill)
             .height(Length::Fill)
-            .align_x(iced::alignment::Horizontal::Center)
+            .align_x(Horizontal::Center)
             .align_y(Vertical::Center)
             .into()
         };
 
         let gear_btn = button(gear_icon_el)
-        .width(26)
-        .height(24)
-        .padding(0)
-        .style(move |_, status| flat_icon_btn_style(pal, status, false))
-        .on_press(Message::OpenPane(ActivePane::Settings));
+            .width(32)
+            .height(32)
+            .padding(0)
+            .style(move |_, status| flat_icon_btn_style(pal, status, false))
+            .on_press(Message::OpenPane(ActivePane::Settings));
 
-        // Keep `gear_btn` at a stable child slot (index 1 of `row!`) so its press/hover state
-        // never resets mid-click, while omitting off-screen buttons when collapsed (`reveal_w < 1`)
-        // so `Container::clip` never leaks invisible hit targets onto the titlebar drag area!
-        let show_shell = reveal_w >= 1.0;
+        // Keep `gear_btn` at a stable slot (index 1) and keep border width constant (1px) so
+        // `gear_btn` never shifts horizontally during open/close, while omitting off-screen buttons
+        // at rest (`t < 0.01`) so `clip(true)` never leaks hit targets onto the drag bar.
+        let show_shell = t >= 0.01;
         let tray_interactive = t >= 0.45;
         let tray_slot: Element<'_, Message> = if show_shell {
             let make_pill = |icon: PhosphorIcon,
@@ -3202,7 +3251,7 @@ impl OrbsiApp {
                                 .color(fg)
                                 .wrapping(text::Wrapping::None),
                         ]
-                        .spacing(3)
+                        .spacing(2)
                         .align_y(Vertical::Center),
                     )
                     .width(Length::Fill)
@@ -3210,8 +3259,8 @@ impl OrbsiApp {
                     .align_x(Horizontal::Center)
                     .align_y(Vertical::Center),
                 )
-                .width(Length::Fixed(46.0))
-                .height(Length::Fixed(20.0))
+                .width(Length::Fixed(42.0))
+                .height(Length::Fixed(26.0))
                 .padding(0)
                 .style(move |_, status| {
                     let bg = match status {
@@ -3225,7 +3274,7 @@ impl OrbsiApp {
                         background: bg,
                         text_color: fg,
                         border: Border {
-                            radius: Radius::from(5.0),
+                            radius: Radius::from(6.0),
                             ..Default::default()
                         },
                         shadow: Shadow::default(),
@@ -3253,7 +3302,7 @@ impl OrbsiApp {
                 self.pane == ActivePane::About || has_update_badge,
                 Message::OpenPane(ActivePane::About),
             );
-            let inner_div = container(Space::new().width(1.0).height(12.0)).style(move |_| {
+            let inner_div = container(Space::new().width(1.0).height(14.0)).style(move |_| {
                 container::Style {
                     background: Some(Background::Color(pal.border)),
                     ..Default::default()
@@ -3270,25 +3319,25 @@ impl OrbsiApp {
             .spacing(2)
             .align_y(Vertical::Center)
             .width(Length::Fixed(TITLE_TRAY_W))
-            .height(Length::Fixed(24.0));
+            .height(Length::Fixed(32.0));
 
             container(tray_inner)
                 .width(Length::Fixed(reveal_w))
-                .height(Length::Fixed(24.0))
+                .height(Length::Fixed(32.0))
                 .clip(true)
                 .align_x(Horizontal::Right)
                 .align_y(Vertical::Center)
                 .into()
         } else {
-            Space::new().width(0.0).height(24.0).into()
+            Space::new().width(0.0).height(32.0).into()
         };
 
         let capsule_bg = Color {
-            a: ease * if pal.is_dark { 0.92 } else { 0.96 },
+            a: t * if pal.is_dark { 0.96 } else { 0.98 },
             ..pal.pill_bg
         };
         let capsule_border = Color {
-            a: ease,
+            a: t,
             ..pal.border
         };
 
@@ -3297,35 +3346,40 @@ impl OrbsiApp {
                 .spacing(0)
                 .align_y(Vertical::Center),
         )
-        .height(Length::Fixed(24.0))
+        .height(Length::Fixed(34.0))
         .style(move |_| container::Style {
             background: show_shell.then_some(Background::Color(capsule_bg)),
             border: Border {
-                width: if show_shell { 1.0 } else { 0.0 },
+                width: 1.0,
                 color: capsule_border,
-                radius: Radius::from(7.0),
+                radius: Radius::from(8.0),
             },
             ..Default::default()
         });
 
-        let title_tools = mouse_area(tools_capsule)
-            .on_enter(Message::TitleToolsHoverChanged(true))
-            .on_exit(Message::TitleToolsHoverChanged(false));
+        // Full 47px-tall hover corridor prevents vertical jitter when moving between gear & pills
+        let title_tools = mouse_area(
+            container(tools_capsule)
+                .height(Length::Fixed(47.0))
+                .align_y(Vertical::Center),
+        )
+        .on_enter(Message::TitleToolsHoverChanged(true))
+        .on_exit(Message::TitleToolsHoverChanged(false));
 
         let mini_btn = button(
             container(phosphor(
                 PhosphorIcon::PictureInPictureDuotone,
-                15.0,
+                18.0,
                 eff,
                 pal.text_secondary,
             ))
             .width(Length::Fill)
             .height(Length::Fill)
-            .align_x(iced::alignment::Horizontal::Center)
+            .align_x(Horizontal::Center)
             .align_y(Vertical::Center),
         )
-        .width(26)
-        .height(24)
+        .width(32)
+        .height(32)
         .padding(0)
         .style(move |_, status| flat_icon_btn_style(pal, status, false))
         .on_press(Message::EnterMiniMode(true));
@@ -3333,17 +3387,17 @@ impl OrbsiApp {
         let min_btn = button(
             container(phosphor(
                 PhosphorIcon::MinusRegular,
-                13.0,
+                16.0,
                 eff,
                 pal.text_secondary,
             ))
             .width(Length::Fill)
             .height(Length::Fill)
-            .align_x(iced::alignment::Horizontal::Center)
+            .align_x(Horizontal::Center)
             .align_y(Vertical::Center),
         )
-        .width(26)
-        .height(24)
+        .width(32)
+        .height(32)
         .padding(0)
         .style(move |_, status| flat_icon_btn_style(pal, status, false))
         .on_press(Message::MinimizeWindow);
@@ -3351,42 +3405,69 @@ impl OrbsiApp {
         let close_btn = button(
             container(phosphor(
                 PhosphorIcon::XRegular,
-                13.0,
+                16.0,
                 eff,
                 pal.text_secondary,
             ))
             .width(Length::Fill)
             .height(Length::Fill)
-            .align_x(iced::alignment::Horizontal::Center)
+            .align_x(Horizontal::Center)
             .align_y(Vertical::Center),
         )
-        .width(26)
-        .height(24)
+        .width(32)
+        .height(32)
         .padding(0)
         .style(move |_, status| flat_icon_btn_style(pal, status, true))
         .on_press(Message::CloseRequested(window_id));
 
-        let content = row![drag_area, title_tools, mini_btn, min_btn, close_btn]
-            .spacing(2)
-            .align_y(Vertical::Center)
+        // Base titlebar row holds stable-width placeholders; `title_tools` sits in an isolated
+        // overlay layer so gliding leftward never re-layouts `drag_area` or shifts any sibling.
+        let base_row = row![
+            drag_area,
+            Space::new().width(34.0),
+            mini_btn,
+            min_btn,
+            close_btn,
+        ]
+        .spacing(2)
+        .align_y(Vertical::Center)
+        .height(Length::Fixed(47.0))
+        .padding(Padding {
+            top: 0.0,
+            right: 6.0,
+            bottom: 0.0,
+            left: 10.0,
+        });
+
+        // Right offset aligns the overlay gear_btn exactly over the 34px slot:
+        // right pad 6 + close 32 + gap 2 + min 32 + gap 2 + mini 32 + gap 2 = 108px
+        let tools_overlay = container(title_tools)
+            .width(Length::Fill)
+            .height(Length::Fixed(47.0))
             .padding(Padding {
                 top: 0.0,
-                right: 8.0,
+                right: 108.0,
                 bottom: 0.0,
-                left: 12.0,
-            });
+                left: 0.0,
+            })
+            .align_x(Horizontal::Right)
+            .align_y(Vertical::Center);
+
+        let bar_content = stack![base_row, tools_overlay]
+            .width(Length::Fill)
+            .height(Length::Fixed(47.0));
 
         column![
-            container(content)
+            container(bar_content)
                 .width(Length::Fill)
-                .height(Length::Fixed(35.0))
+                .height(Length::Fixed(47.0))
                 .style(move |_| container::Style {
                     background: Some(Background::Color(pal.titlebar_bg)),
                     ..Default::default()
                 }),
             hairline(pal.border_subtle),
         ]
-        .height(Length::Fixed(36.0))
+        .height(Length::Fixed(48.0))
         .into()
     }
 
@@ -4103,7 +4184,7 @@ impl OrbsiApp {
 
         let mut pane_col = column![mode_row, subhead]
             .width(Length::Fill)
-            .height(Length::Fixed(332.0));
+            .height(Length::Fixed(336.0));
         if let Some((is_err, msg)) = &self.banner_msg {
             pane_col = pane_col.push(
                 container(banner_box(
@@ -4341,12 +4422,12 @@ impl OrbsiApp {
             header,
             scrollable(body)
                 .width(Length::Fill)
-                .height(Length::Fixed(296.0))
+                .height(Length::Fixed(300.0))
                 .direction(thin_v_scroll())
                 .style(move |_, _| thin_scrollbar_style(pal)),
         ]
         .width(Length::Fill)
-        .height(Length::Fixed(332.0))
+        .height(Length::Fixed(336.0))
         .into()
     }
 
@@ -4713,12 +4794,12 @@ impl OrbsiApp {
             header,
             scrollable(body)
                 .width(Length::Fill)
-                .height(Length::Fixed(296.0))
+                .height(Length::Fixed(300.0))
                 .direction(thin_v_scroll())
                 .style(move |_, _| thin_scrollbar_style(pal)),
         ]
         .width(Length::Fill)
-        .height(Length::Fixed(332.0))
+        .height(Length::Fixed(336.0))
         .into()
     }
 
@@ -5388,12 +5469,12 @@ impl OrbsiApp {
             header,
             scrollable(body)
                 .width(Length::Fill)
-                .height(Length::Fixed(296.0))
+                .height(Length::Fixed(300.0))
                 .direction(thin_v_scroll())
                 .style(move |_, _| thin_scrollbar_style(pal)),
         ]
         .width(Length::Fill)
-        .height(Length::Fixed(332.0))
+        .height(Length::Fixed(336.0))
         .into()
     }
 
@@ -5453,11 +5534,20 @@ impl OrbsiApp {
         let has_update = self.has_unskipped_update();
 
         let panel_bg = if pal.is_dark {
-            Color::from_rgb8(22, 25, 33)
+            Color::from_rgb8(24, 28, 38)
         } else {
-            pal.surface_card
+            Color::WHITE
         };
-        let panel_border = pal.border;
+        let panel_border = if pal.is_dark {
+            Color::from_rgb8(50, 58, 74)
+        } else {
+            Color::from_rgb8(212, 219, 232)
+        };
+        let outer_rim = if pal.is_dark {
+            Color::from_rgba(0.0, 0.0, 0.0, 0.36)
+        } else {
+            Color::from_rgba(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.08)
+        };
 
         let mut items = column![].spacing(2).width(Length::Fill);
         for view in ActivePane::ALL {
@@ -5532,34 +5622,41 @@ impl OrbsiApp {
             items = items.push(btn);
         }
 
+        // IMPORTANT: Keep `shadow: Shadow::default()` on all iced_tiny_skia overlays!
+        // `iced_tiny_skia 0.14` renders non-empty `Shadow` with an unclipped `draw_pixmap(..., None)`
+        // outside partial damage rects, causing alpha to stack into a solid black halo on hover.
+        // Instead, a crisp 2-layer bordered elevation frame is 100% clipped & artifact-free.
+        let inner_card = container(items)
+            .width(Length::Fixed(103.0))
+            .padding(4)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(panel_bg)),
+                border: Border {
+                    width: 1.0,
+                    color: panel_border,
+                    radius: Radius::from(8.0),
+                },
+                shadow: Shadow::default(),
+                ..Default::default()
+            });
+
         let menu_card = mouse_area(
-            container(items)
-                .width(Length::Fixed(103.0))
-                .padding(4)
+            container(inner_card)
+                .padding(1)
                 .style(move |_| container::Style {
-                    background: Some(Background::Color(panel_bg)),
+                    background: Some(Background::Color(outer_rim)),
                     border: Border {
-                        width: 1.0,
-                        color: panel_border,
-                        radius: Radius::from(8.0),
+                        radius: Radius::from(9.0),
+                        ..Default::default()
                     },
-                    shadow: Shadow {
-                        color: Color::from_rgba(
-                            0.0,
-                            0.0,
-                            0.0,
-                            if pal.is_dark { 0.45 } else { 0.14 },
-                        ),
-                        offset: iced::Vector::new(0.0, 4.0),
-                        blur_radius: 12.0,
-                    },
+                    shadow: Shadow::default(),
                     ..Default::default()
                 }),
         )
         .on_enter(Message::ViewMenuHoverChanged(true))
         .on_exit(Message::ViewMenuHoverChanged(false));
 
-        // Click-away covers ONLY the 488px region above the 40px footer so the footer switcher
+        // Click-away covers ONLY the 504px region above the 40px footer so the footer switcher
         // itself remains 100% interactive & hoverable underneath!
         let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
             .on_press(Message::CloseViewMenu);
@@ -5570,8 +5667,8 @@ impl OrbsiApp {
             .padding(Padding {
                 top: 0.0,
                 right: 0.0,
-                bottom: 0.0,
-                left: 12.0,
+                bottom: 4.0,
+                left: 11.0,
             })
             .align_x(Horizontal::Left)
             .align_y(Vertical::Bottom);

@@ -62,6 +62,7 @@ const ORBSI_32_PNG: &[u8] = include_bytes!("../../../assets/orbsi-32.png");
 const ORBSI_40_PNG: &[u8] = include_bytes!("../../../assets/orbsi-40.png");
 const ORBSI_48_PNG: &[u8] = include_bytes!("../../../assets/orbsi-48.png");
 const ORBSI_64_PNG: &[u8] = include_bytes!("../../../assets/orbsi-64.png");
+const ORBSI_256_PNG: &[u8] = include_bytes!("../../../assets/orbsi-256.png");
 
 /// Picks the exact supersampled raster PNG closest to the rendered physical pixel size
 /// so GPU bilinear sampling stays near 1:1 (razor-sharp titlebar logo across 100%-250% DPI).
@@ -72,10 +73,12 @@ pub fn logo_handle_for_physical_px(phys_px: u32) -> image::Handle {
         ORBSI_32_PNG
     } else if phys_px <= 42 {
         ORBSI_40_PNG
-    } else if phys_px <= 54 {
+    } else if phys_px <= 52 {
         ORBSI_48_PNG
-    } else {
+    } else if phys_px <= 68 {
         ORBSI_64_PNG
+    } else {
+        ORBSI_256_PNG
     };
     image::Handle::from_bytes(bytes)
 }

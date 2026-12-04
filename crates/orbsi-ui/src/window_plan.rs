@@ -1,20 +1,20 @@
 use orbsi_core::config::MiniStyle;
 
-/// Base design-space dimensions: compact 7:10 portrait (376 x 528, ratio 0.712, multiples of 8).
+/// Base design-space dimensions: compact portrait (376 x 544, both exact multiples of 8).
 ///
-/// Vertical rhythm (all even integers, symmetric 36px top/bottom caps, 50% dominant workspace):
-/// - Titlebar:         36 px  ( 6.8%)
-/// - Unified Hero:    120 px  (22.7%)
-/// - Lower workspace: 336 px  (63.6%) -> Mode 40 + Subhead 32 + 6x44 Node List 264 (or Drawer 36 + Body 300)
-/// - Bottom footer:    36 px  ( 6.8%)
-/// Total:             376 x 528 design px
+/// Vertical rhythm (every band is a multiple of 8):
+/// - Titlebar:         48 px  (32x32 brand logo & 32x32 even controls)
+/// - Unified Hero:    120 px
+/// - Lower workspace: 336 px  -> Mode 40 + Subhead 32 + 6x44 Node List 264 (or Drawer 36 + Body 300)
+/// - Bottom footer:    40 px  (Tokline-style 3-segment switcher + Theme & Donate pills)
+/// Total:             376 x 544 design px
 pub const DESIGN_WIDTH: f32 = 376.0;
-pub const DESIGN_HEIGHT: f32 = 528.0;
+pub const DESIGN_HEIGHT: f32 = 544.0;
 
 /// Exact design-space center of the main window's titlebar shrink (PiP) button.
-/// Right border 1 + right pad 8 + close 26 + gap 2 + min 26 + gap 2 + half mini 13 = 78 from right.
-pub const MAIN_SHRINK_CENTER_X: f32 = DESIGN_WIDTH - 78.0;
-pub const MAIN_SHRINK_CENTER_Y: f32 = 18.0;
+/// Right border 1 + right pad 6 + close 32 + gap 2 + min 32 + gap 2 + half mini 16 = 91 from right.
+pub const MAIN_SHRINK_CENTER_X: f32 = DESIGN_WIDTH - 91.0;
+pub const MAIN_SHRINK_CENTER_Y: f32 = 24.0;
 
 /// Tokline-style floating speed strip design dimensions.
 /// Compact height = 31px (Windows SM_CYMIN floor); Meter height = 42px (narrow stacked card).
@@ -246,7 +246,7 @@ mod tests {
         assert!((p.app_scale_factor - 1.15).abs() < 0.001);
         assert_eq!(p.effective_scale_percent, 173);
         assert_eq!(p.target_phys_w, 649);
-        assert_eq!(p.target_phys_h, 911);
+        assert_eq!(p.target_phys_h, 938);
         assert!(p.target_phys_h <= (p.monitor.work_h as f32 * 0.87) as u32);
     }
 
@@ -254,18 +254,18 @@ mod tests {
     fn preserves_exact_1x_hinting_on_1080p_and_768p_at_100_percent() {
         let p1080 = plan_for_monitor(mon(1920, 1080, 96), 100, None);
         assert!((p1080.app_scale_factor - 1.0).abs() < 0.001);
-        assert_eq!((p1080.target_phys_w, p1080.target_phys_h), (376, 528));
+        assert_eq!((p1080.target_phys_w, p1080.target_phys_h), (376, 544));
 
         let p768 = plan_for_monitor(mon(1366, 768, 96), 100, None);
         assert!((p768.app_scale_factor - 1.0).abs() < 0.001);
-        assert_eq!((p768.target_phys_w, p768.target_phys_h), (376, 528));
+        assert_eq!((p768.target_phys_w, p768.target_phys_h), (376, 544));
     }
 
     #[test]
     fn clamps_safely_on_1080p_at_200_dpi_and_150_dpi_with_130_text_scale() {
         let p200 = plan_for_monitor(mon(1920, 1080, 192), 100, None);
         assert!(p200.target_phys_h <= (p200.monitor.work_h as f32 * 0.865) as u32);
-        assert!(p200.app_scale_factor >= 0.78 && p200.app_scale_factor <= 0.82);
+        assert!(p200.app_scale_factor >= 0.76 && p200.app_scale_factor <= 0.82);
 
         let p150_130 = plan_for_monitor(mon(1920, 1080, 144), 130, None);
         assert!(p150_130.target_phys_h <= (p150_130.monitor.work_h as f32 * 0.865) as u32);
