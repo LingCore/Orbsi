@@ -17,11 +17,12 @@ use crate::helper_proto::{
     HELPER_PROTOCOL_VERSION,
 };
 use crate::parser::{
-    build_runtime_config, decode_base64_utf8, decode_percent_utf8, RuntimeConfigOptions,
+    build_runtime_config, decode_base64_utf8, decode_percent_utf8, pick_default_node,
+    RuntimeConfigOptions,
 };
 use crate::win_net::{
-    flush_windows_dns_cache, install_helper_via_uac, is_process_elevated, is_tun_adapter_up,
-    query_helper_state, HelperServiceState,
+    flush_windows_dns_cache, has_operational_physical_nic, install_helper_via_uac,
+    is_process_elevated, is_tun_adapter_up, query_helper_state, HelperServiceState,
 };
 
 #[derive(Debug, Clone)]
@@ -223,6 +224,18 @@ impl ProxyEngine {
         raw_profile_yaml: &str,
         settings: &AppSettings,
     ) -> Result<ActiveSession, String> {
+        self.start_tun_with_uac(raw_profile_yaml, settings, true).await
+    }
+
+    /// Starts Mihomo in pure TUN mode with explicit control over whether one-time UAC helper
+    /// installation is allowed (`allow_uac == false` is used for silent `--autostart` boot
+    /// reconnection so Windows login is never interrupted by a UAC prompt).
+    pub async fn start_tun_with_uac(
+        &self,
+        raw_profile_yaml: &str,
+        settings: &AppSettings,
+        allow_uac: bool,
+    ) -> Result<ActiveSession, String> {
         self.stop_tun().await;
 
         let core = locate_and_verify_core(&self.paths)?;
@@ -250,7 +263,7 @@ impl ProxyEngine {
         )?;
 
         // Decide launch strategy: Helper Service (preferred) -> Direct if already Admin -> One-time UAC helper install
-        let helper_port = self.ensure_helper_if_needed(&core.path).await?;
+        let helper_port = self.ensure_helper_if_needed(&core.path, allow_uac).await?;
 
         // When using the LocalSystem helper service from Portable mode OR a custom ORBSI_DATA_DIR
         // outside `%LOCALAPPDATA%\Orbsi`, stage ONLY the ephemeral runtime dir inside
@@ -283,6 +296,9 @@ impl ProxyEngine {
                 self.paths.runtime_log_path(),
             )
         };
+
+        // Remove any 0-byte / truncated GeoDB files left behind by previous interrupted runs.
+        cleanup_empty_geodb_files(&launch_home_dir);
 
         fs::write(&launch_cfg_path, built.yaml.as_bytes())
             .map_err(|e| format!("写入运行配置失败: {e}"))?;
@@ -320,11 +336,11 @@ impl ProxyEngine {
                     }
                 }
                 self.stop_tun().await;
-                let tail = read_log_tail(&launch_log_path, 8);
-                return Err(if tail.is_empty() {
+                let summary = format_mihomo_log_summary(&launch_log_path);
+                return Err(if summary.is_empty() {
                     err
                 } else {
-                    format!("{err}\n内核日志: {tail}")
+                    format!("{err}\n内核日志: {summary}")
                 });
             }
         };
@@ -382,10 +398,11 @@ impl ProxyEngine {
 
         // Align BOTH `primary_group` and built-in `GLOBAL` onto the active node WITHOUT killing
         // brand-new in-flight connections or cold `.mrs` rule-provider downloads.
+        let fallback_node = pick_default_node(&built.nodes);
         let effective_node = settings
             .selected_node
             .as_deref()
-            .or_else(|| built.nodes.first().map(|n| n.name.as_str()));
+            .or(fallback_node.as_deref());
         if let Some(node) = effective_node {
             let _ = self.sync_initial_node(&session, node).await;
         }
@@ -460,6 +477,46 @@ impl ProxyEngine {
                     flush_windows_dns_cache();
                 }
             }
+        }
+    }
+
+    /// Prepares silent `--autostart` boot reconnection sequentially:
+    /// 1) Cleans up any orphaned helper core first (zero race with `start_tun`).
+    /// 2) Waits cleanly for `OrbsiTunHelper` (auto-start service) or an elevated token AND a
+    ///    physical network adapter to come UP after Windows login, never popping UAC.
+    pub async fn wait_boot_reconnect_ready(&self) -> bool {
+        self.cleanup_orphan_helper_core().await;
+
+        let started = tokio::time::Instant::now();
+        let helper_deadline = started + Duration::from_secs(15);
+        let nic_wait_limit = Duration::from_secs(10);
+
+        loop {
+            let elevated = is_process_elevated();
+            let helper_ready = if elevated {
+                true
+            } else {
+                match query_helper_state() {
+                    HelperServiceState::Running { port } => self.helper_ping(port).await.is_ok(),
+                    HelperServiceState::InstalledStopped => false,
+                    // Helper is not installed at all -> do not stall or trigger UAC at login
+                    HelperServiceState::NotInstalled => return false,
+                }
+            };
+
+            if helper_ready {
+                let nic_up = has_operational_physical_nic();
+                if nic_up || started.elapsed() >= nic_wait_limit {
+                    // Brief settle beat for Windows DHCP/NLA routes right after logon
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    return true;
+                }
+            }
+
+            if tokio::time::Instant::now() >= helper_deadline {
+                return helper_ready;
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
         }
     }
 
@@ -819,7 +876,11 @@ impl ProxyEngine {
         }
     }
 
-    async fn ensure_helper_if_needed(&self, core_exe: &Path) -> Result<Option<u16>, String> {
+    async fn ensure_helper_if_needed(
+        &self,
+        core_exe: &Path,
+        allow_uac: bool,
+    ) -> Result<Option<u16>, String> {
         // 1. If OrbsiTunHelper service is already running & healthy -> use it immediately (0 UAC!)
         if let HelperServiceState::Running { port } = query_helper_state() {
             if self.helper_ping(port).await.is_ok() {
@@ -830,6 +891,10 @@ impl ProxyEngine {
         // 2. If user already ran orbsi.exe as Administrator -> direct TUN launch works without UAC
         if is_process_elevated() {
             return Ok(None);
+        }
+
+        if !allow_uac {
+            return Err("TUN 权限服务未就绪，请打开 Orbsi 手动连接".to_string());
         }
 
         // 3. Standard non-admin user: trigger one-time UAC install of OrbsiTunHelper
@@ -1200,13 +1265,91 @@ fn generate_secret() -> String {
     format!("orbsi-{:x}-{:x}", std::process::id(), nanos)
 }
 
-fn read_log_tail(path: &Path, max_lines: usize) -> String {
+fn cleanup_empty_geodb_files(home_dir: &Path) {
+    for name in ["country.mmdb", "Country.mmdb", "geoip.dat", "geosite.dat", "ASN.mmdb"] {
+        let p = home_dir.join(name);
+        if let Ok(meta) = fs::metadata(&p) {
+            if meta.is_file() && meta.len() == 0 {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+/// Condenses raw Mihomo stdout/stderr log lines into a short, legible error summary:
+/// strips verbose nanosecond `time="..."` prefixes, prioritizes `fatal`/`error`/`warning` lines,
+/// and caps total length so UI error banners never overflow the window.
+fn format_mihomo_log_summary(path: &Path) -> String {
     let Ok(raw) = fs::read_to_string(path) else {
         return String::new();
     };
-    let lines: Vec<&str> = raw.lines().collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..].join(" | ")
+    summarize_mihomo_log_text(&raw)
+}
+
+fn summarize_mihomo_log_text(raw: &str) -> String {
+    let mut urgent: Vec<String> = Vec::new();
+    let mut info: Vec<String> = Vec::new();
+
+    for raw_line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let cleaned = strip_mihomo_time_prefix(raw_line);
+        let lower = cleaned.to_ascii_lowercase();
+        let formatted = format_compact_log_line(cleaned);
+        if lower.contains("level=fatal")
+            || lower.contains("level=error")
+            || lower.contains("level=warning")
+            || lower.contains("fatal")
+            || lower.contains("error")
+        {
+            urgent.push(formatted);
+        } else {
+            info.push(formatted);
+        }
+    }
+
+    let picked: Vec<String> = if !urgent.is_empty() {
+        let start = urgent.len().saturating_sub(3);
+        urgent[start..].to_vec()
+    } else {
+        let start = info.len().saturating_sub(2);
+        info[start..].to_vec()
+    };
+
+    let joined = picked.join(" | ");
+    let mut out = String::new();
+    for (i, ch) in joined.chars().enumerate() {
+        if i >= 220 {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn strip_mihomo_time_prefix(line: &str) -> &str {
+    if let Some(rest) = line.strip_prefix("time=\"") {
+        if let Some(end_quote) = rest.find('"') {
+            return rest[end_quote + 1..].trim_start();
+        }
+    }
+    line
+}
+
+fn format_compact_log_line(line: &str) -> String {
+    if let Some(msg_idx) = line.find("msg=") {
+        let level = line[..msg_idx]
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("level="))
+            .unwrap_or("");
+        let msg = line[msg_idx + 4..].trim().trim_matches('"');
+        if !level.is_empty() && !msg.is_empty() {
+            return format!("[{level}] {msg}");
+        }
+        if !msg.is_empty() {
+            return msg.to_string();
+        }
+    }
+    line.to_string()
 }
 
 fn extract_subscription_title(headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -1324,5 +1467,16 @@ mod tests {
             Path::new(r"D:\Portable\Orbsi\data\runtime"),
             Path::new(r"C:\Users\Demo\AppData\Local\Orbsi")
         ));
+    }
+
+    #[test]
+    fn summarizes_mihomo_log_stripping_timestamps_and_prioritizing_warnings() {
+        let sample = concat!(
+            "time=\"2026-12-05T11:25:46.092829300+08:00\" level=info msg=\"Start initial configuration in progress\"\n",
+            "time=\"2026-12-05T11:25:46.101463600+08:00\" level=info msg=\"Geodata Loader mode: memconservative\"\n",
+            "time=\"2026-12-05T11:25:46.103986600+08:00\" level=warning msg=\"MMDB invalid, remove and download\"\n"
+        );
+        let summary = summarize_mihomo_log_text(sample);
+        assert_eq!(summary, "[warning] MMDB invalid, remove and download");
     }
 }

@@ -361,6 +361,58 @@ pub fn is_tun_adapter_up(_alias: &str) -> bool {
     true
 }
 
+/// Checks whether at least one hardware Ethernet or Wi-Fi adapter is operationally UP
+/// (`IfOperStatusUp`), so `--autostart` boot reconnection can wait cleanly for Windows DHCP/Wi-Fi
+/// before bringing up TUN.
+#[cfg(windows)]
+pub fn has_operational_physical_nic() -> bool {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
+    unsafe {
+        let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table_ptr) != 0 || table_ptr.is_null() {
+            return true;
+        }
+        let num = (*table_ptr).NumEntries as usize;
+        let rows = std::slice::from_raw_parts(
+            (*table_ptr).Table.as_ptr() as *const MIB_IF_ROW2,
+            num,
+        );
+        let found = rows.iter().any(|row| {
+            if row.OperStatus != IfOperStatusUp {
+                return false;
+            }
+            // MIB_IF_TYPE_ETHERNET_CSMACD = 6, IF_TYPE_IEEE80211 = 71
+            if row.Type != 6 && row.Type != 71 {
+                return false;
+            }
+            let flags = row.InterfaceAndOperStatusFlags._bitfield;
+            let is_hardware = (flags & 0x01) != 0;
+            let is_filter = (flags & 0x02) != 0;
+            if !is_hardware || is_filter {
+                return false;
+            }
+            let len = row
+                .Alias
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(row.Alias.len());
+            let name = String::from_utf16_lossy(&row.Alias[..len]);
+            !name.eq_ignore_ascii_case("Orbsi")
+        });
+        FreeMibTable(table_ptr as *const _);
+        found
+    }
+}
+
+#[cfg(not(windows))]
+pub fn has_operational_physical_nic() -> bool {
+    true
+}
+
 #[cfg(windows)]
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

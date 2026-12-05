@@ -98,6 +98,10 @@ pub struct AppSettings {
     /// Whether Orbsi launches silently to the system tray on Windows sign-in (`--autostart`).
     #[serde(default)]
     pub launch_on_startup: bool,
+    /// Whether TUN was actively connected before Orbsi exited / Windows shut down;
+    /// automatically restored on `--autostart` once the helper service and NIC are ready.
+    #[serde(default)]
+    pub last_connected: bool,
     /// Whether Orbsi checks for newer releases automatically.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
@@ -124,6 +128,7 @@ impl Default for AppSettings {
             disclaimer_accepted: false,
             onboarding_done: false,
             launch_on_startup: false,
+            last_connected: false,
             auto_check_updates: true,
             active_profile_id: None,
             selected_node: None,
@@ -341,4 +346,28 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     fs::rename(&tmp, path).map_err(|e| format!("替换目标文件失败: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_last_connected_defaults_false_and_persists_cleanly() {
+        // Legacy v0.1.1 settings.json without `last_connected` must deserialize cleanly as false
+        let legacy: AppSettings = serde_json::from_str(r#"{"launch_on_startup":true}"#).unwrap();
+        assert!(legacy.launch_on_startup);
+        assert!(!legacy.last_connected);
+
+        let dir = std::env::temp_dir().join(format!("orbsi-cfg-test-{}", std::process::id()));
+        let paths = AppPaths::from_root(dir.clone()).unwrap();
+        let mut s = AppSettings::default();
+        s.launch_on_startup = true;
+        s.last_connected = true;
+        paths.save_settings(&s).unwrap();
+        let loaded = paths.load_settings();
+        assert!(loaded.launch_on_startup);
+        assert!(loaded.last_connected);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

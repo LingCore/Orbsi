@@ -15,7 +15,10 @@ use orbsi_core::config::{
 };
 use orbsi_core::core_binary::{locate_and_verify_core, locate_helper_exe};
 use orbsi_core::mihomo::{FetchedSubscription, ProxyEngine, TrafficSample};
-use orbsi_core::parser::{looks_like_proxy_uri_list, parse_subscription_content};
+use orbsi_core::parser::{
+    is_info_placeholder_node, looks_like_proxy_uri_list, parse_subscription_content,
+    pick_default_node,
+};
 use orbsi_core::updater::{
     check_for_update, detect_install_kind, download_and_verify_asset,
     launch_prepared_update, package_target_path,
@@ -188,6 +191,7 @@ pub enum Message {
     TutorialPrev,
     TutorialSkip,
     ToggleConnect,
+    BootAutoReconnectReady(bool),
     EarthHoverChanged(bool),
     ConnectDone {
         gen_id: u64,
@@ -552,12 +556,21 @@ impl OrbsiApp {
         };
         app.sync_tray();
 
-        let cleanup_task = Task::perform(
-            async move {
-                engine.cleanup_orphan_helper_core().await;
-            },
-            |_| Message::Noop,
-        );
+        let should_auto_reconnect =
+            silent_autostart && app.settings.last_connected && app.active_raw_yaml.is_some();
+        let boot_core_task = if should_auto_reconnect {
+            Task::perform(
+                async move { engine.wait_boot_reconnect_ready().await },
+                Message::BootAutoReconnectReady,
+            )
+        } else {
+            Task::perform(
+                async move {
+                    engine.cleanup_orphan_helper_core().await;
+                },
+                |_| Message::Noop,
+            )
+        };
 
         let startup_task = if auto_updates {
             let delay = if std::env::var_os("ORBSI_UPDATE_FEED").is_some() {
@@ -567,7 +580,7 @@ impl OrbsiApp {
             };
             Task::batch([
                 open_main.discard(),
-                cleanup_task,
+                boot_core_task,
                 Task::perform(
                     async move {
                         tokio::time::sleep(delay).await;
@@ -576,7 +589,7 @@ impl OrbsiApp {
                 ),
             ])
         } else {
-            Task::batch([open_main.discard(), cleanup_task])
+            Task::batch([open_main.discard(), boot_core_task])
         };
 
         (app, startup_task)
@@ -709,6 +722,11 @@ impl OrbsiApp {
     fn active_node(&self) -> Option<&NodeItem> {
         let sel = self.settings.selected_node.as_deref();
         sel.and_then(|name| self.nodes.iter().find(|n| n.name == name))
+            .or_else(|| {
+                self.nodes
+                    .iter()
+                    .find(|n| !is_info_placeholder_node(&n.name))
+            })
             .or_else(|| self.nodes.first())
     }
 
@@ -1606,6 +1624,18 @@ impl OrbsiApp {
                 };
                 self.start_connect(raw_yaml)
             }
+            Message::BootAutoReconnectReady(ready) => {
+                if !ready
+                    || !self.settings.last_connected
+                    || !matches!(self.conn, ConnState::Disconnected)
+                {
+                    return Task::none();
+                }
+                let Some(raw_yaml) = self.active_raw_yaml.clone() else {
+                    return Task::none();
+                };
+                self.start_connect_internal(raw_yaml, false)
+            }
 
             Message::ConnectDone { gen_id, result } => {
                 // Discard stale async connect results (e.g. user clicked cancel or switched profile mid-connect)
@@ -1626,6 +1656,10 @@ impl OrbsiApp {
                         self.core_version_label = format!("Mihomo {ver}");
                         self.helper_state = query_helper_state();
                         self.conn = ConnState::Connected { core_version: ver };
+                        if !self.settings.last_connected {
+                            self.settings.last_connected = true;
+                            self.save_settings_quiet();
+                        }
                         self.banner_msg = None;
                         self.traffic_miss_count = 0;
                         self.anim_last_tick = Instant::now();
@@ -1938,7 +1972,7 @@ impl OrbsiApp {
                 Ok(raw) => match parse_subscription_content(&raw) {
                     Ok(parsed) => {
                         self.settings.active_profile_id = Some(id);
-                        self.settings.selected_node = parsed.nodes.first().map(|n| n.name.clone());
+                        self.settings.selected_node = pick_default_node(&parsed.nodes);
                         self.nodes = parsed.nodes;
                         self.active_raw_yaml = Some(raw.clone());
                         self.node_query.clear();
@@ -2695,6 +2729,10 @@ impl OrbsiApp {
     }
 
     fn start_connect(&mut self, raw_yaml: String) -> Task<Message> {
+        self.start_connect_internal(raw_yaml, true)
+    }
+
+    fn start_connect_internal(&mut self, raw_yaml: String, allow_uac: bool) -> Task<Message> {
         self.connect_gen = self.connect_gen.wrapping_add(1);
         let gen_id = self.connect_gen;
         self.system_proxy_warning = detect_system_proxy_warning();
@@ -2712,7 +2750,7 @@ impl OrbsiApp {
         Task::perform(
             async move {
                 engine
-                    .start_tun(&raw_yaml, &settings)
+                    .start_tun_with_uac(&raw_yaml, &settings, allow_uac)
                     .await
                     .map(|s| s.core_version)
             },
@@ -2723,6 +2761,10 @@ impl OrbsiApp {
     fn start_disconnect(&mut self) -> Task<Message> {
         self.connect_gen = self.connect_gen.wrapping_add(1);
         self.conn = ConnState::Disconnected;
+        if self.settings.last_connected {
+            self.settings.last_connected = false;
+            self.save_settings_quiet();
+        }
         self.speed_down_bps = 0;
         self.speed_up_bps = 0;
         for v in self.speed_history.iter_mut() {
@@ -2781,8 +2823,11 @@ impl OrbsiApp {
         self.settings.active_profile_id = Some(id);
         let prev_sel = self.settings.selected_node.clone();
         self.settings.selected_node = prev_sel
-            .filter(|n| parsed.nodes.iter().any(|item| &item.name == n))
-            .or_else(|| parsed.nodes.first().map(|n| n.name.clone()));
+            .filter(|n| {
+                !is_info_placeholder_node(n)
+                    && parsed.nodes.iter().any(|item| &item.name == n)
+            })
+            .or_else(|| pick_default_node(&parsed.nodes));
         self.nodes = parsed.nodes;
         let fresh_yaml = parsed.normalized_yaml;
         self.active_raw_yaml = Some(fresh_yaml.clone());
@@ -5411,7 +5456,7 @@ impl OrbsiApp {
                 PhosphorIcon::PlugsConnectedDuotone
             },
             "开机静默自启",
-            "随 Windows 登录后台启动到托盘，不弹出主窗口",
+            "随 Windows 登录静默驻留托盘，自动恢复上次连接状态",
             self.settings.launch_on_startup,
             self.toggle_autostart_t,
             pal,
@@ -6738,9 +6783,12 @@ fn load_active_profile_state(
             let valid_sel = settings
                 .selected_node
                 .as_ref()
-                .filter(|s| parsed.nodes.iter().any(|n| &n.name == *s))
+                .filter(|s| {
+                    !is_info_placeholder_node(s)
+                        && parsed.nodes.iter().any(|n| &n.name == *s)
+                })
                 .cloned()
-                .or_else(|| parsed.nodes.first().map(|n| n.name.clone()));
+                .or_else(|| pick_default_node(&parsed.nodes));
             settings.selected_node = valid_sel;
             (Some(raw), parsed.nodes)
         }

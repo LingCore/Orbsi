@@ -154,7 +154,9 @@ pub fn build_runtime_config(
         Value::String("geodata-loader".into()),
         Value::String("memconservative".into()),
     );
+    map.insert(Value::String("geodata-mode".into()), Value::Bool(false));
     map.insert(Value::String("geo-auto-update".into()), Value::Bool(false));
+    map.remove(Value::String("geox-url".into()));
 
     // Disable persistent cache.db node/fake-ip state so Orbsi is always the single source of truth
     // and stale Fake-IP entries can never survive across reconnects.
@@ -173,9 +175,12 @@ pub fn build_runtime_config(
     }
 
     if !opts.tun_enable {
-        // Temporary disconnected speed-test probe: skip remote rule-provider downloads entirely so
-        // probing starts in ~0.5s even when rule-providers live on raw.githubusercontent.com.
+        // Temporary disconnected speed-test probe: strip remote rule-providers, sub-rules, and
+        // imported `dns:` (which may trigger synchronous MMDB/GeoSite downloads via `fallback`)
+        // so probing starts in <100ms using the OS resolver.
         map.remove(Value::String("rule-providers".into()));
+        map.remove(Value::String("sub-rules".into()));
+        map.remove(Value::String("dns".into()));
         map.insert(
             Value::String("rules".into()),
             Value::Sequence(vec![Value::String("MATCH,DIRECT".into())]),
@@ -186,8 +191,8 @@ pub fn build_runtime_config(
         );
     } else {
         // When global rules are enabled, replace the subscription's rules & rule-providers with
-        // Orbsi's global rules YAML (rewriting target `PROXY` -> `primary_group`) before hardening
-        // rule-providers and checking for PROCESS-* rules.
+        // Orbsi's global rules YAML (rewriting target `PROXY` -> `primary_group`) before converting
+        // any remaining unbundled GeoDB rules, hardening rule-providers, and checking PROCESS-*.
         if let Some(ref global_yaml) = opts.global_rules_yaml {
             crate::global_rules::apply_global_rules_to_mapping(
                 &mut map,
@@ -195,6 +200,12 @@ pub fn build_runtime_config(
                 &parsed.primary_group,
             )?;
         }
+
+        // Convert any unbundled `GEOIP`/`GEOSITE` rules (e.g. when `use_global_rules == false` or
+        // inside a customized `global-rules.yaml`) into proxied MetaCubeX `.mrs` rule-providers and
+        // drop unbundled `IP-ASN` rules so Mihomo NEVER blocks startup downloading MMDB/GeoSite
+        // directly from GitHub before the proxy tunnel is even up.
+        rewrite_unbundled_geo_rules(&mut map);
 
         // Route remote HTTP rule-providers through primary_group with local disk cache paths so
         // GitHub-hosted .mrs/.yaml rulesets download reliably in China and cache across restarts.
@@ -212,23 +223,25 @@ pub fn build_runtime_config(
     }
 
     // DNS policy:
+    // - tun_enable == false: `dns:` was stripped above for instant non-TUN latency probing.
     // - override_dns == true: inject Orbsi's encrypted DoH redir-host DNS (zero Fake-IP NXDOMAIN,
     //   domestic `#DIRECT` DoH + proxied `#<primary_group>` TCP DNS for overseas).
     // - override_dns == false (DEFAULT): preserve valid imported YAML `dns:` verbatim (aligning
     //   `dns.ipv6` and ensuring `default-nameserver` / `proxy-server-nameserver` exist so proxy
-    //   hostnames never deadlock on first connect). When the imported YAML omits `dns:`, explicitly
-    //   disables `dns.enable: false`, or references unbundled `geosite:`/`geoip:` dat files (which
-    //   would stall cold startup waiting on direct GitHub downloads), inject Orbsi's stable
-    //   redir-host DNS so TUN never blackholes DNS on first click.
-    if opts.override_dns {
-        map.insert(
-            Value::String("dns".into()),
-            build_stable_redir_dns(opts.ipv6, true, &parsed.primary_group),
-        );
-    } else if opts.tun_enable {
-        harden_imported_dns(&mut map, opts.ipv6, &parsed.primary_group);
-    } else if let Some(Value::Mapping(dns_map)) = map.get_mut(Value::String("dns".into())) {
-        dns_map.insert(Value::String("ipv6".into()), Value::Bool(opts.ipv6));
+    //   hostnames never deadlock on first connect). Whenever the imported `dns:` is missing,
+    //   disabled, lacks `nameserver`, relies on Mihomo's unbundled MMDB/GeoIP/GeoSite (including
+    //   `dns.fallback` where Mihomo defaults `fallback-filter.geoip` to `true`!), or references a
+    //   `rule-set:` missing from the active `rule-providers`, inject Orbsi's stable redir-host DNS
+    //   so Mihomo boots in <10ms instead of stalling on `MMDB invalid, remove and download`.
+    if opts.tun_enable {
+        if opts.override_dns {
+            map.insert(
+                Value::String("dns".into()),
+                build_stable_redir_dns(opts.ipv6, true, &parsed.primary_group),
+            );
+        } else {
+            harden_imported_dns(&mut map, opts.ipv6, &parsed.primary_group);
+        }
     }
 
     // Pure TUN Virtual NIC block (Mihomo v1.19.34 Windows defaults with full LAN/broadcast bypass)
@@ -330,12 +343,53 @@ fn value_contains_geo_dat_ref(val: &Value) -> bool {
     }
 }
 
+fn value_contains_missing_rule_set(val: &Value, active_providers: &HashSet<String>) -> bool {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            // Mihomo `nameserver-policy` / `fake-ip-filter` supports `rule-set:a,b`
+            if let Some(rest) = trimmed
+                .strip_prefix("rule-set:")
+                .or_else(|| trimmed.strip_prefix("RULE-SET:"))
+            {
+                rest.split(',')
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .any(|name| !active_providers.contains(name))
+            } else {
+                false
+            }
+        }
+        Value::Sequence(seq) => seq
+            .iter()
+            .any(|item| value_contains_missing_rule_set(item, active_providers)),
+        Value::Mapping(map) => map.iter().any(|(k, v)| {
+            value_contains_missing_rule_set(k, active_providers)
+                || value_contains_missing_rule_set(v, active_providers)
+        }),
+        _ => false,
+    }
+}
+
 /// Sanitizes an imported subscription's `dns:` block when `override_dns == false` and TUN is active:
-/// - Missing `dns:`, `dns.enable: false`, or `geosite:`/`geoip:` references (which stall cold start
-///   waiting for unbundled `.dat` files from GitHub without proxy) fall back to Orbsi's stable DNS.
-/// - Valid custom `dns:` blocks are preserved with `ipv6` aligned and `default-nameserver` /
-///   `proxy-server-nameserver` (`#DIRECT`) ensured so proxy node domains never deadlock on boot.
+/// - Missing `dns:`, `dns.enable: false`, empty `nameserver`, unbundled `geosite:`/`geoip:` refs,
+///   `fallback-filter.geosite`, `fallback-filter.geoip: true` (including Mihomo's implicit default
+///   `geoip: true` whenever `dns.fallback` is non-empty!), or `rule-set:` refs missing from active
+///   `rule-providers` all fall back cleanly to Orbsi's stable redir-host DNS so Mihomo boots in
+///   milliseconds without stalling on `MMDB invalid, remove and download`.
+/// - Valid self-contained custom `dns:` blocks are preserved with `ipv6` aligned and
+///   `default-nameserver` / `proxy-server-nameserver` (`#DIRECT`) ensured.
 fn harden_imported_dns(map: &mut Mapping, ipv6: bool, primary_group: &str) {
+    let active_providers: HashSet<String> = map
+        .get(Value::String("rule-providers".into()))
+        .and_then(|v| v.as_mapping())
+        .map(|m| {
+            m.keys()
+                .filter_map(|k| k.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
     let key = Value::String("dns".into());
     let needs_replacement = match map.get(&key) {
         Some(Value::Mapping(dns_map)) => {
@@ -343,13 +397,46 @@ fn harden_imported_dns(map: &mut Mapping, ipv6: bool, primary_group: &str) {
                 .get(Value::String("enable".into()))
                 .and_then(|v| v.as_bool())
                 == Some(false);
-            let uses_unbundled_geo = dns_map
-                .get(Value::String("nameserver-policy".into()))
-                .is_some_and(value_contains_geo_dat_ref)
+            let missing_nameserver = dns_map
+                .get(Value::String("nameserver".into()))
+                .and_then(|v| v.as_sequence())
+                .is_none_or(|s| s.is_empty());
+            let has_fallback = dns_map
+                .get(Value::String("fallback".into()))
+                .and_then(|v| v.as_sequence())
+                .is_some_and(|s| !s.is_empty());
+            let fallback_filter = dns_map
+                .get(Value::String("fallback-filter".into()))
+                .and_then(|v| v.as_mapping());
+            // In Mihomo, ANY non-empty `dns.fallback` defaults `fallback-filter.geoip` to `true`,
+            // synchronously downloading `country.mmdb` from GitHub before opening the controller!
+            let fallback_uses_mmdb = match fallback_filter
+                .and_then(|ff| ff.get(Value::String("geoip".into())))
+                .and_then(|v| v.as_bool())
+            {
+                Some(true) => true,
+                Some(false) => false,
+                None => has_fallback,
+            };
+            let fallback_uses_geosite = fallback_filter
+                .and_then(|ff| ff.get(Value::String("geosite".into())))
+                .and_then(|v| v.as_sequence())
+                .is_some_and(|s| !s.is_empty());
+            let uses_unbundled_geo = fallback_uses_mmdb
+                || fallback_uses_geosite
+                || dns_map
+                    .get(Value::String("nameserver-policy".into()))
+                    .is_some_and(value_contains_geo_dat_ref)
                 || dns_map
                     .get(Value::String("fake-ip-filter".into()))
                     .is_some_and(value_contains_geo_dat_ref);
-            disabled || uses_unbundled_geo
+            let uses_missing_ruleset = dns_map
+                .get(Value::String("nameserver-policy".into()))
+                .is_some_and(|v| value_contains_missing_rule_set(v, &active_providers))
+                || dns_map
+                    .get(Value::String("fake-ip-filter".into()))
+                    .is_some_and(|v| value_contains_missing_rule_set(v, &active_providers));
+            disabled || missing_nameserver || uses_unbundled_geo || uses_missing_ruleset
         }
         _ => true,
     };
@@ -612,7 +699,246 @@ fn neutralize_auto_switch_groups(map: &mut Mapping, primary_group: &str) {
     }
 }
 
+/// Converts unbundled `GEOIP` / `GEOSITE` rules in `rules` and `sub-rules` into proxied MetaCubeX
+/// `.mrs` `rule-providers`, and removes unbundled `IP-ASN` rules so Mihomo never stalls startup
+/// attempting to download `country.mmdb`, `geosite.dat`, or `ASN.mmdb` directly from GitHub.
+fn rewrite_unbundled_geo_rules(map: &mut Mapping) {
+    let mut injected_providers: Vec<(String, &'static str, String)> = Vec::new();
+
+    if let Some(Value::Sequence(rules)) = map.get_mut(Value::String("rules".into())) {
+        rewrite_rule_sequence(rules, &mut injected_providers);
+    }
+    if let Some(Value::Mapping(sub_rules)) = map.get_mut(Value::String("sub-rules".into())) {
+        for (_, v) in sub_rules.iter_mut() {
+            if let Value::Sequence(seq) = v {
+                rewrite_rule_sequence(seq, &mut injected_providers);
+            }
+        }
+    }
+
+    if injected_providers.is_empty() {
+        return;
+    }
+
+    let rp_key = Value::String("rule-providers".into());
+    let entry = map
+        .entry(rp_key)
+        .or_insert_with(|| Value::Mapping(Mapping::new()));
+    if !entry.is_mapping() {
+        *entry = Value::Mapping(Mapping::new());
+    }
+    if let Some(providers) = entry.as_mapping_mut() {
+        for (name, behavior, url) in injected_providers {
+            let pkey = Value::String(name);
+            if providers.contains_key(&pkey) {
+                continue;
+            }
+            let mut pm = Mapping::new();
+            pm.insert(Value::String("type".into()), Value::String("http".into()));
+            pm.insert(
+                Value::String("behavior".into()),
+                Value::String(behavior.into()),
+            );
+            pm.insert(Value::String("format".into()), Value::String("mrs".into()));
+            pm.insert(Value::String("url".into()), Value::String(url));
+            pm.insert(Value::String("interval".into()), Value::Number(86400.into()));
+            providers.insert(pkey, Value::Mapping(pm));
+        }
+    }
+}
+
+fn rewrite_rule_sequence(
+    rules: &mut Vec<Value>,
+    injected: &mut Vec<(String, &'static str, String)>,
+) {
+    let mut out = Vec::with_capacity(rules.len());
+    for item in rules.drain(..) {
+        let Some(s) = item.as_str() else {
+            out.push(item);
+            continue;
+        };
+        if let Some(rewritten) = rewrite_single_geo_rule(s, injected) {
+            out.push(Value::String(rewritten));
+        }
+    }
+    *rules = out;
+}
+
+fn safe_provider_slug(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else if c == '!' {
+                'n'
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn register_geoip_provider(
+    raw_code: &str,
+    injected: &mut Vec<(String, &'static str, String)>,
+) -> Option<String> {
+    let lower = raw_code.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || !lower
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return None;
+    }
+    let mrs_name = if lower == "lan" { "private" } else { lower.as_str() };
+    let provider_name = format!("orbsi_geoip_{}", safe_provider_slug(mrs_name));
+    let url = format!(
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/{mrs_name}.mrs"
+    );
+    injected.push((provider_name.clone(), "ipcidr", url));
+    Some(provider_name)
+}
+
+fn register_geosite_provider(
+    raw_cat: &str,
+    injected: &mut Vec<(String, &'static str, String)>,
+) -> Option<String> {
+    let lower = raw_cat.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || !lower
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '!' | '@'))
+    {
+        return None;
+    }
+    let provider_name = format!("orbsi_geosite_{}", safe_provider_slug(&lower));
+    let url = format!(
+        "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/{lower}.mrs"
+    );
+    injected.push((provider_name.clone(), "domain", url));
+    Some(provider_name)
+}
+
+/// Returns `Some(rewritten_rule)` or `None` if the rule must be dropped (e.g. unbundled `IP-ASN`).
+fn rewrite_single_geo_rule(
+    rule: &str,
+    injected: &mut Vec<(String, &'static str, String)>,
+) -> Option<String> {
+    let trimmed = rule.trim();
+    let upper = trimmed.to_ascii_uppercase();
+
+    // Unbundled `ASN.mmdb` rules (top-level or inside compound AND/OR/NOT) would stall startup.
+    if upper.starts_with("IP-ASN,") || upper.contains("(IP-ASN,") {
+        return None;
+    }
+
+    if let Some((head, rest)) = trimmed.split_once(',') {
+        let head_upper = head.trim().to_ascii_uppercase();
+        if head_upper == "GEOIP" {
+            let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
+            if parts.len() >= 2 {
+                let provider = register_geoip_provider(parts[0], injected)?;
+                let mut rebuilt = format!("RULE-SET,{provider},{}", parts[1]);
+                for extra in &parts[2..] {
+                    if !extra.is_empty() {
+                        rebuilt.push(',');
+                        rebuilt.push_str(extra);
+                    }
+                }
+                return Some(rebuilt);
+            }
+            return None;
+        }
+        if head_upper == "GEOSITE" {
+            let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
+            if parts.len() >= 2 {
+                let provider = register_geosite_provider(parts[0], injected)?;
+                let mut rebuilt = format!("RULE-SET,{provider},{}", parts[1]);
+                for extra in &parts[2..] {
+                    if !extra.is_empty() {
+                        rebuilt.push(',');
+                        rebuilt.push_str(extra);
+                    }
+                }
+                return Some(rebuilt);
+            }
+            return None;
+        }
+    }
+
+    // Compound logic rules like `AND,((NETWORK,TCP),(GEOIP,CN)),DIRECT` or `NOT,((GEOSITE,cn)),Proxy`
+    if upper.contains("(GEOIP,") || upper.contains("(GEOSITE,") {
+        return rewrite_compound_geo_atoms(trimmed, injected);
+    }
+
+    Some(trimmed.to_string())
+}
+
+fn rewrite_compound_geo_atoms(
+    rule: &str,
+    injected: &mut Vec<(String, &'static str, String)>,
+) -> Option<String> {
+    let mut out = String::with_capacity(rule.len() + 32);
+    let bytes = rule.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            let rest = &rule[i + 1..];
+            let rest_upper = rest.to_ascii_uppercase();
+            let atom_kind = if rest_upper.starts_with("GEOIP,") {
+                Some(("GEOIP", 6usize))
+            } else if rest_upper.starts_with("GEOSITE,") {
+                Some(("GEOSITE", 8usize))
+            } else {
+                None
+            };
+            if let Some((kind, prefix_len)) = atom_kind {
+                if let Some(close_rel) = rest.find(')') {
+                    let arg_raw = &rest[prefix_len..close_rel];
+                    let (code, suffix) = match arg_raw.split_once(',') {
+                        Some((c, s)) => (c.trim(), Some(s.trim())),
+                        None => (arg_raw.trim(), None),
+                    };
+                    let provider = if kind == "GEOIP" {
+                        register_geoip_provider(code, injected)?
+                    } else {
+                        register_geosite_provider(code, injected)?
+                    };
+                    out.push_str("(RULE-SET,");
+                    out.push_str(&provider);
+                    if let Some(s) = suffix.filter(|s| !s.is_empty()) {
+                        out.push(',');
+                        out.push_str(s);
+                    }
+                    out.push(')');
+                    i += 1 + close_rel + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = rule[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(out)
+}
+
 fn harden_rule_providers(map: &mut Mapping, primary_group: &str) {
+    let valid_groups: HashSet<String> = map
+        .get(Value::String("proxy-groups".into()))
+        .and_then(|v| v.as_sequence())
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|g| {
+                    g.as_mapping()?
+                        .get(Value::String("name".into()))?
+                        .as_str()
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let Some(Value::Mapping(providers)) = map.get_mut(Value::String("rule-providers".into())) else {
         return;
     };
@@ -625,8 +951,23 @@ fn harden_rule_providers(map: &mut Mapping, primary_group: &str) {
         if !is_http {
             continue;
         }
+        let url_str = pm
+            .get(Value::String("url".into()))
+            .and_then(|u| u.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_github_hosted = url_str.contains("githubusercontent.com")
+            || url_str.contains("github.com")
+            || url_str.contains("jsdelivr.net");
         let proxy_key = Value::String("proxy".into());
-        if !pm.contains_key(&proxy_key) {
+        let needs_proxy_override = match pm.get(&proxy_key).and_then(|p| p.as_str()) {
+            None => true,
+            Some(p) if p.trim().is_empty() => true,
+            Some(p) if p.eq_ignore_ascii_case("DIRECT") && is_github_hosted => true,
+            Some(p) if !p.eq_ignore_ascii_case("DIRECT") && !valid_groups.contains(p) => true,
+            _ => false,
+        };
+        if needs_proxy_override {
             pm.insert(proxy_key, Value::String(primary_group.to_string()));
         }
         let path_key = Value::String("path".into());
@@ -953,9 +1294,48 @@ pub fn short_protocol_badge(raw: &str) -> String {
     }
 }
 
+/// Strong subscription status/banner markers that never appear in real regional proxy nodes.
+const STRONG_INFO_NODE_MARKERS: &[&str] = &[
+    "剩余流量",
+    "已用流量",
+    "流量剩余",
+    "本月流量",
+    "套餐到期",
+    "过期时间",
+    "到期时间",
+    "到期日期",
+    "有效期至",
+    "账号到期",
+    "距离下次重置",
+    "下次重置",
+    "重置剩余",
+    "流量重置",
+    "最新官网",
+    "永久官网",
+    "官方网址",
+    "官方网站",
+    "官网:",
+    "官网：",
+    "防失联",
+    "发布页",
+    "备用地址",
+    "最新地址",
+    "电报群",
+    "tg群",
+    "交流群",
+    "通知群",
+    "订阅更新",
+    "更新订阅",
+    "重置流量",
+    "到期提醒",
+];
+
 /// Infers an ISO-like region code from a node name so the compact World Map can place a live beacon.
 pub fn infer_region_code(name: &str) -> String {
     let lower = name.to_lowercase();
+    if STRONG_INFO_NODE_MARKERS.iter().any(|m| lower.contains(m)) {
+        return "GLOBAL".to_string();
+    }
     let checks: &[(&str, &[&str])] = &[
         ("JP", &["日本", "东京", "大阪", "tokyo", "osaka", "japan", "🇯🇵"]),
         ("SG", &["新加坡", "狮城", "singapore", "🇸🇬"]),
@@ -976,8 +1356,13 @@ pub fn infer_region_code(name: &str) -> String {
             return code.to_string();
         }
     }
-    // Fallback token checks for isolated 2-letter codes like "US 01", "[JP]", "SG-2"
-    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+    // Fallback token checks for isolated 2-letter codes like "US 01", "[JP]", "SG-2".
+    // Guard `"gb"` against Gigabyte traffic quantities like "998.78 GB" or "500 GB".
+    let mut prev_ends_with_digit = false;
+    for token in lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+    {
         match token {
             "jp" => return "JP".into(),
             "sg" => return "SG".into(),
@@ -985,7 +1370,8 @@ pub fn infer_region_code(name: &str) -> String {
             "tw" => return "TW".into(),
             "kr" => return "KR".into(),
             "us" => return "US".into(),
-            "uk" | "gb" => return "UK".into(),
+            "uk" => return "UK".into(),
+            "gb" if !prev_ends_with_digit => return "UK".into(),
             "de" => return "DE".into(),
             "fr" => return "FR".into(),
             "nl" => return "NL".into(),
@@ -994,8 +1380,54 @@ pub fn infer_region_code(name: &str) -> String {
             "in" => return "IN".into(),
             _ => {}
         }
+        prev_ends_with_digit = token.chars().last().is_some_and(|c| c.is_ascii_digit());
     }
     "GLOBAL".to_string()
+}
+
+/// Detects airport subscription status/banner placeholder entries (e.g. `剩余流量：998.78 GB`,
+/// `套餐到期：2026-12-31`, `最新官网：...`) that should remain visible for user reference but
+/// must NOT be auto-selected as the active proxy node.
+pub fn is_info_placeholder_node(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if STRONG_INFO_NODE_MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    // For generic English/short info words, require no country/region hint so real regional nodes
+    // (e.g. "HK Traffic 01") are never misclassified.
+    if infer_region_code(trimmed) == "GLOBAL" {
+        const WEAK_INFO_MARKERS: &[&str] = &[
+            "expire",
+            "expired",
+            "remaining",
+            "data left",
+            "bandwidth",
+            "traffic",
+            "reset in",
+            "website",
+            "客服",
+            "公告",
+            "使用说明",
+        ];
+        if WEAK_INFO_MARKERS.iter().any(|m| lower.contains(m)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Picks the best default active node from `nodes`, skipping airport status/traffic placeholder
+/// entries whenever at least one real proxy node exists.
+pub fn pick_default_node(nodes: &[NodeItem]) -> Option<String> {
+    nodes
+        .iter()
+        .find(|n| !is_info_placeholder_node(&n.name))
+        .or_else(|| nodes.first())
+        .map(|n| n.name.clone())
 }
 
 pub fn looks_like_proxy_uri_list(s: &str) -> bool {
@@ -1647,6 +2079,166 @@ rules:
     }
 
     #[test]
+    fn airport_fallback_dns_and_geo_rules_never_trigger_mmdb_and_skip_info_nodes() {
+        let airport_nightmare = r#"
+geodata-mode: true
+geox-url:
+  mmdb: https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/country.mmdb
+dns:
+  enable: true
+  nameserver:
+    - 223.5.5.5
+  fallback:
+    - tls://8.8.4.4
+  fallback-filter:
+    geoip: true
+    geoip-code: CN
+    geosite:
+      - gfw
+proxies:
+  - name: "剩余流量：998.78 GB"
+    type: vless
+    server: 127.0.0.1
+    port: 80
+    uuid: 11111111-1111-1111-1111-111111111111
+  - name: "套餐到期：2026-12-31"
+    type: vless
+    server: 127.0.0.1
+    port: 80
+    uuid: 11111111-1111-1111-1111-111111111111
+  - name: "香港 01"
+    type: ss
+    server: hk.example.com
+    port: 443
+    cipher: aes-128-gcm
+    password: pw
+  - name: "US Traffic 01"
+    type: trojan
+    server: us.example.com
+    port: 443
+    password: pw
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies: ["剩余流量：998.78 GB", "套餐到期：2026-12-31", "香港 01", "US Traffic 01"]
+rules:
+  - GEOIP,LAN,DIRECT,no-resolve
+  - GEOIP,CN,DIRECT
+  - GEOSITE,geolocation-!cn,Proxy
+  - AND,((NETWORK,TCP),(GEOIP,CN)),DIRECT
+  - IP-ASN,13335,DIRECT
+  - MATCH,Proxy
+"#;
+        // 1. Smart default node skips traffic/expiry banners without misclassifying regional nodes
+        let parsed_profile = parse_subscription_content(airport_nightmare).unwrap();
+        assert_eq!(
+            pick_default_node(&parsed_profile.nodes).as_deref(),
+            Some("香港 01")
+        );
+        assert!(is_info_placeholder_node("剩余流量：998.78 GB"));
+        assert!(is_info_placeholder_node("套餐到期：2026-12-31"));
+        assert!(is_info_placeholder_node("最新官网：example.com"));
+        assert!(!is_info_placeholder_node("香港 01"));
+        assert!(!is_info_placeholder_node("US Traffic 01"));
+        // "998.78 GB" must NOT be misclassified as UK ("gb" = Great Britain)
+        assert_eq!(infer_region_code("剩余流量：998.78 GB"), "GLOBAL");
+        assert_eq!(infer_region_code("500 GB 专线"), "GLOBAL");
+        assert_eq!(infer_region_code("GB 01"), "UK");
+
+        // 2. TUN with use_global_rules = false rewrites GEOIP/GEOSITE to proxied .mrs providers,
+        //    drops IP-ASN, strips geox-url, and replaces MMDB-triggering fallback DNS.
+        let built = build_runtime_config(
+            airport_nightmare,
+            &RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "s".into(),
+                mode: ProxyMode::Rule,
+                override_dns: false,
+                ipv6: false,
+                tun_enable: true,
+                selected_node: Some("香港 01".into()),
+                global_rules_yaml: None,
+            },
+        )
+        .expect("build airport nightmare tun config");
+        let v: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
+        assert!(v["geox-url"].is_null());
+        assert_eq!(v["geodata-mode"].as_bool(), Some(false));
+        assert_eq!(v["dns"]["enhanced-mode"].as_str(), Some("redir-host"));
+        assert!(v["dns"]["fallback"].is_null());
+        let rules: Vec<&str> = v["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.as_str())
+            .collect();
+        assert!(rules.contains(&"RULE-SET,orbsi_geoip_private,DIRECT,no-resolve"));
+        assert!(rules.contains(&"RULE-SET,orbsi_geoip_cn,DIRECT"));
+        assert!(rules.contains(&"RULE-SET,orbsi_geosite_geolocation_ncn,Proxy"));
+        assert!(rules.contains(&"AND,((NETWORK,TCP),(RULE-SET,orbsi_geoip_cn)),DIRECT"));
+        assert!(!rules.iter().any(|r| r.contains("IP-ASN") || r.contains("GEOIP") || r.contains("GEOSITE")));
+        assert_eq!(
+            v["rule-providers"]["orbsi_geoip_cn"]["proxy"].as_str(),
+            Some("Proxy")
+        );
+        assert_eq!(
+            v["rule-providers"]["orbsi_geosite_geolocation_ncn"]["url"].as_str(),
+            Some("https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/geolocation-!cn.mrs")
+        );
+
+        // 3. Implicit Mihomo default: `dns.fallback` WITHOUT `fallback-filter` ALSO triggers MMDB
+        //    in Mihomo and must be replaced cleanly.
+        let implicit_fallback_yaml = r#"
+dns:
+  enable: true
+  nameserver: [223.5.5.5]
+  fallback: [8.8.8.8]
+proxies:
+  - { name: "HK 1", type: ss, server: hk.example.com, port: 443, cipher: aes-128-gcm, password: pw }
+proxy-groups:
+  - { name: "Proxy", type: select, proxies: ["HK 1"] }
+rules: [MATCH,Proxy]
+"#;
+        let built_imp = build_runtime_config(
+            implicit_fallback_yaml,
+            &RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "s".into(),
+                mode: ProxyMode::Rule,
+                override_dns: false,
+                ipv6: false,
+                tun_enable: true,
+                selected_node: Some("HK 1".into()),
+                global_rules_yaml: None,
+            },
+        )
+        .unwrap();
+        let v_imp: Value = serde_yaml_ng::from_str(&built_imp.yaml).unwrap();
+        assert!(v_imp["dns"]["fallback"].is_null());
+        assert_eq!(v_imp["dns"]["enhanced-mode"].as_str(), Some("redir-host"));
+
+        // 4. Disconnected speed-test probe (`tun_enable: false`) strips `dns:` completely so
+        //    probing never triggers MMDB download.
+        let probe = build_runtime_config(
+            airport_nightmare,
+            &RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "s".into(),
+                mode: ProxyMode::Rule,
+                override_dns: false,
+                ipv6: false,
+                tun_enable: false,
+                selected_node: None,
+                global_rules_yaml: None,
+            },
+        )
+        .unwrap();
+        let v_probe: Value = serde_yaml_ng::from_str(&probe.yaml).unwrap();
+        assert!(v_probe["dns"].is_null());
+        assert!(v_probe["rule-providers"].is_null());
+    }
+
+    #[test]
     fn base64_uri_subscription_parses_cleanly() {
         let uris = "hysteria2://pass@jp.example.com:443?sni=jp.example.com#%E6%97%A5%E6%9C%AC%E4%B8%9C%E4%BA%AC\ntrojan://pw@sg.example.com:443#Singapore%2001\n";
         let b64 = base64::engine::general_purpose::STANDARD.encode(uris);
@@ -1883,6 +2475,82 @@ rules:
                 out.status.success(),
                 "mihomo -t rejected config (override_dns={override_dns}, ipv6={ipv6}):\n{combined}\nYAML:\n{}",
                 built.yaml
+            );
+            assert!(
+                !combined.contains("MMDB") && !combined.contains("Can't find GeoSite"),
+                "mihomo -t attempted unbundled GeoDB download:\n{combined}"
+            );
+        }
+
+        // Also validate an airport YAML packed with MMDB/GeoSite/IP-ASN traps across
+        // global-rules ON, global-rules OFF, and disconnected speed-test probe modes.
+        let mmdb_trap_yaml = r#"
+dns:
+  enable: true
+  nameserver: [223.5.5.5]
+  fallback: [tls://8.8.4.4]
+  fallback-filter:
+    geoip: true
+    geoip-code: CN
+    geosite: [gfw]
+proxies:
+  - { name: "剩余流量：998.78 GB", type: vless, server: 127.0.0.1, port: 80, uuid: 11111111-1111-1111-1111-111111111111 }
+  - { name: "日本 · 东京 01", type: ss, server: jp.example.com, port: 443, cipher: aes-128-gcm, password: secret }
+proxy-groups:
+  - { name: "节点选择", type: select, proxies: ["剩余流量：998.78 GB", "日本 · 东京 01"] }
+rules:
+  - GEOIP,LAN,DIRECT,no-resolve
+  - GEOIP,CN,DIRECT
+  - GEOSITE,cn,DIRECT
+  - IP-ASN,13335,DIRECT
+  - MATCH,节点选择
+"#;
+        for (tun_enable, use_global) in [(true, true), (true, false), (false, false)] {
+            let built = build_runtime_config(
+                mmdb_trap_yaml,
+                &RuntimeConfigOptions {
+                    controller_addr: "127.0.0.1:0".into(),
+                    controller_secret: "test-sec".into(),
+                    mode: ProxyMode::Rule,
+                    override_dns: false,
+                    ipv6: false,
+                    tun_enable,
+                    selected_node: Some("日本 · 东京 01".into()),
+                    global_rules_yaml: use_global
+                        .then(|| crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.to_string()),
+                },
+            )
+            .expect("build mmdb trap yaml");
+
+            let cfg_path = tmp_dir.join(format!("trap_{tun_enable}_{use_global}.yaml"));
+            std::fs::write(&cfg_path, built.yaml.as_bytes()).expect("write trap cfg");
+            let started = std::time::Instant::now();
+            let out = std::process::Command::new(&mihomo)
+                .arg("-t")
+                .arg("-d")
+                .arg(&tmp_dir)
+                .arg("-f")
+                .arg(&cfg_path)
+                .output()
+                .expect("run mihomo -t on trap yaml");
+            let elapsed = started.elapsed();
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.status.success(),
+                "mihomo -t rejected trap config (tun={tun_enable}, global={use_global}):\n{combined}\nYAML:\n{}",
+                built.yaml
+            );
+            assert!(
+                !combined.contains("MMDB") && !combined.contains("GeoSite"),
+                "mihomo -t attempted unbundled GeoDB download (tun={tun_enable}, global={use_global}):\n{combined}"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(3),
+                "mihomo -t took too long ({elapsed:?}), likely stalled on network:\n{combined}"
             );
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
