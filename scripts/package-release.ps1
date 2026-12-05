@@ -3,7 +3,7 @@
     Builds and packages both Orbsi Windows x64 distributions into dist\:
       1) dist\Orbsi-<version>-x64-portable.zip  (green portable edition with data\ folder)
       2) dist\Orbsi-<version>-x64-setup.exe     (Inno Setup 6 lzma2/ultra64 installer)
-      3) dist\SHA256SUMS.txt & dist\release-manifest.json (拾穗发布服务 / GitHub Releases metadata)
+      3) dist\SHA256SUMS.txt & dist\release-manifest.json (GitHub Releases metadata)
 
 .EXAMPLE
     .\scripts\package-release.ps1
@@ -108,7 +108,7 @@ try {
 }
 Write-Host ("  [OK] Portable  : {0} ({1:N2} MB)" -f $portableName, ((Get-Item $portablePath).Length / 1MB))
 
-# 3. Emit SHA256SUMS.txt & release-manifest.json (拾穗发布服务 / GitHub Releases format)
+# 3. Emit SHA256SUMS.txt & release-manifest.json (GitHub Releases format)
 $setupHash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $setupSize = (Get-Item -LiteralPath $setupPath).Length
 $portHash = (Get-FileHash -LiteralPath $portablePath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -122,20 +122,20 @@ Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Value $sums -Encodi
 
 $manifestObj = [ordered]@{
     tag_name     = "v$version"
-    html_url     = "https://lcstp.com/projects/orbsi"
+    html_url     = "https://github.com/LingCore/Orbsi/releases/tag/v$version"
     published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-    body         = "Orbsi v$version 正式发布。`n`n## 新功能 · What's new`n- 支持绿色便携版与安装版双形态打包与原位自动更新。`n- 采用 Windows 原生微软雅黑 UI 字体与 Schannel TLS，显著缩减安装包体积。"
+    body         = "Orbsi v$version 正式发布。"
     assets       = @(
         [ordered]@{
             name                 = $setupName
-            browser_download_url = "https://lcstp.com/projects/orbsi/releases/v$version/$setupName"
+            browser_download_url = "https://github.com/LingCore/Orbsi/releases/download/v$version/$setupName"
             mirrors              = @()
             size                 = $setupSize
             digest               = "sha256:$setupHash"
         },
         [ordered]@{
             name                 = $portableName
-            browser_download_url = "https://lcstp.com/projects/orbsi/releases/v$version/$portableName"
+            browser_download_url = "https://github.com/LingCore/Orbsi/releases/download/v$version/$portableName"
             mirrors              = @()
             size                 = $portSize
             digest               = "sha256:$portHash"
