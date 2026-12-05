@@ -319,6 +319,48 @@ pub fn flush_windows_dns_cache() {
 #[cfg(not(windows))]
 pub fn flush_windows_dns_cache() {}
 
+/// Checks whether the named Windows TUN network interface (e.g. `"Orbsi"`) is currently
+/// registered and operationally UP (`IfOperStatusUp`), so `start_tun` can wait until Windows
+/// has actually brought up the Wintun adapter before flushing DNS and declaring Ready.
+#[cfg(windows)]
+pub fn is_tun_adapter_up(alias: &str) -> bool {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
+    unsafe {
+        let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table_ptr) != 0 || table_ptr.is_null() {
+            return false;
+        }
+        let num = (*table_ptr).NumEntries as usize;
+        let rows = std::slice::from_raw_parts(
+            (*table_ptr).Table.as_ptr() as *const MIB_IF_ROW2,
+            num,
+        );
+        let found = rows.iter().any(|row| {
+            if row.OperStatus != IfOperStatusUp {
+                return false;
+            }
+            let len = row
+                .Alias
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(row.Alias.len());
+            let name = String::from_utf16_lossy(&row.Alias[..len]);
+            name.eq_ignore_ascii_case(alias)
+        });
+        FreeMibTable(table_ptr as *const _);
+        found
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_tun_adapter_up(_alias: &str) -> bool {
+    true
+}
+
 #[cfg(windows)]
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

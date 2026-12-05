@@ -20,8 +20,8 @@ use crate::parser::{
     build_runtime_config, decode_base64_utf8, decode_percent_utf8, RuntimeConfigOptions,
 };
 use crate::win_net::{
-    flush_windows_dns_cache, install_helper_via_uac, is_process_elevated, query_helper_state,
-    HelperServiceState,
+    flush_windows_dns_cache, install_helper_via_uac, is_process_elevated, is_tun_adapter_up,
+    query_helper_state, HelperServiceState,
 };
 
 #[derive(Debug, Clone)]
@@ -84,6 +84,16 @@ struct MihomoRuleProviderItem {
     rule_count: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+struct MihomoConfigStatusResp {
+    tun: Option<MihomoTunStatus>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoTunStatus {
+    enable: Option<bool>,
+}
+
 #[derive(Clone)]
 pub struct ProxyEngine {
     paths: AppPaths,
@@ -118,6 +128,7 @@ struct EngineInner {
     direct_job: Option<WinJobHandle>,
     traffic_shared: Option<Arc<TrafficStreamShared>>,
     traffic_abort: Option<AbortHandle>,
+    settle_abort: Option<AbortHandle>,
 }
 
 #[cfg(windows)]
@@ -155,6 +166,7 @@ impl ProxyEngine {
                 direct_job: None,
                 traffic_shared: None,
                 traffic_abort: None,
+                settle_abort: None,
             })),
         }
     }
@@ -317,6 +329,11 @@ impl ProxyEngine {
             }
         };
 
+        // Wait until Mihomo confirms TUN is active AND Windows brings the `Orbsi` Wintun adapter UP,
+        // so the very first browser request / DNS lookup never races ahead of Wintun route binding.
+        self.wait_tun_ready(&controller_addr, &controller_secret, Duration::from_secs(3))
+            .await;
+
         let session = ActiveSession {
             controller_addr: controller_addr.clone(),
             controller_secret: controller_secret.clone(),
@@ -335,22 +352,44 @@ impl ProxyEngine {
             Arc::clone(&traffic_shared),
         );
 
+        // Background post-connect settle guard (cancelled cleanly on disconnect):
+        // 1) Re-flush Windows DNS cache after NLA finishes rebinding the new Wintun interface.
+        // 2) Retry any cold-start `.mrs` rule-providers that raced with proxy tunnel startup.
+        let settle_http = self.http.clone();
+        let settle_addr = controller_addr.clone();
+        let settle_secret = controller_secret.clone();
+        let settle_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            flush_windows_dns_cache();
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            refresh_empty_rule_providers(&settle_http, &settle_addr, &settle_secret).await;
+        })
+        .abort_handle();
+
         {
             let mut guard = self.inner.lock().await;
             if let Some(prev_abort) = guard.traffic_abort.take() {
                 prev_abort.abort();
             }
+            if let Some(prev_settle) = guard.settle_abort.take() {
+                prev_settle.abort();
+            }
             guard.traffic_shared = Some(traffic_shared);
             guard.traffic_abort = Some(traffic_task);
+            guard.settle_abort = Some(settle_task);
             guard.session = Some(session.clone());
         }
 
-        // Explicitly apply selected node (both primary_group and built-in GLOBAL) & mode
-        if let Some(node) = settings.selected_node.as_deref() {
-            let _ = self.select_node(node).await;
+        // Align BOTH `primary_group` and built-in `GLOBAL` onto the active node WITHOUT killing
+        // brand-new in-flight connections or cold `.mrs` rule-provider downloads.
+        let effective_node = settings
+            .selected_node
+            .as_deref()
+            .or_else(|| built.nodes.first().map(|n| n.name.as_str()));
+        if let Some(node) = effective_node {
+            let _ = self.sync_initial_node(&session, node).await;
         }
-        let _ = self.set_mode(settings.mode).await;
-        // Flush Windows resolver cache so pre-TUN DNS entries don't linger
+        // Flush Windows resolver cache immediately after Wintun is UP so pre-TUN DNS entries don't linger
         flush_windows_dns_cache();
 
         Ok(session)
@@ -362,6 +401,9 @@ impl ProxyEngine {
         let session = {
             let mut guard = self.inner.lock().await;
             if let Some(abort) = guard.traffic_abort.take() {
+                abort.abort();
+            }
+            if let Some(abort) = guard.settle_abort.take() {
                 abort.abort();
             }
             guard.traffic_shared = None;
@@ -447,6 +489,32 @@ impl ProxyEngine {
                 close_non_direct_connections(&http, &addr, &secret).await;
             });
         }
+        Ok(())
+    }
+
+    /// Aligns `primary_group` and `GLOBAL` right after fresh TUN startup without closing
+    /// in-flight connections (unlike mid-session `select_node`).
+    async fn sync_initial_node(&self, sess: &ActiveSession, node_name: &str) -> Result<(), String> {
+        let encoded_group = urlencoding_path_segment(&sess.primary_group);
+        let url = format!("http://{}/proxies/{encoded_group}", sess.controller_addr);
+        let _ = self
+            .http
+            .put(&url)
+            .bearer_auth(&sess.controller_secret)
+            .json(&serde_json::json!({ "name": node_name }))
+            .timeout(Duration::from_millis(1200))
+            .send()
+            .await;
+
+        let global_url = format!("http://{}/proxies/GLOBAL", sess.controller_addr);
+        let _ = self
+            .http
+            .put(&global_url)
+            .bearer_auth(&sess.controller_secret)
+            .json(&serde_json::json!({ "name": node_name }))
+            .timeout(Duration::from_millis(1200))
+            .send()
+            .await;
         Ok(())
     }
 
@@ -607,28 +675,48 @@ impl ProxyEngine {
     /// Probes latency for a single node through the already-running live Mihomo controller
     /// (zero extra processes; ~200-400ms turnaround). Returns `None` if disconnected or timed out.
     pub async fn test_single_node_delay(&self, node_name: &str) -> Option<u32> {
-        let sess = self.active_session().await?;
-        let enc = urlencoding_path_segment(node_name);
-        let url = format!(
-            "http://{}/proxies/{enc}/delay?url=https://www.gstatic.com/generate_204&timeout=3500",
-            sess.controller_addr
-        );
-        match self
-            .http
-            .get(&url)
-            .bearer_auth(&sess.controller_secret)
-            .timeout(Duration::from_millis(4200))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => resp
-                .json::<MihomoDelayResp>()
+        self.test_single_node_delay_with_retry(node_name, false).await
+    }
+
+    /// Probes latency for a single node, optionally retrying once after a brief warm-up pause
+    /// (used right after initial TUN boot so a cold TLS/REALITY handshake doesn't false-timeout).
+    pub async fn test_single_node_delay_with_retry(
+        &self,
+        node_name: &str,
+        retry_once: bool,
+    ) -> Option<u32> {
+        let attempts = if retry_once { 2 } else { 1 };
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let sess = self.active_session().await?;
+            let enc = urlencoding_path_segment(node_name);
+            let url = format!(
+                "http://{}/proxies/{enc}/delay?url=https://www.gstatic.com/generate_204&timeout=3500",
+                sess.controller_addr
+            );
+            let result = match self
+                .http
+                .get(&url)
+                .bearer_auth(&sess.controller_secret)
+                .timeout(Duration::from_millis(4200))
+                .send()
                 .await
-                .ok()
-                .and_then(|r| r.delay)
-                .filter(|&d| d > 0),
-            _ => None,
+            {
+                Ok(resp) if resp.status().is_success() => resp
+                    .json::<MihomoDelayResp>()
+                    .await
+                    .ok()
+                    .and_then(|r| r.delay)
+                    .filter(|&d| d > 0),
+                _ => None,
+            };
+            if result.is_some() {
+                return result;
+            }
         }
+        None
     }
 
     /// Reads the latest live traffic sample (`up`, `down` bytes/s) from the session's single
@@ -695,6 +783,39 @@ impl ProxyEngine {
                 return Err("Mihomo 内核启动超时，未能打开控制接口".to_string());
             }
             tokio::time::sleep(Duration::from_millis(160)).await;
+        }
+    }
+
+    async fn wait_tun_ready(&self, addr: &str, secret: &str, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let url = format!("http://{addr}/configs");
+        loop {
+            let core_tun_on = match self
+                .http
+                .get(&url)
+                .bearer_auth(secret)
+                .timeout(Duration::from_millis(600))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => resp
+                    .json::<MihomoConfigStatusResp>()
+                    .await
+                    .ok()
+                    .and_then(|c| c.tun)
+                    .and_then(|t| t.enable)
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if core_tun_on && is_tun_adapter_up("Orbsi") {
+                // Brief settle beat for Windows NLA to finish activating interface DNS & routes
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
         }
     }
 

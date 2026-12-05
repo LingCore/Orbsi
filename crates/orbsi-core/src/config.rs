@@ -251,9 +251,17 @@ impl AppPaths {
         atomic_write(&self.settings_file, json.as_bytes())
     }
 
-    /// Materializes `global-rules.yaml` with Orbsi's built-in template if it does not exist yet.
+    /// Materializes `global-rules.yaml` with Orbsi's built-in template if it does not exist yet,
+    /// and seamlessly upgrades unmodified previous built-in templates while preserving any user edits.
     pub fn ensure_global_rules_file(&self) -> Result<PathBuf, String> {
-        if !self.global_rules_file.exists() {
+        let should_write = if !self.global_rules_file.exists() {
+            true
+        } else if let Ok(existing) = fs::read_to_string(&self.global_rules_file) {
+            crate::global_rules::is_previous_unmodified_default(&existing)
+        } else {
+            false
+        };
+        if should_write {
             atomic_write(
                 &self.global_rules_file,
                 crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.as_bytes(),

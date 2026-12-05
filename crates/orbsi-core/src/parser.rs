@@ -213,25 +213,25 @@ pub fn build_runtime_config(
 
     // DNS policy:
     // - override_dns == true: inject Orbsi's encrypted DoH redir-host DNS (zero Fake-IP NXDOMAIN,
-    //   domestic DoH for direct/CN + proxied TCP DNS for overseas).
-    // - override_dns == false (DEFAULT): preserve imported YAML's own `dns:` verbatim (aligning
-    //   `dns.ipv6`). When the YAML omits `dns:` entirely (common on airport configs) and TUN is
-    //   enabled, inject Orbsi's rock-solid redir-host DNS with domestic UDP + proxied TCP DNS.
+    //   domestic `#DIRECT` DoH + proxied `#<primary_group>` TCP DNS for overseas).
+    // - override_dns == false (DEFAULT): preserve valid imported YAML `dns:` verbatim (aligning
+    //   `dns.ipv6` and ensuring `default-nameserver` / `proxy-server-nameserver` exist so proxy
+    //   hostnames never deadlock on first connect). When the imported YAML omits `dns:`, explicitly
+    //   disables `dns.enable: false`, or references unbundled `geosite:`/`geoip:` dat files (which
+    //   would stall cold startup waiting on direct GitHub downloads), inject Orbsi's stable
+    //   redir-host DNS so TUN never blackholes DNS on first click.
     if opts.override_dns {
         map.insert(
             Value::String("dns".into()),
-            build_stable_redir_dns(opts.ipv6, true),
+            build_stable_redir_dns(opts.ipv6, true, &parsed.primary_group),
         );
+    } else if opts.tun_enable {
+        harden_imported_dns(&mut map, opts.ipv6, &parsed.primary_group);
     } else if let Some(Value::Mapping(dns_map)) = map.get_mut(Value::String("dns".into())) {
         dns_map.insert(Value::String("ipv6".into()), Value::Bool(opts.ipv6));
-    } else if opts.tun_enable {
-        map.insert(
-            Value::String("dns".into()),
-            build_stable_redir_dns(opts.ipv6, false),
-        );
     }
 
-    // Pure TUN Virtual NIC block (Mihomo v1.19.34 anti-freeze Windows defaults)
+    // Pure TUN Virtual NIC block (Mihomo v1.19.34 Windows defaults with full LAN/broadcast bypass)
     map.insert(
         Value::String("tun".into()),
         build_tun_value(opts.tun_enable, opts.ipv6),
@@ -247,12 +247,13 @@ pub fn build_runtime_config(
     })
 }
 
-fn build_tun_value(enable: bool, ipv6: bool) -> Value {
+fn build_tun_value(enable: bool, _ipv6: bool) -> Value {
     let mut tun = Mapping::new();
     tun.insert(Value::String("enable".into()), Value::Bool(enable));
     tun.insert(Value::String("device".into()), Value::String("Orbsi".into()));
-    // Native Windows `system` stack avoids gVisor userspace heap bloat and mixed-mode QUIC stalls.
-    tun.insert(Value::String("stack".into()), Value::String("system".into()));
+    // `mixed` stack uses Windows native `system` stack for TCP (high throughput, low RAM) and
+    // gVisor for UDP (reliable NAT/broadcast/QUIC handling, matching Clash Meta / FlClash).
+    tun.insert(Value::String("stack".into()), Value::String("mixed".into()));
     // Standard 1500 MTU prevents jumbo-frame PMTU blackholes on Wi-Fi, PPPoE, and Hyper-V NICs.
     tun.insert(Value::String("mtu".into()), Value::Number(1500.into()));
     tun.insert(Value::String("auto-route".into()), Value::Bool(true));
@@ -272,17 +273,25 @@ fn build_tun_value(enable: bool, ipv6: bool) -> Value {
             Value::String("tcp://any:53".into()),
         ]),
     );
-    let mut excludes = vec![
-        "127.0.0.0/8",
+    // Complete RFC local / LAN / CGNAT / multicast / broadcast exclusion set so LAN discovery
+    // protocols (KDE Connect UDP 1716 -> 255.255.255.255, LocalSend, mDNS, SSDP, SMB, Tailscale)
+    // bypass TUN cleanly instead of being swallowed by a `240.0.0.0/4` complement route.
+    let excludes = [
+        "0.0.0.0/8",
         "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
         "172.16.0.0/12",
         "192.168.0.0/16",
-        "169.254.0.0/16",
         "224.0.0.0/4",
+        "240.0.0.0/4",
+        "255.255.255.255/32",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
     ];
-    if ipv6 {
-        excludes.extend(["fe80::/10", "fc00::/7"]);
-    }
     tun.insert(
         Value::String("route-exclude-address".into()),
         Value::Sequence(excludes.into_iter().map(|s| Value::String(s.into())).collect()),
@@ -290,22 +299,120 @@ fn build_tun_value(enable: bool, ipv6: bool) -> Value {
     Value::Mapping(tun)
 }
 
+/// Encodes characters that have special syntactic meaning inside Mihomo DNS URL fragments
+/// (`#proxy&param=val`), keeping ASCII, spaces, CJK, and emoji readable.
+fn encode_dns_proxy_tag(primary_group: &str) -> String {
+    let mut out = String::with_capacity(primary_group.len());
+    for ch in primary_group.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            '&' => out.push_str("%26"),
+            '?' => out.push_str("%3F"),
+            '=' => out.push_str("%3D"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn value_contains_geo_dat_ref(val: &Value) -> bool {
+    match val {
+        Value::String(s) => {
+            let lower = s.trim().to_ascii_lowercase();
+            lower.starts_with("geosite:") || lower.starts_with("geoip:")
+        }
+        Value::Sequence(seq) => seq.iter().any(value_contains_geo_dat_ref),
+        Value::Mapping(map) => map
+            .iter()
+            .any(|(k, v)| value_contains_geo_dat_ref(k) || value_contains_geo_dat_ref(v)),
+        _ => false,
+    }
+}
+
+/// Sanitizes an imported subscription's `dns:` block when `override_dns == false` and TUN is active:
+/// - Missing `dns:`, `dns.enable: false`, or `geosite:`/`geoip:` references (which stall cold start
+///   waiting for unbundled `.dat` files from GitHub without proxy) fall back to Orbsi's stable DNS.
+/// - Valid custom `dns:` blocks are preserved with `ipv6` aligned and `default-nameserver` /
+///   `proxy-server-nameserver` (`#DIRECT`) ensured so proxy node domains never deadlock on boot.
+fn harden_imported_dns(map: &mut Mapping, ipv6: bool, primary_group: &str) {
+    let key = Value::String("dns".into());
+    let needs_replacement = match map.get(&key) {
+        Some(Value::Mapping(dns_map)) => {
+            let disabled = dns_map
+                .get(Value::String("enable".into()))
+                .and_then(|v| v.as_bool())
+                == Some(false);
+            let uses_unbundled_geo = dns_map
+                .get(Value::String("nameserver-policy".into()))
+                .is_some_and(value_contains_geo_dat_ref)
+                || dns_map
+                    .get(Value::String("fake-ip-filter".into()))
+                    .is_some_and(value_contains_geo_dat_ref);
+            disabled || uses_unbundled_geo
+        }
+        _ => true,
+    };
+
+    if needs_replacement {
+        map.insert(key, build_stable_redir_dns(ipv6, false, primary_group));
+        return;
+    }
+
+    if let Some(Value::Mapping(dns_map)) = map.get_mut(&key) {
+        dns_map.insert(Value::String("enable".into()), Value::Bool(true));
+        dns_map.insert(Value::String("ipv6".into()), Value::Bool(ipv6));
+        let default_ns_key = Value::String("default-nameserver".into());
+        let missing_default_ns = dns_map
+            .get(&default_ns_key)
+            .and_then(|v| v.as_sequence())
+            .is_none_or(|s| s.is_empty());
+        if missing_default_ns {
+            dns_map.insert(
+                default_ns_key,
+                Value::Sequence(vec![
+                    Value::String("223.5.5.5".into()),
+                    Value::String("119.29.29.29".into()),
+                ]),
+            );
+        }
+        let proxy_ns_key = Value::String("proxy-server-nameserver".into());
+        let missing_proxy_ns = dns_map
+            .get(&proxy_ns_key)
+            .and_then(|v| v.as_sequence())
+            .is_none_or(|s| s.is_empty());
+        if missing_proxy_ns {
+            dns_map.insert(
+                proxy_ns_key,
+                Value::Sequence(vec![
+                    Value::String("223.5.5.5#DIRECT".into()),
+                    Value::String("119.29.29.29#DIRECT".into()),
+                ]),
+            );
+        }
+    }
+}
+
 /// Builds a rock-solid `redir-host` DNS block with `respect-rules: true` and domestic resilience:
 /// - Always returns real IP addresses (never synthetic 198.18.x.x Fake-IPs -> zero NXDOMAIN flakes).
-/// - Domestic/CN domains & Windows NCSI resolve directly via fast CN DNS even if the active proxy
-///   node is unreachable or remote `cn.mrs` rulesets haven't finished loading yet.
-/// - Overseas domains resolve cleanly over `tcp://8.8.8.8` & `tcp://1.1.1.1` inside the encrypted
-///   proxy tunnel (zero GFW poisoning, works on TCP-only nodes, zero HTTP/2 DoH pool reset errors).
-fn build_stable_redir_dns(ipv6: bool, encrypted_domestic_doh: bool) -> Value {
+/// - Proxy node hostnames & domestic/CN domains ALWAYS resolve `#DIRECT` via fast CN DNS even in
+///   Global mode or before remote `.mrs` rulesets finish loading (zero chicken-and-egg deadlocks).
+/// - Overseas domains resolve cleanly over `tcp://8.8.8.8#<primary_group>` & `tcp://1.1.1.1#<primary_group>`
+///   inside the encrypted proxy tunnel (zero GFW poisoning, works on TCP-only nodes).
+fn build_stable_redir_dns(
+    ipv6: bool,
+    encrypted_domestic_doh: bool,
+    primary_group: &str,
+) -> Value {
     let domestic_dns: Vec<Value> = if encrypted_domestic_doh {
         vec![
-            Value::String("https://223.5.5.5/dns-query".into()),
-            Value::String("https://1.12.12.12/dns-query".into()),
+            Value::String("https://223.5.5.5/dns-query#DIRECT".into()),
+            Value::String("https://1.12.12.12/dns-query#DIRECT".into()),
         ]
     } else {
         vec![
-            Value::String("223.5.5.5".into()),
-            Value::String("119.29.29.29".into()),
+            Value::String("223.5.5.5#DIRECT".into()),
+            Value::String("119.29.29.29#DIRECT".into()),
         ]
     };
 
@@ -313,6 +420,7 @@ fn build_stable_redir_dns(ipv6: bool, encrypted_domestic_doh: bool) -> Value {
     for domain in [
         "+.lan",
         "+.local",
+        "+.home.arpa",
         "+.cn",
         "+.baidu.com",
         "+.qq.com",
@@ -336,6 +444,8 @@ fn build_stable_redir_dns(ipv6: bool, encrypted_domestic_doh: bool) -> Value {
         );
     }
 
+    let proxy_tag = encode_dns_proxy_tag(primary_group);
+
     let mut dns = Mapping::new();
     dns.insert(Value::String("enable".into()), Value::Bool(true));
     dns.insert(
@@ -349,6 +459,10 @@ fn build_stable_redir_dns(ipv6: bool, encrypted_domestic_doh: bool) -> Value {
         Value::String("redir-host".into()),
     );
     dns.insert(Value::String("respect-rules".into()), Value::Bool(true));
+    dns.insert(
+        Value::String("direct-nameserver-follow-policy".into()),
+        Value::Bool(false),
+    );
     dns.insert(
         Value::String("default-nameserver".into()),
         Value::Sequence(vec![
@@ -371,8 +485,8 @@ fn build_stable_redir_dns(ipv6: bool, encrypted_domestic_doh: bool) -> Value {
     dns.insert(
         Value::String("nameserver".into()),
         Value::Sequence(vec![
-            Value::String("tcp://8.8.8.8".into()),
-            Value::String("tcp://1.1.1.1".into()),
+            Value::String(format!("tcp://8.8.8.8#{proxy_tag}")),
+            Value::String(format!("tcp://1.1.1.1#{proxy_tag}")),
         ]),
     );
     Value::Mapping(dns)
@@ -421,6 +535,8 @@ fn ensure_sniffer(map: &mut Mapping) {
         Value::Sequence(vec![
             Value::String("Mijia Cloud".into()),
             Value::String("+.push.apple.com".into()),
+            Value::String("+.lan".into()),
+            Value::String("+.local".into()),
         ]),
     );
     map.insert(key, Value::Mapping(sniffer));
@@ -536,12 +652,8 @@ fn rules_use_process_matching(map: &Mapping) -> bool {
         return false;
     };
     rules.iter().any(|r| {
-        r.as_str().is_some_and(|s| {
-            s.trim_start()
-                .as_bytes()
-                .get(..8)
-                .is_some_and(|head| head.eq_ignore_ascii_case(b"PROCESS-"))
-        })
+        r.as_str()
+            .is_some_and(|s| s.to_ascii_uppercase().contains("PROCESS-"))
     })
 }
 
@@ -751,8 +863,17 @@ fn ensure_rules_exist(map: &mut Mapping, primary_group: &str) {
     let rules = vec![
         "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve".to_string(),
         "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".to_string(),
+        "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve".to_string(),
+        "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve".to_string(),
         "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve".to_string(),
         "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_string(),
+        "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve".to_string(),
+        "IP-CIDR,240.0.0.0/4,DIRECT,no-resolve".to_string(),
+        "IP-CIDR,255.255.255.255/32,DIRECT,no-resolve".to_string(),
+        "IP-CIDR6,::1/128,DIRECT,no-resolve".to_string(),
+        "IP-CIDR6,fc00::/7,DIRECT,no-resolve".to_string(),
+        "IP-CIDR6,fe80::/10,DIRECT,no-resolve".to_string(),
+        "IP-CIDR6,ff00::/8,DIRECT,no-resolve".to_string(),
         "DOMAIN-SUFFIX,local,DIRECT".to_string(),
         "DOMAIN-SUFFIX,lan,DIRECT".to_string(),
         format!("DOMAIN-SUFFIX,openai.com,{primary_group}"),
@@ -1437,16 +1558,92 @@ rules:
         assert_eq!(parsed["dns"]["respect-rules"].as_bool(), Some(true));
         assert_eq!(
             parsed["dns"]["direct-nameserver"][0].as_str(),
-            Some("https://223.5.5.5/dns-query")
+            Some("https://223.5.5.5/dns-query#DIRECT")
         );
-        assert_eq!(parsed["dns"]["nameserver"][0].as_str(), Some("tcp://8.8.8.8"));
+        assert_eq!(
+            parsed["dns"]["proxy-server-nameserver"][0].as_str(),
+            Some("https://223.5.5.5/dns-query#DIRECT")
+        );
+        assert_eq!(
+            parsed["dns"]["direct-nameserver-follow-policy"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            parsed["dns"]["nameserver"][0].as_str(),
+            Some("tcp://8.8.8.8#节点选择")
+        );
         assert_eq!(parsed["sniffer"]["enable"].as_bool(), Some(true));
-        assert_eq!(parsed["tun"]["stack"].as_str(), Some("system"));
+        assert_eq!(parsed["tun"]["stack"].as_str(), Some("mixed"));
         assert_eq!(parsed["tun"]["mtu"].as_u64(), Some(1500));
+        let excludes: Vec<&str> = parsed["tun"]["route-exclude-address"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(excludes.contains(&"255.255.255.255/32"));
+        assert!(excludes.contains(&"240.0.0.0/4"));
+        assert!(excludes.contains(&"224.0.0.0/4"));
+        assert!(excludes.contains(&"100.64.0.0/10"));
+        assert!(excludes.contains(&"ff00::/8"));
         assert_eq!(parsed["find-process-mode"].as_str(), Some("off"));
         assert_eq!(parsed["geodata-loader"].as_str(), Some("memconservative"));
         assert_eq!(parsed["profile"]["store-selected"].as_bool(), Some(false));
         assert_eq!(parsed["profile"]["store-fake-ip"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn imported_dns_with_disabled_or_geosite_falls_back_cleanly_and_compound_process_detected() {
+        let yaml_broken_dns = r#"
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - https://doh.pub/dns-query
+  fake-ip-filter:
+    - "geosite:cn"
+proxies:
+  - name: "Node A"
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: pw
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies: ["Node A"]
+rules:
+  - AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,Claude.exe)),REJECT
+  - MATCH,Proxy
+"#;
+        let built = build_runtime_config(
+            yaml_broken_dns,
+            &RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "s".into(),
+                mode: ProxyMode::Rule,
+                override_dns: false,
+                ipv6: false,
+                tun_enable: true,
+                selected_node: Some("Node A".into()),
+                global_rules_yaml: None,
+            },
+        )
+        .expect("build with geosite dns fallback");
+        let parsed: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
+        // Unbundled `geosite:cn` in imported dns: must be replaced with Orbsi's stable redir-host DNS
+        assert_eq!(parsed["dns"]["enhanced-mode"].as_str(), Some("redir-host"));
+        assert_eq!(
+            parsed["dns"]["proxy-server-nameserver"][0].as_str(),
+            Some("223.5.5.5#DIRECT")
+        );
+        assert_eq!(
+            parsed["dns"]["nameserver"][0].as_str(),
+            Some("tcp://8.8.8.8#Proxy")
+        );
+        // Compound AND(...(PROCESS-NAME,...)) rule must activate find-process-mode: strict
+        assert_eq!(parsed["find-process-mode"].as_str(), Some("strict"));
     }
 
     #[test]

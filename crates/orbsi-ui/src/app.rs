@@ -1641,7 +1641,9 @@ impl OrbsiApp {
                                 let engine = self.engine.clone();
                                 return Task::perform(
                                     async move {
-                                        let delay = engine.test_single_node_delay(&node_name).await;
+                                        let delay = engine
+                                            .test_single_node_delay_with_retry(&node_name, true)
+                                            .await;
                                         (node_name, delay)
                                     },
                                     move |(node_name, delay_ms)| Message::ActiveNodeProbeDone {

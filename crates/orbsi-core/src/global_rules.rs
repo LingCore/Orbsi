@@ -1,4 +1,21 @@
 use serde_yaml_ng::{Mapping, Value};
+use sha2::{Digest, Sha256};
+
+/// SHA-256 digests (LF-normalized) of previous unmodified Orbsi built-in `global-rules.yaml`
+/// templates, so `ensure_global_rules_file()` can seamlessly upgrade unmodified default files
+/// while strictly preserving any user customization.
+const PREVIOUS_DEFAULT_SHA256S: &[&str] = &[
+    // v0.1.0 initial template (before broadcast/multicast LAN discovery direct rules)
+    "9af0537d00bef3d85137c4683baa7ed3ffe3a4f480d7f2f9e7597869d8ebe797",
+];
+
+/// Returns `true` if `existing` matches a previous unmodified built-in template (ignoring CRLF).
+pub fn is_previous_unmodified_default(existing: &str) -> bool {
+    let normalized = existing.replace("\r\n", "\n");
+    let digest = Sha256::digest(normalized.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    PREVIOUS_DEFAULT_SHA256S.contains(&hex.as_str())
+}
 
 /// Orbsi built-in global routing rules template (materialized to `<data_dir>/global-rules.yaml`).
 ///
@@ -111,17 +128,22 @@ rule-providers:
     interval: 86400
 
 rules:
-  # 1. 本机与局域网直连（保护本地 MCP Server 与局域网设备）
+  # 1. 本机、局域网与广播/组播直连（保护本地 MCP Server、KDE Connect、LocalSend 等局域网设备发现）
   - RULE-SET,private_domain,DIRECT
   - RULE-SET,private_ip,DIRECT,no-resolve
   - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
   - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
   - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
   - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
   - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,224.0.0.0/4,DIRECT,no-resolve
+  - IP-CIDR,240.0.0.0/4,DIRECT,no-resolve
+  - IP-CIDR,255.255.255.255/32,DIRECT,no-resolve
   - IP-CIDR6,::1/128,DIRECT,no-resolve
   - IP-CIDR6,fc00::/7,DIRECT,no-resolve
   - IP-CIDR6,fe80::/10,DIRECT,no-resolve
+  - IP-CIDR6,ff00::/8,DIRECT,no-resolve
 
   # 2. 禁止 Claude 及风控域名走 UDP/QUIC（强制走 TCP，杜绝 QUIC 漏 IP）
   - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,anthropic)),REJECT
@@ -416,6 +438,20 @@ mod tests {
         assert!(rules.iter().any(|v| v.as_str() == Some("MATCH,节点选择")));
         assert!(rules.iter().any(|v| v.as_str() == Some("RULE-SET,ads,REJECT")));
         assert!(rules.iter().any(|v| v.as_str() == Some("RULE-SET,cn_domain,DIRECT")));
+        assert!(rules
+            .iter()
+            .any(|v| v.as_str() == Some("IP-CIDR,255.255.255.255/32,DIRECT,no-resolve")));
+        assert!(rules
+            .iter()
+            .any(|v| v.as_str() == Some("IP-CIDR,240.0.0.0/4,DIRECT,no-resolve")));
+        assert!(rules
+            .iter()
+            .any(|v| v.as_str() == Some("IP-CIDR,224.0.0.0/4,DIRECT,no-resolve")));
+        assert!(rules
+            .iter()
+            .any(|v| v.as_str() == Some("IP-CIDR6,ff00::/8,DIRECT,no-resolve")));
+        assert!(!is_previous_unmodified_default(DEFAULT_GLOBAL_RULES_YAML));
+        assert!(!is_previous_unmodified_default("rules:\n  - MATCH,PROXY\n"));
 
         let providers = map
             .get(Value::String("rule-providers".into()))
