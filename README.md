@@ -28,7 +28,7 @@
 
 ## 下载与更新
 
-[下载 Orbsi v0.2.0](https://github.com/LingCore/Orbsi/releases/tag/v0.2.0) · [查看更新记录](CHANGELOG.md)
+[下载 Orbsi v0.2.1](https://github.com/LingCore/Orbsi/releases/tag/v0.2.1) · [查看更新记录](CHANGELOG.md)
 
 | 平台 | 版本 | 安装说明 |
 | --- | --- | --- |
@@ -92,7 +92,15 @@ Orbsi is proud to be part of the [LINUX DO community](https://linux.do).
 - **代理内核 [Mihomo](https://github.com/MetaCubeX/mihomo)**：GPL-3.0-only（由 Orbsi 作为独立子进程按 SHA-256 校验启动）。
 - **GUI 框架 [Native Shell](https://github.com/longbridge/nsh)**：Apache-2.0。
 - **矢量图标 [Phosphor Icons](https://phosphoricons.com/)**：[MIT License](assets/icons/phosphor/LICENSE)。
-- **分流规则集 [meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)**：由 Mihomo 运行时按需拉取并缓存。
+- **分流规则集 [meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)**（GPL-3.0）。随应用提供 [14 个原始 MRS 文件的离线快照](https://github.com/MetaCubeX/meta-rules-dat/tree/c553b50afc57bf5f5acac6d4ac5005bd01d8f506/geo)，只改变打包方式。Mihomo 优先使用有效缓存，缓存缺失或损坏时从快照加载，仍会定期在线更新。
+
+## 分流与验证
+
+在规则模式下，内置规则命中 `PROXY` 时，若所选节点不支持 UDP，该 UDP 请求会被拦截，避免转为直连。明确标为 `DIRECT` 的局域网和国内流量仍可直连。未改动的旧版默认模板会自动升级，自定义文件会保留。关闭内置分流后，订阅自带规则由订阅方维护。
+
+运行 `cargo test --locked -p orbsi-core --test routing -- --nocapture` 可验证离线启动、节点切换和实际收发。测试使用本地回环地址和合成节点，不修改系统路由。默认使用项目内的 macOS 或 Windows 内核，其他位置可设置环境变量 `ORBSI_TEST_MIHOMO`。
+
+维护离线快照时，使用 `scripts/update-rule-bundle.py` 从固定提交下载并逐项解码校验，再用支持 7zip 的 bsdtar 打包。更新版本时同步修改脚本中的提交号和上方来源链接。
 
 ## macOS 和 Android 本地构建
 

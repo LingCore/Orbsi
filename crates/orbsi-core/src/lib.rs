@@ -4,6 +4,7 @@ pub mod global_rules;
 pub mod helper_proto;
 pub mod mihomo;
 pub mod parser;
+mod rule_bundle;
 pub mod updater;
 pub mod win_net;
 

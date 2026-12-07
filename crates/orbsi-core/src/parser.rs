@@ -31,6 +31,18 @@ pub struct RuntimeConfigResult {
     pub yaml: String,
     pub primary_group: String,
     pub nodes: Vec<NodeItem>,
+    uses_rule_bundle: bool,
+}
+
+impl RuntimeConfigResult {
+    /// Use the same runtime home for portable staging, the platform helpers and the core.
+    pub fn prepare_home(&self, home: &std::path::Path) -> Result<(), String> {
+        if self.uses_rule_bundle {
+            crate::rule_bundle::install(home)
+                .map_err(|e| format!("写入离线分流规则失败: {e}"))?;
+        }
+        Ok(())
+    }
 }
 
 /// Parses a Clash/Mihomo YAML config, a plain URI list, or a Base64-encoded subscription
@@ -173,10 +185,12 @@ pub fn build_runtime_config(
     neutralize_auto_switch_groups(&mut map, &primary_group);
 
     // Put selected node first inside primary select group so Mihomo boots straight onto it
-    if let Some(target_node) = opts.selected_node.as_deref() {
+    let initial_node = opts.selected_node.clone().or_else(|| pick_default_node(&nodes));
+    if let Some(target_node) = initial_node.as_deref() {
         promote_selected_node(&mut map, &primary_group, target_node);
     }
 
+    let mut uses_rule_bundle = false;
     if !opts.tun_enable {
         // Temporary disconnected speed-test probe: strip remote rule-providers, sub-rules, and
         // imported `dns:` (which may trigger synchronous MMDB/GeoSite downloads via `fallback`)
@@ -202,6 +216,7 @@ pub fn build_runtime_config(
                 global_yaml,
                 &primary_group,
             )?;
+            uses_rule_bundle = crate::rule_bundle::attach(&mut map);
         }
 
         // Convert any unbundled `GEOIP`/`GEOSITE` rules (e.g. when `use_global_rules == false` or
@@ -260,6 +275,7 @@ pub fn build_runtime_config(
         yaml,
         primary_group,
         nodes,
+        uses_rule_bundle,
     })
 }
 
@@ -1042,6 +1058,12 @@ fn extract_nodes_from_mapping(map: &Mapping) -> Vec<NodeItem> {
     nodes
 }
 
+// Group names are interpolated into comma-delimited rule strings. Keep unsafe groups
+// intact for references from the subscription, but never use them as rule targets.
+fn valid_rule_target(name: &str) -> bool {
+    !name.is_empty() && name.trim() == name && !name.contains([',', '\r', '\n'])
+}
+
 fn detect_or_inject_primary_group(map: &mut Mapping, nodes: &[NodeItem]) -> String {
     let node_names: HashSet<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
     let preferred_hints = [
@@ -1070,6 +1092,9 @@ fn detect_or_inject_primary_group(map: &mut Mapping, nodes: &[NodeItem]) -> Stri
             let Some(gname) = gm.get(Value::String("name".into())).and_then(|v| v.as_str()) else {
                 continue;
             };
+            if !valid_rule_target(gname) {
+                continue;
+            }
             let gproxies = gm
                 .get(Value::String("proxies".into()))
                 .and_then(|v| v.as_sequence());
@@ -1127,7 +1152,7 @@ fn detect_or_inject_primary_group(map: &mut Mapping, nodes: &[NodeItem]) -> Stri
 
     if let Some(Value::Sequence(groups)) = map.get_mut(Value::String("proxy-groups".into())) {
         let mut target_idx: Option<usize> = None;
-        if let Some(ref mt) = match_target {
+        if let Some(ref mt) = match_target && valid_rule_target(mt) {
             target_idx = groups.iter().position(|g| {
                 g.as_mapping().is_some_and(|gm| {
                     gm.get(Value::String("type".into()))
@@ -1149,7 +1174,7 @@ fn detect_or_inject_primary_group(map: &mut Mapping, nodes: &[NodeItem]) -> Stri
                         && gm
                             .get(Value::String("name".into()))
                             .and_then(|v| v.as_str())
-                            .is_some()
+                            .is_some_and(valid_rule_target)
                 })
             });
         }
@@ -1180,9 +1205,20 @@ fn detect_or_inject_primary_group(map: &mut Mapping, nodes: &[NodeItem]) -> Stri
         }
     }
 
-    // No usable select group found -> inject a clean "Orbsi" select group with all nodes
+    // A node or an existing non-select group may already own the default name.
+    let mut taken = node_names;
+    if let Some(groups) = map.get("proxy-groups").and_then(Value::as_sequence) {
+        taken.extend(groups.iter().filter_map(|g| g.get("name")?.as_str()));
+    }
+    let mut name = "Orbsi".to_owned();
+    for n in 2.. {
+        if !taken.contains(name.as_str()) {
+            break;
+        }
+        name = format!("Orbsi-{n}");
+    }
     let mut group = Mapping::new();
-    group.insert(Value::String("name".into()), Value::String("Orbsi".into()));
+    group.insert(Value::String("name".into()), Value::String(name.clone()));
     group.insert(Value::String("type".into()), Value::String("select".into()));
     group.insert(
         Value::String("proxies".into()),
@@ -1199,7 +1235,7 @@ fn detect_or_inject_primary_group(map: &mut Mapping, nodes: &[NodeItem]) -> Stri
     } else {
         map.insert(key, Value::Sequence(vec![Value::Mapping(group)]));
     }
-    "Orbsi".to_string()
+    name
 }
 
 fn ensure_rules_exist(map: &mut Mapping, primary_group: &str) {
@@ -1252,6 +1288,8 @@ fn ensure_rules_exist(map: &mut Mapping, primary_group: &str) {
         "DOMAIN-SUFFIX,douyin.com,DIRECT".to_string(),
         "DOMAIN-SUFFIX,aliyun.com,DIRECT".to_string(),
         format!("MATCH,{primary_group}"),
+        // The minimal built-in policy for node-only subscriptions must also fail closed.
+        "MATCH,REJECT".to_string(),
     ];
     map.insert(
         key,
@@ -1966,6 +2004,25 @@ rules:
             assert_eq!(direct.nodes, imported.nodes);
         }
         assert!(subscription_nodes("proxies: []").is_err());
+    }
+
+    #[test]
+    fn unsafe_group_name_survives_import_without_becoming_a_rule_target() {
+        let raw = r#"
+proxies: [{name: Orbsi, type: http, server: 127.0.0.1, port: 1}]
+proxy-groups:
+  - {name: 'DIRECT,custom', type: select, proxies: [Orbsi]}
+  - {name: Orbsi-2, type: url-test, proxies: [Orbsi]}
+"#;
+        let parsed = parse_subscription_content(raw).unwrap();
+        let reopened = parse_subscription_content(&parsed.normalized_yaml).unwrap();
+        assert_eq!(parsed.primary_group, "Orbsi-3");
+        assert_eq!(parsed.primary_group, reopened.primary_group);
+        let map: Value = serde_yaml_ng::from_str(&reopened.normalized_yaml).unwrap();
+        assert_eq!(map["proxy-groups"][1]["name"], "DIRECT,custom");
+        let rules = map["rules"].as_sequence().unwrap();
+        assert_eq!(rules[rules.len() - 2], "MATCH,Orbsi-3");
+        assert_eq!(rules[rules.len() - 1], "MATCH,REJECT");
     }
 
     #[test]

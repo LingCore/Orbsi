@@ -377,6 +377,7 @@ impl ProxyEngine {
 
         // Remove any 0-byte / truncated GeoDB files left behind by previous interrupted runs.
         cleanup_empty_geodb_files(&launch_home_dir);
+        built.prepare_home(&launch_home_dir)?;
 
         fs::write(&launch_cfg_path, built.yaml.as_bytes())
             .map_err(|e| format!("写入运行配置失败: {e}"))?;
