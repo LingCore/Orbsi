@@ -8,8 +8,10 @@ description = "Orbsi proxy engine: Mihomo TUN lifecycle, subscription parser, an
 [dependencies]
 base64 = "0.22"
 dirs = "6"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tempfile = "3"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
@@ -33,5 +35,13 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
-[dev-dependencies]
-tempfile = "3"
+[target.'cfg(not(target_os = "android"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+jni = "0.21"
+ndk-context = "0.1"
+
+[target.'cfg(any(target_os = "macos", target_os = "android"))'.dependencies]
+libc = "0.2"

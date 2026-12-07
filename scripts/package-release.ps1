@@ -43,14 +43,16 @@ if (-not $Iscc -or -not (Test-Path -LiteralPath $Iscc)) {
 if (-not $SkipBuild) {
     Push-Location $root
     try {
-        cargo build --release --workspace
+        cargo build --release --locked --workspace
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" }
     } finally {
         Pop-Location
     }
 }
 
-$releaseDir = Join-Path $root 'target\release'
+$buildRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
+if ($env:CARGO_BUILD_TARGET) { $buildRoot = Join-Path $buildRoot $env:CARGO_BUILD_TARGET }
+$releaseDir = Join-Path $buildRoot 'release'
 $requiredBins = @('orbsi.exe', 'orbsi-helper.exe', 'orbsi-updater.exe')
 foreach ($b in $requiredBins) {
     $p = Join-Path $releaseDir $b
@@ -99,7 +101,7 @@ try {
         -Destination (Join-Path $stage 'Orbsi\data\README.txt') -Force
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $level = [IO.Compression.CompressionLevel]::SmallestSize
+    $level = [IO.Compression.CompressionLevel]::Optimal
     [IO.Compression.ZipFile]::CreateFromDirectory($stage, $portablePath, $level, $false)
 } finally {
     if (Test-Path -LiteralPath $stage) {

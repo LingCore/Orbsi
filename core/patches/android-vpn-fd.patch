@@ -1,0 +1,15 @@
+--- a/listener/sing_tun/server_android.go
++++ b/listener/sing_tun/server_android.go
+@@ -48,6 +48,12 @@
+ }
+ 
+ func (l *Listener) buildAndroidRules(tunOptions *tun.Options) error {
++	// Android's VpnService.Builder already applied application routing to
++	// the supplied descriptor. Only a core creating its own TUN needs the
++	// privileged package database.
++	if tunOptions.FileDescriptor > 0 {
++		return nil
++	}
+ 	packageManager, err := getPackageManager()
+ 	if err != nil {
+ 		return err

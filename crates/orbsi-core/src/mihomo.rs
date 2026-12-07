@@ -1,3 +1,4 @@
+use futures_util::{stream, StreamExt};
 use serde::Deserialize;
 use std::fs::{self, OpenOptions};
 use std::net::TcpListener;
@@ -10,8 +11,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 
-use crate::config::{AppPaths, AppSettings, NodeItem, ProxyMode};
-use crate::core_binary::{locate_and_verify_core, locate_helper_exe};
+use crate::config::{AppPaths, AppSettings, DelayError, DelayResult, NodeItem, ProxyMode};
+use crate::core_binary::locate_and_verify_core;
+#[cfg(windows)]
+use crate::core_binary::locate_helper_exe;
 use crate::helper_proto::{
     HelperPingResponse, HelperStartRequest, HelperStartResponse, HelperStopResponse,
     HELPER_PROTOCOL_VERSION,
@@ -21,7 +24,7 @@ use crate::parser::{
     RuntimeConfigOptions,
 };
 use crate::win_net::{
-    flush_windows_dns_cache, has_operational_physical_nic, install_helper_via_uac,
+    flush_windows_dns_cache, has_operational_physical_nic,
     is_process_elevated, is_tun_adapter_up, query_helper_state, HelperServiceState,
 };
 
@@ -100,6 +103,10 @@ pub struct ProxyEngine {
     paths: AppPaths,
     http: reqwest::Client,
     inner: Arc<Mutex<EngineInner>>,
+    lifecycle: Arc<Mutex<()>>,
+    latest_operation: Arc<AtomicU64>,
+    #[cfg(target_os = "android")]
+    revoked_operation: Arc<AtomicU64>,
 }
 
 struct TrafficStreamShared {
@@ -125,6 +132,10 @@ impl TrafficStreamShared {
 struct EngineInner {
     session: Option<ActiveSession>,
     direct_child: Option<Child>,
+    #[cfg(target_os = "macos")]
+    mac_session: Option<crate::macos::Session>,
+    #[cfg(target_os = "android")]
+    vpn: Option<crate::android::Lease>,
     #[cfg(windows)]
     direct_job: Option<WinJobHandle>,
     traffic_shared: Option<Arc<TrafficStreamShared>>,
@@ -132,6 +143,22 @@ struct EngineInner {
     settle_abort: Option<AbortHandle>,
 }
 
+// Dropping the batch (including cancellation while checking readiness) must reap its
+// private child before the temporary directory and Windows job go out of scope.
+struct ProbeChild(Child);
+impl Drop for ProbeChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+const MAX_DELAY_PROBES: usize = 16;
+
+#[cfg(not(windows))]
+type ProcessJob = ();
+#[cfg(windows)]
+type ProcessJob = WinJobHandle;
 #[cfg(windows)]
 struct WinJobHandle(windows_sys::Win32::Foundation::HANDLE);
 
@@ -160,9 +187,17 @@ impl ProxyEngine {
         Self {
             paths,
             http,
+            lifecycle: Arc::new(Mutex::new(())),
+            latest_operation: Arc::new(AtomicU64::new(0)),
+            #[cfg(target_os = "android")]
+            revoked_operation: Arc::new(AtomicU64::new(0)),
             inner: Arc::new(Mutex::new(EngineInner {
                 session: None,
                 direct_child: None,
+                #[cfg(target_os = "macos")]
+                mac_session: None,
+                #[cfg(target_os = "android")]
+                vpn: None,
                 #[cfg(windows)]
                 direct_job: None,
                 traffic_shared: None,
@@ -170,6 +205,12 @@ impl ProxyEngine {
                 settle_abort: None,
             })),
         }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn for_android_service(paths: AppPaths) -> Self {
+        static SERVICE: std::sync::OnceLock<ProxyEngine> = std::sync::OnceLock::new();
+        SERVICE.get_or_init(|| Self::new(paths)).clone()
     }
 
     pub fn paths(&self) -> &AppPaths {
@@ -188,7 +229,7 @@ impl ProxyEngine {
             return Err("订阅链接必须以 http:// 或 https:// 开头".to_string());
         }
         let client = reqwest::Client::builder()
-            .user_agent("clash-verge/v2.0.0 mihomo/1.19.34 Orbsi/0.1.0")
+            .user_agent(concat!("clash-verge/v2.0.0 mihomo/1.19.34 Orbsi/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
             .build()
@@ -198,7 +239,7 @@ impl ProxyEngine {
             .get(trimmed)
             .send()
             .await
-            .map_err(|e| format!("拉取订阅失败: {e}"))?;
+            .map_err(|e| format!("拉取订阅失败: {}", e.without_url()))?;
         if !resp.status().is_success() {
             return Err(format!("订阅服务器返回状态码 HTTP {}", resp.status()));
         }
@@ -206,7 +247,7 @@ impl ProxyEngine {
         let text = resp
             .text()
             .await
-            .map_err(|e| format!("读取订阅响应内容失败: {e}"))?;
+            .map_err(|e| format!("读取订阅响应内容失败: {}", e.without_url()))?;
         if text.trim().is_empty() {
             return Err("订阅链接返回内容为空".to_string());
         }
@@ -236,7 +277,41 @@ impl ProxyEngine {
         settings: &AppSettings,
         allow_uac: bool,
     ) -> Result<ActiveSession, String> {
-        self.stop_tun().await;
+        let operation = self.reserve_tun_operation();
+        self.start_reserved_tun(operation, raw_profile_yaml, settings, allow_uac).await
+    }
+
+    /// Reserve on the caller's thread so worker scheduling cannot reorder user clicks.
+    pub fn reserve_tun_operation(&self) -> u64 {
+        self.latest_operation.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    pub fn current_operation(&self) -> u64 {
+        self.latest_operation.load(Ordering::Acquire)
+    }
+
+    fn operation_is_current(&self, operation: u64) -> bool {
+        self.latest_operation.load(Ordering::Acquire) == operation
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn vpn_revoked_by_system(&self) -> bool {
+        let revoked = self.revoked_operation.load(Ordering::Acquire);
+        revoked != 0 && self.operation_is_current(revoked)
+    }
+
+    pub async fn start_reserved_tun(
+        &self,
+        operation: u64,
+        raw_profile_yaml: &str,
+        settings: &AppSettings,
+        allow_uac: bool,
+    ) -> Result<ActiveSession, String> {
+        let _operation = self.lifecycle.lock().await;
+        if !self.operation_is_current(operation) {
+            return Err("连接请求已取消".into());
+        }
+        self.stop_locked().await;
 
         let core = locate_and_verify_core(&self.paths)?;
         let port = pick_ephemeral_port()?;
@@ -263,6 +338,9 @@ impl ProxyEngine {
         )?;
 
         // Decide launch strategy: Helper Service (preferred) -> Direct if already Admin -> One-time UAC helper install
+        #[cfg(not(windows))]
+        let helper_port = { let _ = allow_uac; None::<u16> };
+        #[cfg(windows)]
         let helper_port = self.ensure_helper_if_needed(&core.path, allow_uac).await?;
 
         // When using the LocalSystem helper service from Portable mode OR a custom ORBSI_DATA_DIR
@@ -303,22 +381,55 @@ impl ProxyEngine {
         fs::write(&launch_cfg_path, built.yaml.as_bytes())
             .map_err(|e| format!("写入运行配置失败: {e}"))?;
 
+        if !self.operation_is_current(operation) {
+            return Err("连接请求已取消".into());
+        }
+        // Hold a handle to this session's file. Never follow a replaced path during
+        // maintenance. Child writers use append mode so a trim cannot create a sparse hole.
+        let log_guard = create_session_log(&launch_log_path)?;
         let using_helper = if let Some(hport) = helper_port {
             self.helper_start(hport, &launch_home_dir, &launch_cfg_path)
                 .await?;
             true
         } else {
             // Current process is elevated (or helper unavailable while elevated) -> direct child in Job Object
-            let (child, job) =
-                spawn_mihomo_direct(&core.path, &launch_home_dir, &launch_cfg_path, &launch_log_path)?;
-            let mut guard = self.inner.lock().await;
-            guard.direct_child = Some(child);
-            #[cfg(windows)]
+            #[cfg(target_os = "macos")]
             {
-                guard.direct_job = job;
+                let session = crate::macos::start(&core.path, &launch_home_dir, &launch_cfg_path, &launch_log_path, settings.ipv6)?;
+                self.inner.lock().await.mac_session = Some(session);
             }
-            #[cfg(not(windows))]
-            let _ = job;
+            #[cfg(not(target_os = "macos"))]
+            {
+                #[cfg(target_os = "android")]
+                let vpn = crate::android::Lease::acquire(settings.ipv6)?;
+                let (child, job) = spawn_mihomo_direct(&core.path, &launch_home_dir, &launch_cfg_path, &launch_log_path,
+                    #[cfg(target_os = "android")] Some(&vpn.fd))?;
+                let mut guard = self.inner.lock().await;
+                guard.direct_child = Some(child);
+                #[cfg(windows)]
+                { guard.direct_job = job; }
+                #[cfg(not(windows))]
+                let _ = job;
+                #[cfg(target_os = "android")]
+                {
+                    let id = vpn.id;
+                    let revoked = self.revoked_operation.clone();
+                    guard.vpn = Some(vpn);
+                    let inner = self.inner.clone();
+                    tokio::spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || crate::android::Lease::await_revocation(id)).await;
+                        let mut state = inner.lock().await;
+                        if state.vpn.as_ref().map(|v| v.id) == Some(id) {
+                            revoked.store(operation, Ordering::Release);
+                            if let Some(mut child) = state.direct_child.take() {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            }
+                            state.vpn.take();
+                        }
+                    });
+                }
+            }
             false
         };
 
@@ -335,7 +446,7 @@ impl ProxyEngine {
                         let _ = self.helper_stop(hport).await;
                     }
                 }
-                self.stop_tun().await;
+                self.stop_locked().await;
                 let summary = format_mihomo_log_summary(&launch_log_path);
                 return Err(if summary.is_empty() {
                     err
@@ -347,8 +458,11 @@ impl ProxyEngine {
 
         // Wait until Mihomo confirms TUN is active AND Windows brings the `Orbsi` Wintun adapter UP,
         // so the very first browser request / DNS lookup never races ahead of Wintun route binding.
-        self.wait_tun_ready(&controller_addr, &controller_secret, Duration::from_secs(3))
-            .await;
+        let ready = self.wait_tun_ready(&controller_addr, &controller_secret, Duration::from_secs(3)).await;
+        if cfg!(any(target_os = "android", target_os = "macos")) && !ready {
+            self.stop_locked().await;
+            return Err(format!("系统隧道未就绪。{}", format_mihomo_log_summary(&launch_log_path)));
+        }
 
         let session = ActiveSession {
             controller_addr: controller_addr.clone(),
@@ -379,6 +493,7 @@ impl ProxyEngine {
             flush_windows_dns_cache();
             tokio::time::sleep(Duration::from_millis(1100)).await;
             refresh_empty_rule_providers(&settle_http, &settle_addr, &settle_secret).await;
+            maintain_log(&log_guard).await;
         })
         .abort_handle();
 
@@ -409,12 +524,28 @@ impl ProxyEngine {
         // Flush Windows resolver cache immediately after Wintun is UP so pre-TUN DNS entries don't linger
         flush_windows_dns_cache();
 
+        if !self.operation_is_current(operation) {
+            self.stop_locked().await;
+            return Err("连接请求已取消".into());
+        }
         Ok(session)
     }
 
     /// Gracefully disables TUN via controller first (so Windows releases the Wintun adapter instantly),
     /// then stops the Mihomo core process cleanly.
     pub async fn stop_tun(&self) {
+        let operation = self.reserve_tun_operation();
+        self.stop_reserved_tun(operation).await;
+    }
+
+    pub async fn stop_reserved_tun(&self, operation: u64) {
+        let _operation = self.lifecycle.lock().await;
+        if self.operation_is_current(operation) {
+            self.stop_locked().await;
+        }
+    }
+
+    async fn stop_locked(&self) {
         let session = {
             let mut guard = self.inner.lock().await;
             if let Some(abort) = guard.traffic_abort.take() {
@@ -456,7 +587,15 @@ impl ProxyEngine {
         {
             guard.direct_job = None;
         }
+        #[cfg(target_os = "android")]
+        guard.vpn.take();
+        #[cfg(target_os = "macos")]
+        let mac_session = guard.mac_session.take();
         drop(guard);
+        #[cfg(target_os = "macos")]
+        if let Some(session) = mac_session {
+            let _ = tokio::task::spawn_blocking(move || session.shutdown()).await;
+        }
 
         if session.is_some() {
             // Flush Windows DNS cache after TUN teardown so browsers immediately resume direct DNS
@@ -525,6 +664,9 @@ impl ProxyEngine {
         let Some(sess) = self.active_session().await else {
             return Ok(());
         };
+        let prior = if mode == ProxyMode::Direct {
+            connection_snapshot(&self.http, &sess, None).await
+        } else { Vec::new() };
         let url = format!("http://{}/configs", sess.controller_addr);
         let resp = self
             .http
@@ -543,7 +685,7 @@ impl ProxyEngine {
             let addr = sess.controller_addr.clone();
             let secret = sess.controller_secret.clone();
             tokio::spawn(async move {
-                close_non_direct_connections(&http, &addr, &secret).await;
+                close_connections(&http, &addr, &secret, prior).await;
             });
         }
         Ok(())
@@ -575,49 +717,48 @@ impl ProxyEngine {
         Ok(())
     }
 
-    /// Live-switches the active proxy node inside BOTH the primary selector group AND Mihomo's
-    /// built-in `GLOBAL` selector (so Global mode always honors the selected node), then cleanly
-    /// closes only non-`DIRECT` proxy connections (leaving domestic direct streams untouched) and
-    /// retries any empty remote `rule-providers` over the newly selected node.
-    pub async fn select_node(&self, node_name: &str) -> Result<(), String> {
-        let Some(sess) = self.active_session().await else {
-            return Ok(());
+    /// Apply both selectors to the same session. Capture old IDs before either PUT so a
+    /// delayed cleanup can never terminate a connection just established on the new node.
+    pub async fn select_node(
+        &self, operation: u64, previous: &str, node_name: &str,
+    ) -> Result<(), String> {
+        if previous == node_name { return Ok(()); }
+        let sess = self.active_session().await.ok_or("连接已结束")?;
+        if !self.operation_is_current(operation) { return Err("连接已更换".into()); }
+        let prior = connection_snapshot(&self.http, &sess, Some(previous)).await;
+        if !self.operation_is_current(operation) { return Err("连接已更换".into()); }
+        let put = |group: &str, name: &str| {
+            let url = format!("http://{}/proxies/{}", sess.controller_addr, urlencoding_path_segment(group));
+            self.http.put(url).bearer_auth(&sess.controller_secret)
+                .json(&serde_json::json!({ "name": name }))
+                .timeout(Duration::from_millis(1200)).send()
         };
-        let encoded_group = urlencoding_path_segment(&sess.primary_group);
-        let url = format!("http://{}/proxies/{encoded_group}", sess.controller_addr);
-        let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(&sess.controller_secret)
-            .json(&serde_json::json!({ "name": node_name }))
-            .send()
-            .await
-            .map_err(|e| format!("切换节点失败: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("内核切换节点失败 (HTTP {})", resp.status()));
+        let primary = &sess.primary_group;
+        match put(primary, node_name).await {
+            Ok(response) if response.status().is_success() => {}
+            Ok(_) => return Err("内核拒绝切换节点，请重试".into()),
+            Err(_) => {
+                // An HTTP timeout can still leave a committed selection in the controller.
+                if !put(primary, previous).await.is_ok_and(|r| r.status().is_success()) {
+                    return Err("节点状态未能同步，请重新连接".into());
+                }
+                return Err("切换节点失败，已恢复原节点".into());
+            }
         }
-
-        // Keep Mihomo's built-in `GLOBAL` selector aligned so Global mode uses the exact chosen node
-        let global_url = format!("http://{}/proxies/GLOBAL", sess.controller_addr);
-        let _ = self
-            .http
-            .put(&global_url)
-            .bearer_auth(&sess.controller_secret)
-            .json(&serde_json::json!({ "name": node_name }))
-            .timeout(Duration::from_millis(1200))
-            .send()
-            .await;
-
-        // Close stale proxied connections (leaving DIRECT domestic connections intact) so tabs
-        // immediately transition off a dead/slow node, and refresh any 0-rule remote rulesets.
+        if primary != "GLOBAL" && !put("GLOBAL", node_name).await.is_ok_and(|r| r.status().is_success()) {
+            let (a, b) = tokio::join!(put(primary, previous), put("GLOBAL", previous));
+            if ![a, b].into_iter().all(|v| v.is_ok_and(|r| r.status().is_success())) {
+                return Err("节点状态未能同步，请重新连接".into());
+            }
+            return Err("全局节点切换失败，已恢复原节点".into());
+        }
         let http = self.http.clone();
-        let addr = sess.controller_addr.clone();
-        let secret = sess.controller_secret.clone();
         tokio::spawn(async move {
-            close_non_direct_connections(&http, &addr, &secret).await;
-            refresh_empty_rule_providers(&http, &addr, &secret).await;
+            let addr = &sess.controller_addr;
+            let secret = &sess.controller_secret;
+            close_connections(&http, addr, secret, prior).await;
+            refresh_empty_rule_providers(&http, addr, secret).await;
         });
-
         Ok(())
     }
 
@@ -629,24 +770,31 @@ impl ProxyEngine {
         raw_profile_yaml: &str,
         settings: &AppSettings,
         nodes: &[NodeItem],
-    ) -> Result<Vec<(String, Option<u32>)>, String> {
+        use_live_session: bool,
+        progress: impl FnMut(Vec<(usize, DelayResult)>) + Send,
+    ) -> Result<(), String> {
         if nodes.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
-        if let Some(sess) = self.active_session().await {
+        // Start with the user's selection even if it is the last item in a large list.
+        let first = settings.selected_node.as_deref()
+            .and_then(|selected| nodes.iter().position(|node| node.name == selected))
+            .unwrap_or(0);
+        if use_live_session && let Some(sess) = self.active_session().await {
             return Ok(self
-                .measure_delays_against(&sess.controller_addr, &sess.controller_secret, nodes)
+                .measure_delays_against(&sess.controller_addr, &sess.controller_secret, nodes, first, progress)
                 .await);
         }
 
-        // Disconnected: spin up temporary non-TUN Mihomo process in runtime/probe
+        // Give overlapping generations separate files while the cancelled child exits.
         let core = locate_and_verify_core(&self.paths)?;
         let port = pick_ephemeral_port()?;
         let addr = format!("127.0.0.1:{port}");
         let secret = generate_secret();
-        let probe_dir = self.paths.runtime_dir.join("probe");
-        fs::create_dir_all(&probe_dir).map_err(|e| format!("创建测速目录失败: {e}"))?;
+        let home = tempfile::Builder::new().prefix("probe-").tempdir_in(&self.paths.runtime_dir)
+            .map_err(|e| format!("创建测速目录失败: {e}"))?;
+        let probe_dir = home.path();
         let cfg_path = probe_dir.join("config.yaml");
         let log_path = probe_dir.join("probe.log");
 
@@ -665,115 +813,71 @@ impl ProxyEngine {
         )?;
         fs::write(&cfg_path, built.yaml.as_bytes()).map_err(|e| format!("写入测速配置失败: {e}"))?;
 
-        let (mut child, _job) = spawn_mihomo_direct(&core.path, &probe_dir, &cfg_path, &log_path)?;
-        let ready = self
-            .wait_controller_ready(&addr, &secret, Duration::from_secs(6))
-            .await;
-        let results = if ready.is_ok() {
-            self.measure_delays_against(&addr, &secret, nodes).await
-        } else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("启动临时测速内核失败".to_string());
-        };
-        let _ = child.kill();
-        let _ = child.wait();
-        Ok(results)
+        let log_guard = create_session_log(&log_path)?;
+        let (child, _job) = spawn_mihomo_direct(&core.path, probe_dir, &cfg_path, &log_path, #[cfg(target_os = "android")] None)?;
+        let _child = ProbeChild(child);
+        self.wait_controller_ready(&addr, &secret, Duration::from_secs(6)).await
+            .map_err(|_| "启动临时测速内核失败".to_owned())?;
+        tokio::select! {
+            _ = self.measure_delays_against(&addr, &secret, nodes, first, progress) => Ok(()),
+            _ = maintain_log(&log_guard) => unreachable!(),
+        }
     }
 
     async fn measure_delays_against(
-        &self,
-        addr: &str,
-        secret: &str,
-        nodes: &[NodeItem],
-    ) -> Vec<(String, Option<u32>)> {
-        let sem = Arc::new(tokio::sync::Semaphore::new(16));
-        let mut handles = Vec::with_capacity(nodes.len());
-        for node in nodes {
-            let permit_sem = Arc::clone(&sem);
-            let http = self.http.clone();
-            let addr = addr.to_string();
-            let secret = secret.to_string();
-            let name = node.name.clone();
-            handles.push(tokio::spawn(async move {
-                let _permit = permit_sem.acquire().await;
-                let enc = urlencoding_path_segment(&name);
-                let url = format!(
-                    "http://{addr}/proxies/{enc}/delay?url=https://www.gstatic.com/generate_204&timeout=3000"
-                );
-                let delay = match http
-                    .get(&url)
-                    .bearer_auth(&secret)
-                    .timeout(Duration::from_millis(3800))
-                    .send()
-                    .await
-                {
-                    Ok(resp) if resp.status().is_success() => resp
-                        .json::<MihomoDelayResp>()
-                        .await
-                        .ok()
-                        .and_then(|r| r.delay)
-                        .filter(|&d| d > 0),
-                    _ => None,
-                };
-                (name, delay)
-            }));
-        }
-
-        let mut out = Vec::with_capacity(handles.len());
-        for h in handles {
-            if let Ok(pair) = h.await {
-                out.push(pair);
+        &self, addr: &str, secret: &str, nodes: &[NodeItem],
+        first: usize, mut progress: impl FnMut(Vec<(usize, DelayResult)>),
+    ) {
+        // A large offline subscription must not cost a second full pass. Reserve a
+        // single wave or 5% of the batch, whichever is larger, for transient timeouts.
+        let budget = std::sync::atomic::AtomicUsize::new(nodes.len().div_ceil(20).max(MAX_DELAY_PROBES));
+        let order = (0..nodes.len()).map(|i| match i {
+            0 => first,
+            i if i <= first => i - 1,
+            _ => i,
+        });
+        let mut pending = stream::iter(order).map(|index| {
+            let node = &nodes[index];
+            let budget = &budget;
+            async move {
+                let probe = || probe_delay(&self.http, addr, secret, &node.name, 3000, 3800);
+                let mut delay = probe().await;
+                if delay == Err(DelayError::TimedOut) &&
+                    budget.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    delay = probe().await;
+                }
+                (index, delay)
+            }
+        }).buffer_unordered(MAX_DELAY_PROBES);
+        let mut chunk = Vec::new();
+        let mut next = tokio::time::Instant::now();
+        loop {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(next), if !chunk.is_empty() => {
+                    progress(std::mem::take(&mut chunk));
+                    next = tokio::time::Instant::now() + Duration::from_millis(400);
+                }
+                result = pending.next() => match result {
+                    Some(item) => chunk.push(item),
+                    None => break,
+                }
             }
         }
-        out
+        if !chunk.is_empty() { progress(chunk); }
     }
 
-    /// Probes latency for a single node through the already-running live Mihomo controller
-    /// (zero extra processes; ~200-400ms turnaround). Returns `None` if disconnected or timed out.
-    pub async fn test_single_node_delay(&self, node_name: &str) -> Option<u32> {
-        self.test_single_node_delay_with_retry(node_name, false).await
-    }
-
-    /// Probes latency for a single node, optionally retrying once after a brief warm-up pause
-    /// (used right after initial TUN boot so a cold TLS/REALITY handshake doesn't false-timeout).
-    pub async fn test_single_node_delay_with_retry(
-        &self,
-        node_name: &str,
-        retry_once: bool,
-    ) -> Option<u32> {
-        let attempts = if retry_once { 2 } else { 1 };
-        for attempt in 0..attempts {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            let sess = self.active_session().await?;
-            let enc = urlencoding_path_segment(node_name);
-            let url = format!(
-                "http://{}/proxies/{enc}/delay?url=https://www.gstatic.com/generate_204&timeout=3500",
-                sess.controller_addr
-            );
-            let result = match self
-                .http
-                .get(&url)
-                .bearer_auth(&sess.controller_secret)
-                .timeout(Duration::from_millis(4200))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => resp
-                    .json::<MihomoDelayResp>()
-                    .await
-                    .ok()
-                    .and_then(|r| r.delay)
-                    .filter(|&d| d > 0),
-                _ => None,
-            };
-            if result.is_some() {
-                return result;
-            }
-        }
-        None
+    /// Only retry timeouts, and never retarget the retry to a replacement session.
+    pub async fn test_single_node_delay(&self, operation: u64, node_name: &str) -> DelayResult {
+        let sess = self.active_session().await.ok_or(DelayError::Failed)?;
+        if !self.operation_is_current(operation) { return Err(DelayError::Failed); }
+        let probe = || probe_delay(&self.http, &sess.controller_addr, &sess.controller_secret, node_name, 3500, 4200);
+        let delay = probe().await;
+        if delay != Err(DelayError::TimedOut) { return delay; }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if !self.operation_is_current(operation) { return delay; }
+        probe().await
     }
 
     /// Reads the latest live traffic sample (`up`, `down` bytes/s) from the session's single
@@ -843,7 +947,7 @@ impl ProxyEngine {
         }
     }
 
-    async fn wait_tun_ready(&self, addr: &str, secret: &str, timeout: Duration) {
+    async fn wait_tun_ready(&self, addr: &str, secret: &str, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         let url = format!("http://{addr}/configs");
         loop {
@@ -867,15 +971,16 @@ impl ProxyEngine {
             if core_tun_on && is_tun_adapter_up("Orbsi") {
                 // Brief settle beat for Windows NLA to finish activating interface DNS & routes
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                return;
+                return true;
             }
             if tokio::time::Instant::now() >= deadline {
-                return;
+                return false;
             }
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
     }
 
+    #[cfg(windows)]
     async fn ensure_helper_if_needed(
         &self,
         core_exe: &Path,
@@ -903,7 +1008,7 @@ impl ProxyEngine {
         })?;
 
         let core_owned = core_exe.to_path_buf();
-        tokio::task::spawn_blocking(move || install_helper_via_uac(&helper_exe, &core_owned))
+        tokio::task::spawn_blocking(move || crate::win_net::install_helper_via_uac(&helper_exe, &core_owned))
             .await
             .map_err(|e| format!("等待权限服务安装失败: {e}"))??;
 
@@ -1107,32 +1212,28 @@ fn spawn_persistent_traffic_reader(
     handle.abort_handle()
 }
 
-async fn close_non_direct_connections(http: &reqwest::Client, addr: &str, secret: &str) {
-    let url = format!("http://{addr}/connections");
-    let Ok(resp) = http
-        .get(&url)
-        .bearer_auth(secret)
-        .timeout(Duration::from_millis(1200))
-        .send()
-        .await
-    else {
-        return;
-    };
-    let Ok(body) = resp.json::<MihomoConnectionsResp>().await else {
-        return;
-    };
-    let Some(conns) = body.connections else {
-        return;
-    };
-    for conn in conns {
-        let is_direct = conn
-            .chains
-            .as_deref()
-            .is_some_and(|ch| ch.iter().any(|c| c.eq_ignore_ascii_case("DIRECT")));
-        if is_direct {
-            continue;
+fn stale_ids(conns: Vec<MihomoConnItem>, previous: Option<&str>) -> Vec<String> {
+    conns.into_iter().filter_map(|conn| {
+        let chain = conn.chains?;
+        if chain.is_empty() || chain.iter().any(|n| n.eq_ignore_ascii_case("DIRECT")) {
+            return None;
         }
-        let enc_id = urlencoding_path_segment(&conn.id);
+        if previous.is_some_and(|old| !chain.iter().any(|n| n == old)) { return None; }
+        Some(conn.id)
+    }).collect()
+}
+
+async fn connection_snapshot(http: &reqwest::Client, sess: &ActiveSession, previous: Option<&str>) -> Vec<String> {
+    let url = format!("http://{}/connections", sess.controller_addr);
+    let Ok(resp) = http.get(url).bearer_auth(&sess.controller_secret)
+        .timeout(Duration::from_millis(450)).send().await else { return Vec::new() };
+    let Ok(body) = resp.json::<MihomoConnectionsResp>().await else { return Vec::new() };
+    stale_ids(body.connections.unwrap_or_default(), previous)
+}
+
+async fn close_connections(http: &reqwest::Client, addr: &str, secret: &str, prior: Vec<String>) {
+    for id in prior {
+        let enc_id = urlencoding_path_segment(&id);
         let del_url = format!("http://{addr}/connections/{enc_id}");
         let _ = http
             .delete(&del_url)
@@ -1174,16 +1275,40 @@ async fn refresh_empty_rule_providers(http: &reqwest::Client, addr: &str, secret
     }
 }
 
+const LOG_WATERMARK: u64 = 2 * 1024 * 1024;
+
+fn create_session_log(path: &Path) -> Result<fs::File, String> {
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path).map_err(|e| format!("创建内核日志失败: {e}"))
+}
+
+fn trim_log(file: &fs::File) -> std::io::Result<()> {
+    if file.metadata()?.len() >= LOG_WATERMARK { file.set_len(0)?; }
+    Ok(())
+}
+
+async fn maintain_log(file: &fs::File) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let _ = trim_log(file);
+    }
+}
+
 fn spawn_mihomo_direct(
     core_exe: &Path,
     home_dir: &Path,
     config_path: &Path,
     log_path: &Path,
-) -> Result<(Child, Option<WinJobHandle>), String> {
+    #[cfg(target_os = "android")] tunnel: Option<&std::os::fd::OwnedFd>,
+) -> Result<(Child, Option<ProcessJob>), String> {
     let log_file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
+        .append(true)
         .open(log_path)
         .map_err(|e| format!("创建内核日志文件失败: {e}"))?;
     let log_err = log_file
@@ -1209,6 +1334,21 @@ fn spawn_mihomo_direct(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
+    #[cfg(target_os = "android")]
+    {
+        use std::os::{fd::AsRawFd, unix::process::CommandExt};
+        let tun = tunnel.map(|fd| fd.as_raw_fd());
+        let parent = std::process::id();
+        unsafe { cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 || libc::getppid() as u32 != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            if tun.is_some_and(|fd| libc::dup2(fd, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0) {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }); }
+    }
     let child = cmd
         .spawn()
         .map_err(|e| format!("启动 Mihomo 内核进程失败: {e}"))?;
@@ -1280,10 +1420,16 @@ fn cleanup_empty_geodb_files(home_dir: &Path) {
 /// strips verbose nanosecond `time="..."` prefixes, prioritizes `fatal`/`error`/`warning` lines,
 /// and caps total length so UI error banners never overflow the window.
 fn format_mihomo_log_summary(path: &Path) -> String {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return String::new();
-    };
-    summarize_mihomo_log_text(&raw)
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut log) = fs::File::open(path) else { return String::new() };
+    let start = log.metadata().map_or(0, |m| m.len().saturating_sub(16384));
+    if log.seek(SeekFrom::Start(start)).is_err() { return String::new(); }
+    let mut tail = Vec::new();
+    if log.take(16384).read_to_end(&mut tail).is_err() { return String::new(); }
+    let text = String::from_utf8_lossy(&tail);
+    // A partial first line could omit a credential's key.
+    let raw = if start == 0 { &*text } else { text.split_once('\n').map_or("", |(_, rest)| rest) };
+    summarize_mihomo_log_text(raw)
 }
 
 fn summarize_mihomo_log_text(raw: &str) -> String {
@@ -1293,7 +1439,15 @@ fn summarize_mihomo_log_text(raw: &str) -> String {
     for raw_line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let cleaned = strip_mihomo_time_prefix(raw_line);
         let lower = cleaned.to_ascii_lowercase();
-        let formatted = format_compact_log_line(cleaned);
+        // A controller error may quote a complete subscription URL or an entire node.
+        // Suppress the whole line rather than attempting to redact arbitrary URL paths.
+        let formatted = if ["://", "password", "uuid", "token", "secret", "authorization", "short-id",
+            "private-key", "public-key", "bearer ", "subscription-userinfo", "api-key"]
+            .iter().any(|key| lower.contains(key)) {
+            "内核配置或连接异常（敏感信息已隐藏）".to_string()
+        } else {
+            format_compact_log_line(cleaned)
+        };
         if lower.contains("level=fatal")
             || lower.contains("level=error")
             || lower.contains("level=warning")
@@ -1413,6 +1567,43 @@ fn clean_profile_title(s: &str) -> String {
     stripped.trim().to_string()
 }
 
+async fn probe_delay(
+    http: &reqwest::Client,
+    addr: &str,
+    secret: &str,
+    node: &str,
+    core_timeout_ms: u64,
+    request_timeout_ms: u64,
+) -> DelayResult {
+    let node = urlencoding_path_segment(node);
+    let url = format!(
+        "http://{addr}/proxies/{node}/delay?url=https://www.gstatic.com/generate_204&timeout={core_timeout_ms}"
+    );
+    let classify = |err: reqwest::Error| {
+        if err.is_timeout() || err.status() == Some(reqwest::StatusCode::GATEWAY_TIMEOUT) {
+            DelayError::TimedOut
+        } else {
+            DelayError::Failed
+        }
+    };
+    let response = http
+        .get(url)
+        .bearer_auth(secret)
+        .timeout(Duration::from_millis(request_timeout_ms))
+        .send()
+        .await
+        .map_err(classify)?
+        .error_for_status()
+        .map_err(classify)?;
+    response
+        .json::<MihomoDelayResp>()
+        .await
+        .map_err(classify)?
+        .delay
+        .filter(|&ms| ms > 0)
+        .ok_or(DelayError::Failed)
+}
+
 fn urlencoding_path_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.as_bytes() {
@@ -1435,6 +1626,223 @@ mod tests {
     use reqwest::header::{HeaderMap, HeaderValue, CONTENT_DISPOSITION};
 
     #[test]
+    fn cleanup_only_touches_confirmed_unambiguous_old_connections() {
+        let names = |names: &[&str]| Some(names.iter().map(|s| s.to_string()).collect());
+        let list = || vec![
+            MihomoConnItem { id: "one".into(), chains: names(&["old", "PROXY"]) },
+            MihomoConnItem { id: "two".into(), chains: names(&["new", "GLOBAL"]) },
+            MihomoConnItem { id: "three".into(), chains: names(&["DIRECT", "old"]) },
+            MihomoConnItem { id: "four".into(), chains: None },
+            MihomoConnItem { id: "five".into(), chains: Some(vec![]) },
+        ];
+        assert_eq!(stale_ids(list(), Some("old")), vec!["one"]);
+        assert_eq!(stale_ids(list(), None), vec!["one", "two"]);
+    }
+
+    #[test]
+    fn session_log_trims_without_sparse_growth_and_hides_sensitive_details() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.log");
+        let guard = create_session_log(&path).unwrap();
+        let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
+        guard.set_len(LOG_WATERMARK).unwrap();
+        trim_log(&guard).unwrap();
+        writer.write_all(b"level=error msg=GET https://example.invalid/private/fixture-key\n").unwrap();
+        assert!(guard.metadata().unwrap().len() < 100);
+        let summary = format_mihomo_log_summary(&path);
+        assert!(summary.contains("敏感信息"));
+        assert!(!summary.contains("fixture-key"));
+        assert!(!summarize_mihomo_log_text("level=error msg=password: sample").contains("sample"));
+    }
+
+    async fn mock_engine() -> (ProxyEngine, tempfile::TempDir, tokio::net::TcpListener) {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = ProxyEngine::new(AppPaths::from_root(dir.path().into()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        engine.inner.lock().await.session = Some(ActiveSession {
+            controller_addr: listener.local_addr().unwrap().to_string(),
+            controller_secret: "test".into(), primary_group: "PROXY".into(),
+            core_version: "test".into(), using_helper: false, helper_port: None,
+        });
+        (engine, dir, listener)
+    }
+
+    async fn answer(listener: &tokio::net::TcpListener, status: u16, body: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+        let mut io = BufReader::new(socket);
+        let mut request = String::new();
+        let mut len = 0;
+        loop {
+            let mut line = String::new();
+            assert!(io.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" { break; }
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap();
+            }
+            request.push_str(&line);
+        }
+        let mut data = vec![0; len];
+        io.read_exact(&mut data).await.unwrap();
+        request.push_str(std::str::from_utf8(&data).unwrap());
+        let reply = format!("HTTP/1.1 {status} test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        io.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        request
+    }
+
+    #[tokio::test]
+    async fn switching_snapshots_first_and_rolls_back_rejected_global() {
+        let (engine, _dir, listener) = mock_engine().await;
+        engine.select_node(0, "a", "a").await.unwrap();
+        let mock = async {
+            assert!(answer(&listener, 200, r#"{"connections":[]}"#).await.starts_with("GET /connections "));
+            let first = answer(&listener, 204, "").await;
+            assert!(first.starts_with("PUT /proxies/PROXY ") && first.ends_with(r#"{"name":"b"}"#));
+            assert!(answer(&listener, 400, "").await.starts_with("PUT /proxies/GLOBAL "));
+            for _ in 0..2 {
+                assert!(answer(&listener, 204, "").await.ends_with(r#"{"name":"a"}"#));
+            }
+        };
+        let (_, result) = tokio::join!(mock, engine.select_node(0, "a", "b"));
+        assert!(result.unwrap_err().contains("已恢复"));
+        engine.reserve_tun_operation();
+        assert!(engine.select_node(0, "a", "c").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn both_probe_paths_confirm_timeout_once_but_skip_other_errors() {
+        let (engine, _dir, listener) = mock_engine().await;
+        let session = engine.active_session().await.unwrap();
+        for batch in [false, true] {
+            for status in [504, 503] {
+                let mock = async {
+                    let _ = answer(&listener, status, "{}").await;
+                    if status == 504 { let _ = answer(&listener, 200, r#"{"delay":17}"#).await; }
+                };
+                let probe = async {
+                    if !batch { return engine.test_single_node_delay(0, "a").await; }
+                    let node = NodeItem { name: "a".into(), protocol: "test".into(), region_code: "QA".into(),
+                        delay_ms: None, delay_error: None };
+                    let mut events = Vec::new();
+                    engine.measure_delays_against(&session.controller_addr, "test", &[node], 0, |chunk| events.extend(chunk)).await;
+                    assert_eq!(events.len(), 1);
+                    events[0].1
+                };
+                let (_, got) = tokio::join!(mock, probe);
+                assert_eq!(got, if status == 504 { Ok(17) } else { Err(DelayError::Failed) });
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn large_batch_bounds_waiting_tasks_and_measures_each_node() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        async fn respond(socket: TcpStream) {
+            let mut io = BufReader::new(socket);
+            let mut line = String::new();
+            io.read_line(&mut line).await.unwrap();
+            let index: usize = line.strip_prefix("GET /proxies/n").unwrap()
+                .split('/').next().unwrap().parse().unwrap();
+            // Drain the complete request before closing the connection.
+            loop {
+                line.clear();
+                let size = io.read_line(&mut line).await.unwrap();
+                if size == 0 || line == "\r\n" { break }
+            }
+            let body = format!(r#"{{"delay":{}}}"#, index + 1);
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            io.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        }
+        const N: usize = 2500;
+        let root = tempfile::tempdir().unwrap();
+        let engine = ProxyEngine::new(AppPaths::from_root(root.path().into()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let before = metrics.num_alive_tasks();
+        let nodes: Vec<_> = (0..N).map(|i| NodeItem {
+            name: format!("n{i}"), protocol: "test".into(), region_code: "QA".into(),
+            delay_ms: None, delay_error: None,
+        }).collect();
+        let run = tokio::spawn(async move {
+            let mut out = Vec::new();
+            engine.measure_delays_against(&addr, "test", &nodes, N - 1, |chunk| out.extend(chunk)).await;
+            out
+        });
+        let mut held = Vec::new();
+        for _ in 0..16 {
+            held.push(tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap().0);
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(80), listener.accept()).await.is_err());
+        let waiting = metrics.num_alive_tasks().saturating_sub(before);
+        eprintln!("2500 nodes / 16 held requests: {waiting} additional live runtime tasks");
+        assert!(waiting < 128, "unexpected tasks queued for unstarted probes");
+        for socket in held { respond(socket).await; }
+        for _ in 16..N {
+            let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+            respond(socket).await;
+        }
+        let mut results = run.await.unwrap();
+        assert_eq!(results.len(), N);
+        results.sort_unstable_by_key(|&(index, _)| index);
+        for (i, (name, value)) in results.into_iter().enumerate() {
+            assert_eq!(name, i);
+            assert_eq!(value, Ok(i as u32 + 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn delay_probe_preserves_controller_and_client_timeouts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        for (status, body, expected) in [
+            ("200 OK", r#"{"delay":42}"#, Ok(42)),
+            ("200 OK", r#"{"delay":0}"#, Err(DelayError::Failed)),
+            ("503 Service Unavailable", "{}", Err(DelayError::Failed)),
+            ("504 Gateway Timeout", "{}", Err(DelayError::TimedOut)),
+        ] {
+            let reply = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.read(&mut [0; 2048]).await.unwrap();
+                let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            };
+            let (_, actual) = tokio::join!(reply, probe_delay(&client, &addr, "test", "node", 3000, 3800));
+            assert_eq!(actual, expected);
+        }
+        // The listener remains open without replying, so the HTTP client's own deadline expires.
+        assert_eq!(probe_delay(&client, &addr, "test", "node", 3000, 100).await, Err(DelayError::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn superseded_tunnel_requests_leave_the_newer_session_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path().to_owned()).unwrap();
+        let engine = ProxyEngine::new(paths);
+        let obsolete = engine.reserve_tun_operation();
+        let current = engine.reserve_tun_operation();
+        engine.inner.lock().await.session = Some(ActiveSession {
+            controller_addr: "127.0.0.1:9".into(),
+            controller_secret: "test".into(),
+            primary_group: "test".into(),
+            core_version: "test".into(),
+            using_helper: false,
+            helper_port: None,
+        });
+
+        engine.stop_reserved_tun(obsolete).await;
+        assert!(engine.active_session().await.is_some());
+        let result = engine.start_reserved_tun(obsolete, "", &AppSettings::default(), false).await;
+        assert!(result.is_err());
+        assert!(engine.operation_is_current(current));
+        assert!(engine.active_session().await.is_some());
+    }
+
+    #[test]
     fn extracts_profile_title_base64_and_content_disposition() {
         use base64::Engine as _;
         let encoded = format!(
@@ -1454,6 +1862,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn path_starts_with_ci_handles_windows_casing_and_boundary() {
         assert!(path_starts_with_ci(
             Path::new(r"C:\Users\Demo\AppData\Local\Orbsi\runtime"),

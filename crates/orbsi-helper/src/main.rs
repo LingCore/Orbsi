@@ -128,9 +128,9 @@ mod win_service {
 
             let log_path = home_path.join("mihomo.log");
             let log_file = OpenOptions::new()
+                // The unprivileged app creates, truncates and maintains the session log.
                 .create(true)
-                .write(true)
-                .truncate(true)
+                .append(true)
                 .open(&log_path)
                 .map_err(|e| format!("无法打开日志文件: {e}"))?;
             let log_err = log_file

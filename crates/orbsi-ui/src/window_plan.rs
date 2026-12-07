@@ -172,10 +172,10 @@ impl DisplayPlan {
     }
 }
 
-/// Computes the adaptive `iced` application `scale_factor` for the given monitor,
+/// Computes the adaptive application scale for the given monitor,
 /// Windows Accessibility `TextScaleFactor` (100–225), and optional user override.
 ///
-/// Because `iced::scale_factor` uniformly scales chrome, spacing, icons, and text together
+/// Because Orbsi uniformly scales chrome, spacing, icons, and text together
 /// (unlike Windows' text-only `TextScaleFactor`), Auto mode applies a half-gain envelope
 /// `1.0 + (text_scale - 1.0) * 0.5` (e.g. 130% text scale -> 1.15x window scale, avoiding
 /// +69% area bloat) while preserving exact 1.00x native hinting at 100% text scale and

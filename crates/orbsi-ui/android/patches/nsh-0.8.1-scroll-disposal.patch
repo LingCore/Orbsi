@@ -1,0 +1,37 @@
+--- a/java/com/longbridge/nsh/Mounter.java
++++ b/java/com/longbridge/nsh/Mounter.java
+@@ -962,6 +962,7 @@
+             if (v instanceof WebBox) ((WebBox) v).destroy();
+             if (v instanceof ScrollBox) {
+                 ((ScrollBox) v).unmounted = true;
++            ((ScrollBox) v).releaseStickyCells();
+                 unkeyScroll((ScrollBox) v);
+             }
+         }
+@@ -1211,6 +1212,7 @@
+         if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
+         if (v instanceof ScrollBox) {
+             ((ScrollBox) v).unmounted = true;
++            ((ScrollBox) v).releaseStickyCells();
+             unkeyScroll((ScrollBox) v);
+         }
+         if (v == focused) focused = null;
+--- a/java/com/longbridge/nsh/ScrollBox.java
++++ b/java/com/longbridge/nsh/ScrollBox.java
+@@ -267,6 +267,16 @@
+         stickyEnd = end;
+         frontSticky();
+         pinSticky();
++    }
++
++    // A deleted scroll host will never receive another StickyCells update.
++    void releaseStickyCells() {
++        for (int cell : stickyCells) {
++            if (mounter.stickyHosts.get(cell) == this) {
++                mounter.stickyHosts.remove(cell);
++                mounter.forgetStickyOffset(cell);
++            }
++        }
+     }
+ 
+     /** Keeps sticky cells above the others (also after new cells arrive). */

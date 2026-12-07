@@ -1,11 +1,21 @@
 # Orbsi
 
-> **Orbsi** — 极简、轻量的 Windows 纯 TUN 代理桌面客户端。  
-> 基于 **Rust + iced (`0.14`)** 与 **Mihomo (`v1.19.34`)** 构建，采用 Windows 原生 **微软雅黑 UI** 字体与 `tiny-skia` 矢量渲染，开箱即用、绝不修改 Windows 系统代理。
+> **Orbsi** — 适用于 Windows、macOS 和 Android 的纯 TUN 代理客户端。
+> 基于 **Rust + Native Shell 0.8.1** 与 **Mihomo v1.19.34** 构建。Windows 使用 Win32、Direct2D 和 DirectWrite，macOS 使用 AppKit，Android 使用系统原生视图。三端共享订阅、节点、设置和 Mihomo 配置生成逻辑。
 
 <p align="center">
   <img src="assets/orbsi-256.png" width="112" alt="Orbsi Logo" />
 </p>
+
+## 下载与更新
+
+[下载 Orbsi v0.2.0](https://github.com/LingCore/Orbsi/releases/tag/v0.2.0) · [查看更新记录](CHANGELOG.md)
+
+| 平台 | 版本 | 安装说明 |
+| --- | --- | --- |
+| Windows x64 | 正式版 | 安装版支持覆盖升级。便携版解压使用，升级时保留原有 `data` 目录。 |
+| Android ARM64 | 正式版 | 安装 APK，首次启用时允许系统 VPN 权限。调试版签名不同，迁移前请备份配置。 |
+| macOS Apple Silicon | 预览版 | 原生窗口，真实 TUN 验收待完成。仅本地签名，未经 Apple 公证，系统可能阻止打开。 |
 
 ## 免责声明
 
@@ -14,9 +24,9 @@
 
 ## 核心特性
 
-- **纯 TUN 虚拟网卡 · 零系统代理侵入**：采用独立 LocalSystem 权限助手服务（`orbsi-helper.exe`），首次开启 TUN 仅触发一次 UAC 安装，后续零弹窗；严格校验回环连接所属用户 SID 与数据目录边界；主程序退出或崩溃后由 Windows Job Object 自动销毁内核与虚拟网卡。
+- **纯 TUN 虚拟网卡 · 零系统代理侵入**：Windows 采用独立 LocalSystem 权限助手服务（`orbsi-helper.exe`），首次开启 TUN 仅触发一次 UAC 安装，后续零弹窗；严格校验回环连接所属用户 SID 与数据目录边界；主程序退出或崩溃后由 Windows Job Object 自动销毁内核与虚拟网卡。
 - **内置全局分流规则（开箱即用 · 支持外部编辑）**：用户只需导入订阅节点即可生效；首次启动会在数据目录自动生成 `global-rules.yaml`（基于 MetaCubeX `.mrs` 规则集），内置国内直连、海外代理、去广告及 Claude / OpenAI 等 AI 服务防风控与防 QUIC 漏 IP 规则，高级用户可用任意外部编辑器修改并支持设置内一键恢复默认。
-- **极致轻量原生客户端**：主程序 `orbsi.exe` 仅约 **4 MB**，采用 `tiny-skia` 2D 矢量渲染与 Windows 系统原位 `mmap` 字体（零字库打包体积），静息 CPU 0%，支持硬件 VSync 动画与跨屏 HiDPI / 文本缩放自适应。
+- **原生 Windows 界面**：节点列表按可见区域创建行，网速变化独立刷新，输入框支持系统输入法。界面可跟随显示器 DPI 和 Windows 文本缩放。
 - **昼夜双主题与悬浮网速条**：内置「瓷白 · 浅色」与「赤曜 · 暗色」双主题、交互式 3D 地球连接开关以及双形态悬浮网速条（紧凑单行 / 仪表卡，滚轮切换，自动回收工作集内存）。
 - **全格式订阅导入与测速管理**：支持远程 URL 订阅、本地 `.yaml` / `.yml` 与常见节点 URI（VLESS REALITY / WS / gRPC、VMess、Trojan、Hysteria2、TUIC v5、Shadowsocks）；支持一键测速、延迟色阶标示、按延迟排序与快速筛选。
 
@@ -30,22 +40,22 @@ orbsi/
 │   ├── orbsi-core/       # 订阅解析、全局分流规则、纯 TUN 运行配置生成、Mihomo 生命周期与更新器
 │   ├── orbsi-helper/     # Windows LocalSystem TUN 权限助手服务
 │   ├── orbsi-updater/    # 安装版 / 便携版安全原子更新执行器
-│   └── orbsi-ui/         # iced.rs (tiny-skia) 原生桌面界面与系统托盘
+│   └── orbsi-ui/         # Native Shell 原生 Rust 界面、悬浮窗与系统托盘
 ├── installer/            # Inno Setup 6 安装包脚本
 ├── scripts/              # 一键测试与发布打包脚本 (package-release.ps1)
 └── tools/gen-icons/      # 图标资源生成工具
 ```
 
-## 本地构建
+## Windows 本地构建
 
-环境要求：Windows 10/11 x64、Rust 1.93+（参见 `rust-toolchain.toml`）。
+环境要求：Windows 10 1809 及以上 x64、Visual Studio C++ Build Tools、Rust 1.98.0（参见 `rust-toolchain.toml`）。
 
 ```powershell
 # 运行工作区全部单元测试
-cargo test --workspace
+cargo test --locked --workspace
 
 # 编译发布版
-cargo build --release --workspace
+cargo build --locked --release --workspace
 
 # 生成安装版与便携版（需提前放置校验版 core/mihomo.exe，安装包需 Inno Setup 6）
 .\scripts\package-release.ps1
@@ -55,6 +65,15 @@ cargo build --release --workspace
 
 - **Orbsi 源代码**：采用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 协议开源。
 - **代理内核 [Mihomo](https://github.com/MetaCubeX/mihomo)**：GPL-3.0-only（由 Orbsi 作为独立子进程按 SHA-256 校验启动）。
-- **GUI 框架 [iced](https://github.com/iced-rs/iced)**：MIT License。
+- **GUI 框架 [Native Shell](https://github.com/longbridge/nsh)**：Apache-2.0。
 - **矢量图标 [Phosphor Icons](https://phosphoricons.com/)**：[MIT License](assets/icons/phosphor/LICENSE)。
 - **分流规则集 [meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)**：由 Mihomo 运行时按需拉取并缓存。
+
+## macOS 和 Android 本地构建
+
+macOS Apple Silicon 使用 `scripts/run-macos.sh` 启动应用。Android ARM64 使用 `scripts/run-android.sh` 构建并启动。运行前连接设备或启动模拟器，并配置 Android SDK 35、Build Tools 35、NDK r27c、JDK 17、Go 与 NSH 0.8.1。Android 构建会校验 Mihomo v1.19.34 源码，并为系统 VPN 提供的虚拟网卡应用项目内的补丁，保留独立内核的模式切换接口。首次开启 TUN 时按系统提示完成授权。
+
+
+macOS 预览版使用 `scripts/run-macos.sh --release` 构建。Android 正式签名构建需要先在本地配置 `ORBSI_KEYSTORE`、`ORBSI_KEY_ALIAS` 和 `NSH_KEYSTORE_PASSWORD`，再运行 `scripts/run-android.sh --release`。请将签名材料保存在仓库之外。
+
+内核源码及许可证见 [Mihomo v1.19.34](https://github.com/MetaCubeX/mihomo/tree/v1.19.34)。Android 的修改见 [VPN 文件描述符补丁](core/patches/android-vpn-fd.patch) 和 [构建脚本](scripts/build-android-core.sh)。

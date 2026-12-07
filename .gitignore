@@ -10,3 +10,12 @@
 *.log
 .DS_Store
 Thumbs.db
+
+/.nsh/
+/crates/orbsi-ui/.nsh/
+
+/crates/orbsi-ui/target/
+*.keystore
+*.p12
+*.jks
+*.pfx

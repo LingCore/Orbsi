@@ -153,13 +153,38 @@ pub struct ProfileMeta {
     pub updated_at_secs: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DelayError {
+    TimedOut,
+    Failed,
+}
+
+impl DelayError {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::TimedOut => "超时",
+            Self::Failed => "失败",
+        }
+    }
+}
+
+pub type DelayResult = Result<u32, DelayError>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeItem {
     pub name: String,
     pub protocol: String,
     pub region_code: String,
     pub delay_ms: Option<u32>,
-    pub delay_failed: bool,
+    #[serde(default)]
+    pub delay_error: Option<DelayError>,
+}
+
+impl NodeItem {
+    pub fn set_delay(&mut self, result: DelayResult) {
+        self.delay_ms = result.ok();
+        self.delay_error = result.err();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -191,16 +216,40 @@ pub fn detect_portable_data_dir() -> Option<PathBuf> {
     }
 }
 
+/// Written on the worker. Publishing is a same-directory rename, so deleted or
+/// superseded refreshes can be discarded without touching the saved profile.
+#[derive(Debug)]
+pub struct StagedProfileYaml {
+    pending: tempfile::TempPath,
+    destination: PathBuf,
+}
+impl StagedProfileYaml {
+    pub fn publish(&self) -> Result<(), String> {
+        fs::rename(&self.pending, &self.destination).map_err(|e| format!("保存配置失败: {e}"))
+    }
+}
+
 impl AppPaths {
+    pub fn stage_profile_yaml(&self, id: &str, yaml: &str) -> Result<StagedProfileYaml, String> {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new_in(&self.profiles_dir).map_err(|e| format!("创建配置临时文件失败: {e}"))?;
+        file.write_all(yaml.as_bytes()).map_err(|e| format!("写入配置失败: {e}"))?;
+        Ok(StagedProfileYaml { pending: file.into_temp_path(), destination: self.profile_yaml_path(id) })
+    }
+
     pub fn default_app() -> Result<Self, String> {
         if let Some(custom) = std::env::var_os("ORBSI_DATA_DIR").filter(|s| !s.is_empty()) {
             return Self::from_root_with_mode(PathBuf::from(custom), false);
         }
+        #[cfg(windows)]
         if let Some(portable_dir) = detect_portable_data_dir() {
             return Self::from_root_with_mode(portable_dir, true);
         }
+        #[cfg(target_os = "android")]
+        let base = crate::android::data_dir()?;
+        #[cfg(not(target_os = "android"))]
         let base = dirs::data_local_dir()
-            .ok_or_else(|| "无法定位系统 LocalAppData 目录".to_string())?;
+            .ok_or_else(|| "无法定位应用数据目录".to_string())?;
         Self::from_root_with_mode(base.join("Orbsi"), false)
     }
 
@@ -281,7 +330,21 @@ impl AppPaths {
         fs::read_to_string(&path).map_err(|e| format!("读取全局规则文件失败: {e}"))
     }
 
-    /// Overwrites `global-rules.yaml` back to Orbsi's built-in default template.
+    /// Validate the chosen document before replacing the app-private template.
+    #[cfg(target_os = "android")]
+    pub fn import_global_rules(&self, yaml: &str) -> Result<(), String> {
+        use std::io::Write;
+        crate::global_rules::apply_global_rules_to_mapping(
+            &mut serde_yaml_ng::Mapping::new(), yaml, "PROXY",
+        )?;
+        let mut file = tempfile::NamedTempFile::new_in(&self.root).map_err(|e| e.to_string())?;
+        file.write_all(yaml.as_bytes()).map_err(|e| e.to_string())?;
+        file.as_file().sync_all().map_err(|e| e.to_string())?;
+        file.persist(&self.global_rules_file).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Restores Orbsi's built-in routing template.
     pub fn reset_global_rules_file(&self) -> Result<(), String> {
         atomic_write(
             &self.global_rules_file,

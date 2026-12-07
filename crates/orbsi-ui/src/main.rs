@@ -1,59 +1,21 @@
 #![windows_subsystem = "windows"]
-
-mod app;
-mod assets;
-mod file_dialog;
-mod globe;
-mod icons;
-mod styles;
-mod theme;
-mod tray;
-mod window_plan;
-mod window_win;
-
-use app::{OrbsiApp, MAIN_WINDOW_TITLE, MINI_WINDOW_TITLE};
-use assets::{register_ui_fonts, FONT_REGULAR};
-
-fn main() -> iced::Result {
-    #[cfg(windows)]
-    if std::env::args().any(|a| a.eq_ignore_ascii_case("--quit")) {
-        let ok = window_win::request_running_instance_quit();
-        if !ok {
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
-
-    #[cfg(windows)]
-    window_win::enable_per_monitor_dpi_awareness();
-
-    #[cfg(windows)]
-    let silent_autostart = std::env::args().any(|a| a.eq_ignore_ascii_case("--autostart"));
-
-    #[cfg(windows)]
-    let _single_instance = match window_win::acquire_single_instance(
-        MAIN_WINDOW_TITLE,
-        MINI_WINDOW_TITLE,
-        silent_autostart,
-    ) {
-        Some(guard) => guard,
-        None => return Ok(()),
-    };
-
-    if let Err(err) = register_ui_fonts() {
-        #[cfg(windows)]
-        window_win::show_fatal_error("Orbsi 字体加载失败", &err);
-        #[cfg(not(windows))]
-        eprintln!("{err}");
-        return Ok(());
-    }
-
-    iced::daemon(OrbsiApp::boot, OrbsiApp::update, OrbsiApp::view)
-        .title(OrbsiApp::title)
-        .theme(OrbsiApp::theme)
-        .scale_factor(OrbsiApp::scale_factor)
-        .subscription(OrbsiApp::subscription)
-        .default_font(FONT_REGULAR)
-        .antialiasing(true)
-        .run()
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    orbsi_ui::run_windows()
+}
+#[cfg(target_os = "macos")]
+fn main() -> std::process::ExitCode {
+    use nsh_platform_macos::{AppOptions, AppSource, Root, run_app};
+    run_app(
+        AppSource::Rust(Root::of::<orbsi_ui::desktop::Orbsi>()),
+        AppOptions {
+            app_id: "dev.lingcore.orbsi".into(),
+            title: "Orbsi".into(),
+            ..Default::default()
+        },
+    )
+}
+#[cfg(not(any(windows, target_os = "macos")))]
+fn main() {
+    eprintln!("请通过 Native Shell 的 Android 宿主运行 Orbsi。");
 }

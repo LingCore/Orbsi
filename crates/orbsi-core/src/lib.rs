@@ -6,3 +6,10 @@ pub mod mihomo;
 pub mod parser;
 pub mod updater;
 pub mod win_net;
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "android")]
+pub use android::finish_activity;

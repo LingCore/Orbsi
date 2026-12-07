@@ -43,6 +43,7 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 }
 
 /// Searches standard locations for `mihomo.exe` and validates against `core-manifest.json` if present.
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 pub fn locate_and_verify_core(paths: &AppPaths) -> Result<LocatedCore, String> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -100,4 +101,20 @@ pub fn locate_helper_exe() -> Option<PathBuf> {
         return Some(sibling);
     }
     None
+}
+
+#[cfg(any(target_os = "macos", target_os = "android"))]
+pub fn locate_and_verify_core(_: &AppPaths) -> Result<LocatedCore, String> {
+    #[cfg(target_os = "macos")]
+    let (path, checksum) = {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let contents = exe.parent().and_then(Path::parent).ok_or("无法定位应用资源")?;
+        (contents.join("Resources/core/mihomo"), "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34")
+    };
+    #[cfg(target_os = "android")]
+    let (path, checksum) = (crate::android::native_library_dir()?.join("libmihomo.so"),
+        include_str!("../../../core/android-arm64.sha256").trim());
+    let sha256 = sha256_file(&path)?;
+    if sha256 != checksum { return Err("应用内的 Mihomo 内核校验失败".into()); }
+    Ok(LocatedCore { path, sha256, version: "v1.19.34".into() })
 }

@@ -1,0 +1,18 @@
+{
+  "name": "Orbsi",
+  "id": "dev.lingcore.orbsi",
+  "rust": ".",
+  "root": "desktop::Orbsi",
+  "icon": "../../assets/orbsi-256.png",
+  "version": "0.2.0",
+  "build": 2,
+  "android": {
+    "allowBackup": false,
+    "libraries": [
+      ".nsh/orbsi-android/orbsi-vpn.aar"
+    ]
+  },
+  "features": [
+    "svg"
+  ]
+}

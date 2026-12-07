@@ -1,5 +1,7 @@
+#[cfg(windows)]
 use std::path::Path;
 
+#[cfg(windows)]
 use crate::helper_proto::{
     HELPER_PORT_REG_VALUE, HELPER_RUNTIME_REG_SUBKEY, HELPER_SERVICE_NAME,
 };

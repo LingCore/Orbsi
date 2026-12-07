@@ -36,17 +36,29 @@ pub struct RuntimeConfigResult {
 /// Parses a Clash/Mihomo YAML config, a plain URI list, or a Base64-encoded subscription
 /// into a normalized Clash/Mihomo YAML and extracts all real proxy nodes.
 pub fn parse_subscription_content(raw: &str) -> Result<ParsedProfile, String> {
+    let (map, nodes, primary_group) = normalized_mapping(raw)?;
+    let normalized_yaml = serde_yaml_ng::to_string(&map)
+        .map_err(|e| format!("生成规范 YAML 失败: {e}"))?;
+    Ok(ParsedProfile { normalized_yaml, nodes, primary_group })
+}
+
+/// Loading an existing profile into the list only needs its nodes.
+pub fn subscription_nodes(raw: &str) -> Result<Vec<NodeItem>, String> {
+    checked_nodes(&subscription_mapping(raw)?)
+}
+
+fn subscription_mapping(raw: &str) -> Result<Mapping, String> {
     let trimmed = raw.trim().trim_start_matches('\u{feff}');
     if trimmed.is_empty() {
         return Err("订阅内容为空，请检查链接或 YAML 文件".to_string());
     }
 
     // 1. Try parsing directly as Clash/Mihomo YAML
-    if let Ok(Value::Mapping(mut map)) = serde_yaml_ng::from_str::<Value>(trimmed) {
+    if let Ok(Value::Mapping(map)) = serde_yaml_ng::from_str::<Value>(trimmed) {
         if map.contains_key(Value::String("proxies".into()))
             || map.contains_key(Value::String("proxy-providers".into()))
         {
-            return finalize_yaml_mapping(&mut map);
+            return Ok(map);
         }
     }
 
@@ -55,9 +67,9 @@ pub fn parse_subscription_content(raw: &str) -> Result<ParsedProfile, String> {
         trimmed.to_string()
     } else if let Some(decoded) = try_decode_base64_text(trimmed) {
         // Sometimes subscriptions base64-encode a full YAML!
-        if let Ok(Value::Mapping(mut map)) = serde_yaml_ng::from_str::<Value>(&decoded) {
+        if let Ok(Value::Mapping(map)) = serde_yaml_ng::from_str::<Value>(&decoded) {
             if map.contains_key(Value::String("proxies".into())) {
-                return finalize_yaml_mapping(&mut map);
+                return Ok(map);
             }
         }
         decoded
@@ -75,26 +87,23 @@ pub fn parse_subscription_content(raw: &str) -> Result<ParsedProfile, String> {
         Value::String("proxies".into()),
         Value::Sequence(proxies),
     );
-    finalize_yaml_mapping(&mut root)
+    Ok(root)
 }
 
-fn finalize_yaml_mapping(map: &mut Mapping) -> Result<ParsedProfile, String> {
+fn checked_nodes(map: &Mapping) -> Result<Vec<NodeItem>, String> {
     let nodes = extract_nodes_from_mapping(map);
     if nodes.is_empty() {
         return Err("配置文件中没有找到任何可用节点（proxies 为空）".to_string());
     }
+    Ok(nodes)
+}
 
-    let primary_group = detect_or_inject_primary_group(map, &nodes);
-    ensure_rules_exist(map, &primary_group);
-
-    let normalized_yaml = serde_yaml_ng::to_string(&Value::Mapping(map.clone()))
-        .map_err(|e| format!("生成规范 YAML 失败: {e}"))?;
-
-    Ok(ParsedProfile {
-        normalized_yaml,
-        nodes,
-        primary_group,
-    })
+fn normalized_mapping(raw: &str) -> Result<(Mapping, Vec<NodeItem>, String), String> {
+    let mut map = subscription_mapping(raw)?;
+    let nodes = checked_nodes(&map)?;
+    let primary_group = detect_or_inject_primary_group(&mut map, &nodes);
+    ensure_rules_exist(&mut map, &primary_group);
+    Ok((map, nodes, primary_group))
 }
 
 /// Builds the exact runtime YAML passed to Mihomo v1.19.34.
@@ -113,13 +122,7 @@ pub fn build_runtime_config(
     raw_yaml: &str,
     opts: &RuntimeConfigOptions,
 ) -> Result<RuntimeConfigResult, String> {
-    let parsed = parse_subscription_content(raw_yaml)?;
-    let mut map = match serde_yaml_ng::from_str::<Value>(&parsed.normalized_yaml)
-        .map_err(|e| format!("解析规范 YAML 失败: {e}"))?
-    {
-        Value::Mapping(m) => m,
-        _ => return Err("配置文件根节点必须是 YAML 映射".to_string()),
-    };
+    let (mut map, nodes, primary_group) = normalized_mapping(raw_yaml)?;
 
     // Core controller & pure-TUN inbound hygiene (no system proxy ports needed)
     map.insert(
@@ -167,11 +170,11 @@ pub fn build_runtime_config(
 
     // Neutralize background url-test / fallback / load-balance groups so Mihomo never wastes CPU/RAM
     // probing dozens of nodes in the background or silently switches nodes mid-connection.
-    neutralize_auto_switch_groups(&mut map, &parsed.primary_group);
+    neutralize_auto_switch_groups(&mut map, &primary_group);
 
     // Put selected node first inside primary select group so Mihomo boots straight onto it
     if let Some(target_node) = opts.selected_node.as_deref() {
-        promote_selected_node(&mut map, &parsed.primary_group, target_node);
+        promote_selected_node(&mut map, &primary_group, target_node);
     }
 
     if !opts.tun_enable {
@@ -197,7 +200,7 @@ pub fn build_runtime_config(
             crate::global_rules::apply_global_rules_to_mapping(
                 &mut map,
                 global_yaml,
-                &parsed.primary_group,
+                &primary_group,
             )?;
         }
 
@@ -209,7 +212,7 @@ pub fn build_runtime_config(
 
         // Route remote HTTP rule-providers through primary_group with local disk cache paths so
         // GitHub-hosted .mrs/.yaml rulesets download reliably in China and cache across restarts.
-        harden_rule_providers(&mut map, &parsed.primary_group);
+        harden_rule_providers(&mut map, &primary_group);
 
         // Only enable Windows socket-table process inspection if rules actually match PROCESS-*.
         let has_proc_rules = rules_use_process_matching(&map);
@@ -237,10 +240,10 @@ pub fn build_runtime_config(
         if opts.override_dns {
             map.insert(
                 Value::String("dns".into()),
-                build_stable_redir_dns(opts.ipv6, true, &parsed.primary_group),
+                build_stable_redir_dns(opts.ipv6, true, &primary_group),
             );
         } else {
-            harden_imported_dns(&mut map, opts.ipv6, &parsed.primary_group);
+            harden_imported_dns(&mut map, opts.ipv6, &primary_group);
         }
     }
 
@@ -255,24 +258,31 @@ pub fn build_runtime_config(
 
     Ok(RuntimeConfigResult {
         yaml,
-        primary_group: parsed.primary_group,
-        nodes: parsed.nodes,
+        primary_group,
+        nodes,
     })
 }
 
 fn build_tun_value(enable: bool, _ipv6: bool) -> Value {
     let mut tun = Mapping::new();
     tun.insert(Value::String("enable".into()), Value::Bool(enable));
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     tun.insert(Value::String("device".into()), Value::String("Orbsi".into()));
+    #[cfg(any(target_os = "macos", target_os = "android"))]
+    {
+        tun.insert("file-descriptor".into(), Value::Number(3.into()));
+        tun.insert("inet4-address".into(), Value::Sequence(vec!["198.18.0.1/30".into()]));
+        if _ipv6 { tun.insert("inet6-address".into(), Value::Sequence(vec!["fdfe:dcba:9876::1/126".into()])); }
+    }
     // `mixed` stack uses Windows native `system` stack for TCP (high throughput, low RAM) and
     // gVisor for UDP (reliable NAT/broadcast/QUIC handling, matching Clash Meta / FlClash).
-    tun.insert(Value::String("stack".into()), Value::String("mixed".into()));
+    tun.insert(Value::String("stack".into()), Value::String(if cfg!(target_os = "android") { "gvisor" } else { "mixed" }.into()));
     // Standard 1500 MTU prevents jumbo-frame PMTU blackholes on Wi-Fi, PPPoE, and Hyper-V NICs.
     tun.insert(Value::String("mtu".into()), Value::Number(1500.into()));
-    tun.insert(Value::String("auto-route".into()), Value::Bool(true));
+    tun.insert(Value::String("auto-route".into()), Value::Bool(!cfg!(any(target_os = "macos", target_os = "android"))));
     tun.insert(
         Value::String("auto-detect-interface".into()),
-        Value::Bool(true),
+        Value::Bool(!cfg!(target_os = "android")),
     );
     tun.insert(Value::String("strict-route".into()), Value::Bool(false));
     tun.insert(
@@ -1026,7 +1036,7 @@ fn extract_nodes_from_mapping(map: &Mapping) -> Vec<NodeItem> {
             protocol: short_protocol_badge(raw_type),
             region_code: infer_region_code(name),
             delay_ms: None,
-            delay_failed: false,
+            delay_error: None,
         });
     }
     nodes
@@ -1928,6 +1938,37 @@ rules:
 "#;
 
     #[test]
+    fn reading_saved_nodes_and_building_runtime_preserve_imported_profiles() {
+        let opts = RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:12345".into(),
+            controller_secret: "test".into(),
+            mode: ProxyMode::Rule,
+            override_dns: false,
+            ipv6: false,
+            tun_enable: false,
+            selected_node: None,
+            global_rules_yaml: None,
+        };
+        for source in [
+            "trojan://example@127.0.0.1:443#Local",
+            "proxies: [{name: Local, type: trojan, server: 127.0.0.1, port: 443, password: test}]",
+        ] {
+            let imported = parse_subscription_content(source).unwrap();
+            assert_eq!(subscription_nodes(source).unwrap(), imported.nodes);
+            assert_eq!(
+                subscription_nodes(&imported.normalized_yaml).unwrap(),
+                imported.nodes
+            );
+            let direct = build_runtime_config(source, &opts).unwrap();
+            let reopened = build_runtime_config(&imported.normalized_yaml, &opts).unwrap();
+            assert_eq!(direct.yaml, reopened.yaml);
+            assert_eq!(direct.primary_group, imported.primary_group);
+            assert_eq!(direct.nodes, imported.nodes);
+        }
+        assert!(subscription_nodes("proxies: []").is_err());
+    }
+
+    #[test]
     fn default_preserves_yaml_dns_and_disables_ipv6_and_uses_pure_tun() {
         let res = build_runtime_config(
             SAMPLE_YAML,
@@ -1954,7 +1995,10 @@ rules:
         assert_eq!(parsed["ipv6"].as_bool(), Some(false));
         assert_eq!(parsed["mixed-port"].as_u64(), Some(0));
         assert_eq!(parsed["tun"]["enable"].as_bool(), Some(true));
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         assert_eq!(parsed["tun"]["device"].as_str(), Some("Orbsi"));
+        #[cfg(any(target_os = "macos", target_os = "android"))]
+        assert_eq!(parsed["tun"]["file-descriptor"].as_i64(), Some(3));
         // DNS preserved from user YAML (8.8.8.8 still present, NOT overwritten with alidns)
         let ns = parsed["dns"]["nameserver"][0].as_str();
         assert_eq!(ns, Some("8.8.8.8"));
@@ -2426,8 +2470,7 @@ rules:
         let mihomo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
-            .join("core")
-            .join("mihomo.exe");
+            .join(if cfg!(target_os = "macos") { "target/apps/Orbsi.app/Contents/Resources/core/mihomo" } else { "core/mihomo.exe" });
         if !mihomo.is_file() {
             return;
         }

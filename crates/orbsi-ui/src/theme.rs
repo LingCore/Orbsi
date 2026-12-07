@@ -1,4 +1,4 @@
-use iced::Color;
+use nsh_core::Rgba as Color;
 use orbsi_core::config::ThemeMode;
 
 /// Dual architectural Day/Night palette:

@@ -1,8 +1,5 @@
-use iced::mouse;
-use iced::widget::canvas::{
-    self, gradient, Action, Cache, Event, Fill, Frame, Geometry, LineCap, LineJoin, Path, Stroke,
-};
-use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
+use crate::drawing::*;
+use nsh_core::prelude::Painter;
 use std::f32::consts::{PI, TAU};
 use std::sync::LazyLock;
 
@@ -76,56 +73,195 @@ fn region_grid_pos(code: &str) -> (f32, f32) {
 /// Real world continent polygons (lat, lon in degrees) for 3D solid-continent Earth switch.
 const WORLD_CONTINENTS: &[&[(f32, f32)]] = &[
     &[
-        (70.0, -162.0), (70.0, -130.0), (64.0, -92.0), (55.0, -78.0), (47.0, -60.0),
-        (41.0, -70.0), (30.0, -81.0), (25.0, -81.0), (29.0, -90.0), (26.0, -97.0),
-        (18.0, -96.0), (15.0, -84.0), (9.0, -79.0), (16.0, -94.0), (21.0, -105.0),
-        (32.0, -117.0), (48.0, -125.0), (59.0, -139.0), (60.0, -152.0), (65.0, -166.0),
+        (70.0, -162.0),
+        (70.0, -130.0),
+        (64.0, -92.0),
+        (55.0, -78.0),
+        (47.0, -60.0),
+        (41.0, -70.0),
+        (30.0, -81.0),
+        (25.0, -81.0),
+        (29.0, -90.0),
+        (26.0, -97.0),
+        (18.0, -96.0),
+        (15.0, -84.0),
+        (9.0, -79.0),
+        (16.0, -94.0),
+        (21.0, -105.0),
+        (32.0, -117.0),
+        (48.0, -125.0),
+        (59.0, -139.0),
+        (60.0, -152.0),
+        (65.0, -166.0),
     ],
-    &[(82.0, -35.0), (76.0, -19.0), (68.0, -28.0), (60.0, -44.0), (67.0, -54.0), (76.0, -68.0)],
     &[
-        (11.0, -75.0), (10.0, -62.0), (2.0, -50.0), (-5.0, -35.0), (-15.0, -39.0),
-        (-23.0, -43.0), (-35.0, -53.0), (-46.0, -66.0), (-54.0, -69.0), (-48.0, -75.0),
-        (-33.0, -72.0), (-18.0, -71.0), (-5.0, -81.0), (4.0, -77.0),
+        (82.0, -35.0),
+        (76.0, -19.0),
+        (68.0, -28.0),
+        (60.0, -44.0),
+        (67.0, -54.0),
+        (76.0, -68.0),
     ],
     &[
-        (70.0, 28.0), (65.0, 42.0), (56.0, 42.0), (47.0, 40.0), (45.0, 29.0),
-        (41.0, 28.0), (37.0, 23.0), (40.0, 18.0), (44.0, 12.0), (43.0, 4.0),
-        (36.0, -5.0), (43.0, -9.0), (48.0, -5.0), (51.0, 2.0), (55.0, 8.0),
-        (60.0, 5.0), (68.0, 15.0),
+        (11.0, -75.0),
+        (10.0, -62.0),
+        (2.0, -50.0),
+        (-5.0, -35.0),
+        (-15.0, -39.0),
+        (-23.0, -43.0),
+        (-35.0, -53.0),
+        (-46.0, -66.0),
+        (-54.0, -69.0),
+        (-48.0, -75.0),
+        (-33.0, -72.0),
+        (-18.0, -71.0),
+        (-5.0, -81.0),
+        (4.0, -77.0),
     ],
-    &[(58.5, -5.0), (57.5, -1.8), (51.2, 1.3), (50.2, -5.2), (54.5, -4.5)],
     &[
-        (36.0, -6.0), (37.0, 10.0), (32.0, 15.0), (31.0, 32.0), (22.0, 37.0),
-        (12.0, 44.0), (11.0, 51.0), (2.0, 45.0), (-10.0, 40.0), (-24.0, 35.0),
-        (-34.0, 25.0), (-34.0, 18.0), (-20.0, 13.0), (-6.0, 12.0), (4.0, 9.0),
-        (5.0, -4.0), (14.0, -17.0), (28.0, -13.0),
+        (70.0, 28.0),
+        (65.0, 42.0),
+        (56.0, 42.0),
+        (47.0, 40.0),
+        (45.0, 29.0),
+        (41.0, 28.0),
+        (37.0, 23.0),
+        (40.0, 18.0),
+        (44.0, 12.0),
+        (43.0, 4.0),
+        (36.0, -5.0),
+        (43.0, -9.0),
+        (48.0, -5.0),
+        (51.0, 2.0),
+        (55.0, 8.0),
+        (60.0, 5.0),
+        (68.0, 15.0),
     ],
-    &[(-13.0, 49.0), (-18.0, 49.0), (-25.0, 46.0), (-22.0, 44.0), (-16.0, 45.0)],
     &[
-        (66.0, 42.0), (72.0, 72.0), (74.0, 105.0), (70.0, 138.0), (65.0, 168.0),
-        (59.0, 162.0), (53.0, 140.0), (44.0, 135.0), (39.0, 128.0), (35.0, 129.0),
-        (38.0, 121.0), (31.0, 122.0), (22.0, 114.0), (19.0, 106.0), (10.0, 106.0),
-        (1.0, 104.0), (10.0, 99.0), (17.0, 97.0), (22.0, 90.0), (15.0, 80.0),
-        (8.0, 77.0), (22.0, 69.0), (25.0, 62.0), (29.0, 48.0), (22.0, 59.0),
-        (13.0, 45.0), (28.0, 35.0), (37.0, 27.0), (41.0, 29.0), (42.0, 41.0), (52.0, 42.0),
+        (58.5, -5.0),
+        (57.5, -1.8),
+        (51.2, 1.3),
+        (50.2, -5.2),
+        (54.5, -4.5),
     ],
-    &[(44.0, 145.0), (40.0, 141.0), (35.0, 140.0), (33.0, 131.0), (36.0, 136.0), (41.0, 140.0)],
+    &[
+        (36.0, -6.0),
+        (37.0, 10.0),
+        (32.0, 15.0),
+        (31.0, 32.0),
+        (22.0, 37.0),
+        (12.0, 44.0),
+        (11.0, 51.0),
+        (2.0, 45.0),
+        (-10.0, 40.0),
+        (-24.0, 35.0),
+        (-34.0, 25.0),
+        (-34.0, 18.0),
+        (-20.0, 13.0),
+        (-6.0, 12.0),
+        (4.0, 9.0),
+        (5.0, -4.0),
+        (14.0, -17.0),
+        (28.0, -13.0),
+    ],
+    &[
+        (-13.0, 49.0),
+        (-18.0, 49.0),
+        (-25.0, 46.0),
+        (-22.0, 44.0),
+        (-16.0, 45.0),
+    ],
+    &[
+        (66.0, 42.0),
+        (72.0, 72.0),
+        (74.0, 105.0),
+        (70.0, 138.0),
+        (65.0, 168.0),
+        (59.0, 162.0),
+        (53.0, 140.0),
+        (44.0, 135.0),
+        (39.0, 128.0),
+        (35.0, 129.0),
+        (38.0, 121.0),
+        (31.0, 122.0),
+        (22.0, 114.0),
+        (19.0, 106.0),
+        (10.0, 106.0),
+        (1.0, 104.0),
+        (10.0, 99.0),
+        (17.0, 97.0),
+        (22.0, 90.0),
+        (15.0, 80.0),
+        (8.0, 77.0),
+        (22.0, 69.0),
+        (25.0, 62.0),
+        (29.0, 48.0),
+        (22.0, 59.0),
+        (13.0, 45.0),
+        (28.0, 35.0),
+        (37.0, 27.0),
+        (41.0, 29.0),
+        (42.0, 41.0),
+        (52.0, 42.0),
+    ],
+    &[
+        (44.0, 145.0),
+        (40.0, 141.0),
+        (35.0, 140.0),
+        (33.0, 131.0),
+        (36.0, 136.0),
+        (41.0, 140.0),
+    ],
     &[(25.3, 122.0), (21.9, 121.0), (24.0, 120.0)],
-    &[(18.5, 122.5), (13.0, 124.0), (7.0, 126.0), (9.5, 122.0), (15.5, 120.0)],
-    &[(5.0, 96.0), (-5.0, 105.0), (-7.5, 114.0), (-8.5, 106.0), (-1.0, 100.0)],
-    &[(6.5, 118.0), (1.0, 118.5), (-3.5, 115.0), (-2.5, 110.0), (3.5, 112.0)],
     &[
-        (-12.0, 131.0), (-12.0, 136.0), (-16.0, 141.0), (-11.0, 143.0), (-20.0, 149.0),
-        (-28.0, 153.0), (-37.0, 150.0), (-38.0, 141.0), (-32.0, 132.0), (-35.0, 118.0),
-        (-32.0, 115.0), (-22.0, 114.0), (-15.0, 124.0),
+        (18.5, 122.5),
+        (13.0, 124.0),
+        (7.0, 126.0),
+        (9.5, 122.0),
+        (15.5, 120.0),
     ],
-    &[(-36.0, 175.0), (-41.0, 176.0), (-46.0, 168.0), (-42.0, 171.0), (-37.0, 174.0)],
+    &[
+        (5.0, 96.0),
+        (-5.0, 105.0),
+        (-7.5, 114.0),
+        (-8.5, 106.0),
+        (-1.0, 100.0),
+    ],
+    &[
+        (6.5, 118.0),
+        (1.0, 118.5),
+        (-3.5, 115.0),
+        (-2.5, 110.0),
+        (3.5, 112.0),
+    ],
+    &[
+        (-12.0, 131.0),
+        (-12.0, 136.0),
+        (-16.0, 141.0),
+        (-11.0, 143.0),
+        (-20.0, 149.0),
+        (-28.0, 153.0),
+        (-37.0, 150.0),
+        (-38.0, 141.0),
+        (-32.0, 132.0),
+        (-35.0, 118.0),
+        (-32.0, 115.0),
+        (-22.0, 114.0),
+        (-15.0, 124.0),
+    ],
+    &[
+        (-36.0, 175.0),
+        (-41.0, 176.0),
+        (-46.0, 168.0),
+        (-42.0, 171.0),
+        (-37.0, 174.0),
+    ],
 ];
 
 struct SpherePoint {
-    lon: f32,
-    cos_lat: f32,
-    sin_lat: f32,
+    x: f32,
+    y: f32,
+    z: f32,
 }
 
 static CONTINENTS_SUBDIV: LazyLock<Vec<Vec<SpherePoint>>> = LazyLock::new(|| {
@@ -142,10 +278,12 @@ static CONTINENTS_SUBDIV: LazyLock<Vec<Vec<SpherePoint>>> = LazyLock::new(|| {
                     let t = s as f32 / steps as f32;
                     let lat = (la1 + (la2 - la1) * t) * deg;
                     let lon = (lo1 + (lo2 - lo1) * t) * deg;
+                    let (sin_lon, cos_lon) = lon.sin_cos();
+                    let (sin_lat, cos_lat) = lat.sin_cos();
                     out.push(SpherePoint {
-                        lon,
-                        cos_lat: lat.cos(),
-                        sin_lat: lat.sin(),
+                        x: cos_lat * sin_lon,
+                        y: -sin_lat,
+                        z: cos_lat * cos_lon,
                     });
                 }
             }
@@ -155,38 +293,33 @@ static CONTINENTS_SUBDIV: LazyLock<Vec<Vec<SpherePoint>>> = LazyLock::new(|| {
 });
 
 /* ============================================================================
-   1. COMPACT LEFT-SIDE 56x20 WORLD MAP CANVAS (GPU-cached static dots -> 0% hover cost!)
-   ============================================================================ */
+1. COMPACT LEFT-SIDE 56x20 WORLD MAP CANVAS
+============================================================================ */
 
-pub struct WorldMapCanvas<'a> {
-    pub cache: &'a Cache,
+pub struct WorldMapCanvas {
     pub palette: OrbsiPalette,
     pub connected: bool,
     pub region_code: String,
-    pub phase: f32,
 }
 
-impl<Message> canvas::Program<Message> for WorldMapCanvas<'_> {
-    type State = ();
+const MAP_LEFT: f32 = 12.;
+const MAP_TOP: f32 = 9.;
 
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry<Renderer>> {
-        let pad_l = 12.0_f32;
-        let pad_r = 114.0_f32; // Keeps right 114px 100% clear for the 100x100 3D Earth!
-        let pad_y = 9.0_f32;
-        let dx = (bounds.width - pad_l - pad_r).max(130.0) / 55.0;
-        let dy = (bounds.height - pad_y * 2.0).max(66.0) / 19.0;
+fn map_spacing(width: f32, height: f32) -> (f32, f32) {
+    (
+        (width - MAP_LEFT - 114.).max(130.) / 55.,
+        (height - 2. * MAP_TOP).max(66.) / 19.,
+    )
+}
+
+impl WorldMapCanvas {
+    pub fn paint(&self, width: f32, height: f32, scale: f32) -> Painter {
+        let mut painter = Frame(Painter::new().scale(scale, scale));
+        let (dx, dy) = map_spacing(width, height);
         let (tc, tr) = region_grid_pos(&self.region_code);
 
-        // Cached static dot-matrix layer: batched into 2 paths (disconnected) so tiny-skia
-        // checks ~2 primitives instead of 420 during 60fps Earth animation.
-        let dots_geom = self.cache.draw(renderer, bounds.size(), |frame| {
+        // Batch the resting map into two native paths, one per dot density.
+        let draw = |frame: &mut Frame| {
             if !self.connected {
                 let (op_hi, op_lo) = if self.palette.is_dark {
                     (0.56, 0.32)
@@ -195,12 +328,18 @@ impl<Message> canvas::Program<Message> for WorldMapCanvas<'_> {
                 };
                 let hi_path = Path::new(|b| {
                     for d in MAP_DOTS.iter().filter(|d| d.density == 2) {
-                        b.circle(Point::new(pad_l + d.col * dx, pad_y + d.row * dy), 1.38);
+                        b.circle(
+                            Point::new(MAP_LEFT + d.col * dx, MAP_TOP + d.row * dy),
+                            1.38,
+                        );
                     }
                 });
                 let lo_path = Path::new(|b| {
                     for d in MAP_DOTS.iter().filter(|d| d.density != 2) {
-                        b.circle(Point::new(pad_l + d.col * dx, pad_y + d.row * dy), 0.90);
+                        b.circle(
+                            Point::new(MAP_LEFT + d.col * dx, MAP_TOP + d.row * dy),
+                            0.90,
+                        );
                     }
                 });
                 frame.fill(&lo_path, with_alpha(self.palette.map_dim, op_lo));
@@ -210,14 +349,20 @@ impl<Message> canvas::Program<Message> for WorldMapCanvas<'_> {
                 let hi_far = Path::new(|b| {
                     for d in MAP_DOTS.iter() {
                         if d.density == 2 && (d.col - tc).hypot(d.row - tr) >= 14.0 {
-                            b.circle(Point::new(pad_l + d.col * dx, pad_y + d.row * dy), 1.38);
+                            b.circle(
+                                Point::new(MAP_LEFT + d.col * dx, MAP_TOP + d.row * dy),
+                                1.38,
+                            );
                         }
                     }
                 });
                 let lo_far = Path::new(|b| {
                     for d in MAP_DOTS.iter() {
                         if d.density != 2 && (d.col - tc).hypot(d.row - tr) >= 14.0 {
-                            b.circle(Point::new(pad_l + d.col * dx, pad_y + d.row * dy), 0.90);
+                            b.circle(
+                                Point::new(MAP_LEFT + d.col * dx, MAP_TOP + d.row * dy),
+                                0.90,
+                            );
                         }
                     }
                 });
@@ -238,22 +383,23 @@ impl<Message> canvas::Program<Message> for WorldMapCanvas<'_> {
                     };
                     let op = base_op + (if d.density == 2 { 0.22 } else { 0.08 }) + boost * 0.44;
                     frame.fill(
-                        &Path::circle(Point::new(pad_l + d.col * dx, pad_y + d.row * dy), r),
+                        &Path::circle(Point::new(MAP_LEFT + d.col * dx, MAP_TOP + d.row * dy), r),
                         with_alpha(base_col, op.min(0.95)),
                     );
                 }
             }
-        });
+        };
+        draw(&mut painter);
+        painter.0
+    }
 
-        if !self.connected {
-            return vec![dots_geom];
-        }
-
-        // Dynamic beacon overlay: only 4 tiny circles when connected!
-        let mut beacon = Frame::new(renderer, bounds.size());
-        let bx = pad_l + tc * dx;
-        let by = pad_y + tr * dy;
-        let pulse = (self.phase * 1.15).fract();
+    pub fn beacon(&self, width: f32, height: f32, scale: f32, phase: f32) -> Painter {
+        let mut painter = Frame(Painter::new().scale(scale, scale));
+        let beacon = &mut painter;
+        let (tc, tr) = region_grid_pos(&self.region_code);
+        let (dx, dy) = map_spacing(width, height);
+        let (bx, by) = (MAP_LEFT + tc * dx, MAP_TOP + tr * dy);
+        let pulse = (phase * 1.15).fract();
         let ring_r = 3.6 + pulse * 7.5;
         beacon.fill(
             &Path::circle(Point::new(bx, by), ring_r),
@@ -263,36 +409,28 @@ impl<Message> canvas::Program<Message> for WorldMapCanvas<'_> {
             &Path::circle(Point::new(bx, by), 4.6),
             with_alpha(self.palette.map_hot, 0.24),
         );
-        beacon.fill(
-            &Path::circle(Point::new(bx, by), 2.2),
-            self.palette.map_hot,
-        );
-        beacon.fill(&Path::circle(Point::new(bx, by), 0.9), Color::WHITE);
+        beacon.fill(&Path::circle(Point::new(bx, by), 2.2), self.palette.map_hot);
+        beacon.fill(&Path::circle(Point::new(bx, by), 0.9), white());
 
-        vec![dots_geom, beacon.into_geometry()]
+        painter.0
     }
 }
 
 /* ============================================================================
-   2. 3D ROTATING SOLID-CONTINENT EARTH CLICK-SWITCH CANVAS
-      - Light Theme = 创意 3 · 瓷白钴蓝仪 (Matte Porcelain + Klein Cobalt 3D Continents)
-      - Dark  Theme = 创意 1 · 赤曜红陆球 (Obsidian Sphere + Signal Vermilion 3D Continents)
-   ============================================================================ */
+2. 3D ROTATING SOLID-CONTINENT EARTH CLICK-SWITCH CANVAS
+   - Light Theme = 创意 3 · 瓷白钴蓝仪 (Matte Porcelain + Klein Cobalt 3D Continents)
+   - Dark  Theme = 创意 1 · 赤曜红陆球 (Obsidian Sphere + Signal Vermilion 3D Continents)
+============================================================================ */
 
-pub struct EarthSwitchCanvas<'a, Message> {
-    pub cache: &'a Cache,
+pub struct EarthSwitchCanvas {
     pub is_dark: bool,
     pub connected: bool,
     pub connecting: bool,
-    pub hovered: bool,
     pub phase: f32,
-    /// Smoothly eased hover progress in 0.0..=1.0 driven by OrbsiApp (stops ticking at 0.0 -> 0% idle CPU).
+    /// Smoothly eased hover progress in 0.0..=1.0 driven only while the instrument is moving.
     pub hover_t: f32,
     /// Smoothly eased connect/disconnect state morph in 0.0..=1.0 (~220ms transition).
     pub conn_morph_t: f32,
-    pub on_click: Message,
-    pub on_hover_enter: Message,
-    pub on_hover_leave: Message,
 }
 
 fn ease_in_out_cubic(t: f32) -> f32 {
@@ -302,18 +440,6 @@ fn ease_in_out_cubic(t: f32) -> f32 {
     } else {
         1.0 - (-2.0 * x + 2.0).powi(3) * 0.5
     }
-}
-
-fn point_in_earth_disc(bounds: Rectangle, cursor: mouse::Cursor) -> bool {
-    let Some(pos) = cursor.position_in(bounds) else {
-        return false;
-    };
-    let cx = bounds.width * 0.5;
-    let cy = bounds.height * 0.5;
-    let dx = pos.x - cx;
-    let dy = pos.y - cy;
-    let hit_r = bounds.width.min(bounds.height) * 0.46;
-    dx * dx + dy * dy <= hit_r * hit_r
 }
 
 fn lerp_color(a: Color, b: Color, t: f32) -> Color {
@@ -326,67 +452,11 @@ fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
-impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Message> {
-    type State = ();
-
-    fn update(
-        &self,
-        _state: &mut Self::State,
-        event: &Event,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> Option<Action<Message>> {
-        let now_hovered = point_in_earth_disc(bounds, cursor);
-        match event {
-            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                if self.hovered != now_hovered {
-                    let msg = if now_hovered {
-                        self.on_hover_enter.clone()
-                    } else {
-                        self.on_hover_leave.clone()
-                    };
-                    return Some(Action::publish(msg));
-                }
-                None
-            }
-            Event::Mouse(mouse::Event::CursorLeft) => {
-                if self.hovered {
-                    return Some(Action::publish(self.on_hover_leave.clone()));
-                }
-                None
-            }
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if now_hovered => {
-                Some(Action::publish(self.on_click.clone()).and_capture())
-            }
-            _ => None,
-        }
-    }
-
-    fn mouse_interaction(
-        &self,
-        _state: &Self::State,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> mouse::Interaction {
-        if point_in_earth_disc(bounds, cursor) {
-            mouse::Interaction::Pointer
-        } else {
-            mouse::Interaction::default()
-        }
-    }
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry<Renderer>> {
-        // Rendered through `canvas::Cache` (`Item::Cached`) so iced_tiny_skia invalidates the
-        // entire 100x100 widget rect on every frame instead of per-stroke centerline `path.bounds()`,
-        // eliminating all cardinal stroke-width/AA ghost residue cleanly.
-        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+impl EarthSwitchCanvas {
+    pub fn paint(&self, width: f32, height: f32, scale: f32) -> Painter {
+        let bounds = Size::new(width, height);
+        let mut painter = Frame(Painter::new().scale(scale, scale));
+        let draw = |frame: &mut Frame| {
             let w = bounds.width;
             let h = bounds.height;
             let cx = w * 0.5;
@@ -400,7 +470,13 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
             let t_sec = self.phase;
             let star_sz = (r * 0.115).max(2.4);
             let ripple_period = if self.connecting { 1.55 } else { 2.85 };
-            let ripple_boost = if self.connected { 1.0 } else if self.connecting { 1.15 } else { 0.85 };
+            let ripple_boost = if self.connected {
+                1.0
+            } else if self.connecting {
+                1.15
+            } else {
+                0.85
+            };
 
             // Smooth continuous rotation driven by app-managed anim_phase (coasts smoothly to rest on leave)
             let rot_y = -1.75 - t_sec * 0.42;
@@ -410,9 +486,9 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                 // ================================================================
                 // DARK THEME = 创意 1 · 赤曜红陆球 (Crimson Astrolabe Obsidian)
                 // ================================================================
-                let hot_rgb = Color::from_rgb8(255, 86, 51);
-                let muted_major = Color::from_rgb8(125, 134, 150);
-                let muted_minor = Color::from_rgb8(72, 78, 92);
+                let hot_rgb = rgb8(255, 86, 51);
+                let muted_major = rgb8(125, 134, 150);
+                let muted_minor = rgb8(72, 78, 92);
 
                 if m > 0.01 {
                     draw_breathing_ripple(
@@ -429,7 +505,7 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
 
                 let tick_angle = t_sec * 0.24;
                 let tick_major = lerp_color(muted_major, hot_rgb, wake);
-                let tick_minor = lerp_color(muted_minor, Color::from_rgb8(220, 62, 38), wake);
+                let tick_minor = lerp_color(muted_minor, rgb8(220, 62, 38), wake);
                 draw_bezel_ticks(
                     frame,
                     cx,
@@ -444,7 +520,7 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
 
                 let arc_a = (0.32 * m + hv * (0.46 - 0.20 * m)).clamp(0.0, 0.72);
                 if arc_a > 0.004 {
-                    let arc_col = lerp_color(Color::from_rgb8(148, 156, 174), hot_rgb, wake);
+                    let arc_col = lerp_color(rgb8(148, 156, 174), hot_rgb, wake);
                     draw_segmented_arcs(
                         frame,
                         cx,
@@ -458,8 +534,7 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                     );
                 }
 
-                let orbit_col =
-                    lerp_color(Color::from_rgb8(118, 126, 142), Color::from_rgb8(255, 92, 54), wake);
+                let orbit_col = lerp_color(rgb8(118, 126, 142), rgb8(255, 92, 54), wake);
                 let track_col = with_alpha(orbit_col, 0.24 + m * 0.18 + hv * 0.16);
                 let spin = 0.35 + t_sec * 1.45;
                 let comet_tail = m.max(hv * 0.72);
@@ -477,27 +552,15 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                     1.05,
                     hot_rgb,
                     comet_tail,
-                    Color::from_rgb8(255, 123, 89),
+                    rgb8(255, 123, 89),
                     orbit_star,
                 );
 
                 // Obsidian sphere body with smooth diagonal spherical shading (zero hard inner circle)
-                let body_hi = lerp_color(
-                    Color::from_rgb8(36, 40, 50),
-                    Color::from_rgb8(64, 28, 24),
-                    wake,
-                );
-                let body_mid = lerp_color(
-                    Color::from_rgb8(22, 25, 32),
-                    Color::from_rgb8(26, 14, 15),
-                    wake,
-                );
-                let body_lo = lerp_color(
-                    Color::from_rgb8(13, 15, 20),
-                    Color::from_rgb8(13, 8, 10),
-                    wake,
-                );
-                let dark_sphere_grad = gradient::Linear::new(
+                let body_hi = lerp_color(rgb8(36, 40, 50), rgb8(64, 28, 24), wake);
+                let body_mid = lerp_color(rgb8(22, 25, 32), rgb8(26, 14, 15), wake);
+                let body_lo = lerp_color(rgb8(13, 15, 20), rgb8(13, 8, 10), wake);
+                let dark_sphere_grad = Linear::new(
                     Point::new(cx - r * 0.92, cy - r * 0.92),
                     Point::new(cx + r * 0.92, cy + r * 0.92),
                 )
@@ -507,13 +570,11 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                 frame.fill(&Path::circle(Point::new(cx, cy), r), dark_sphere_grad);
 
                 // Solid 3D Vermilion-Crimson Continents
-                let land_col =
-                    lerp_color(Color::from_rgb8(94, 102, 118), Color::from_rgb8(248, 76, 42), wake);
+                let land_col = lerp_color(rgb8(94, 102, 118), rgb8(248, 76, 42), wake);
                 draw_solid_continents_3d(frame, cx, cy, r - 0.35, rot_y, tilt_x, land_col);
 
                 // Clean sphere contour
-                let rim_col =
-                    lerp_color(Color::from_rgb8(74, 82, 98), Color::from_rgb8(245, 76, 44), wake);
+                let rim_col = lerp_color(rgb8(74, 82, 98), rgb8(245, 76, 44), wake);
                 frame.stroke(
                     &Path::circle(Point::new(cx, cy), r),
                     Stroke::default()
@@ -535,16 +596,16 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                     1.05,
                     hot_rgb,
                     comet_tail,
-                    Color::from_rgb8(255, 123, 89),
+                    rgb8(255, 123, 89),
                     orbit_star,
                 );
             } else {
                 // ================================================================
                 // LIGHT THEME = 创意 3 · 瓷白钴蓝仪 (Matte Porcelain & Klein Cobalt)
                 // ================================================================
-                let cobalt = Color::from_rgb8(37, 99, 235);
-                let cobalt_deep = Color::from_rgb8(29, 78, 216);
-                let cobalt_soft = Color::from_rgb8(147, 197, 253);
+                let cobalt = rgb8(37, 99, 235);
+                let cobalt_deep = rgb8(29, 78, 216);
+                let cobalt_soft = rgb8(147, 197, 253);
 
                 if m > 0.01 {
                     draw_breathing_ripple(
@@ -560,8 +621,8 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                 }
 
                 let tick_angle = t_sec * 0.24;
-                let tick_major = lerp_color(Color::from_rgb8(148, 163, 184), cobalt, wake);
-                let tick_minor = lerp_color(Color::from_rgb8(196, 204, 218), cobalt_soft, wake);
+                let tick_major = lerp_color(rgb8(148, 163, 184), cobalt, wake);
+                let tick_minor = lerp_color(rgb8(196, 204, 218), cobalt_soft, wake);
                 draw_bezel_ticks(
                     frame,
                     cx,
@@ -576,7 +637,7 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
 
                 let arc_a = (0.34 * m + hv * (0.46 - 0.22 * m)).clamp(0.0, 0.72);
                 if arc_a > 0.004 {
-                    let arc_col = lerp_color(Color::from_rgb8(148, 163, 184), cobalt, wake);
+                    let arc_col = lerp_color(rgb8(148, 163, 184), cobalt, wake);
                     draw_segmented_arcs(
                         frame,
                         cx,
@@ -590,7 +651,7 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                     );
                 }
 
-                let orbit_col = lerp_color(Color::from_rgb8(160, 170, 186), cobalt, wake);
+                let orbit_col = lerp_color(rgb8(160, 170, 186), cobalt, wake);
                 let track_col = with_alpha(orbit_col, 0.34 + m * 0.06 + hv * 0.18);
                 let spin = 0.35 + t_sec * 1.42;
                 let comet_tail = m.max(hv * 0.70);
@@ -613,18 +674,10 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                 );
 
                 // Matte Architectural Ceramic Porcelain Sphere (smooth spherical gradient — zero hard rings)
-                let p_hi = Color::from_rgb8(255, 255, 255);
-                let p_mid = lerp_color(
-                    Color::from_rgb8(239, 243, 249),
-                    Color::from_rgb8(236, 244, 255),
-                    wake,
-                );
-                let p_rim = lerp_color(
-                    Color::from_rgb8(214, 222, 234),
-                    Color::from_rgb8(204, 222, 250),
-                    wake,
-                );
-                let light_sphere_grad = gradient::Linear::new(
+                let p_hi = rgb8(255, 255, 255);
+                let p_mid = lerp_color(rgb8(239, 243, 249), rgb8(236, 244, 255), wake);
+                let p_rim = lerp_color(rgb8(214, 222, 234), rgb8(204, 222, 250), wake);
+                let light_sphere_grad = Linear::new(
                     Point::new(cx - r * 0.92, cy - r * 0.92),
                     Point::new(cx + r * 0.92, cy + r * 0.92),
                 )
@@ -634,7 +687,7 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                 frame.fill(&Path::circle(Point::new(cx, cy), r), light_sphere_grad);
 
                 // Minimal architectural latitude/longitude hairline drafting grid
-                let wire_col = lerp_color(Color::from_rgb8(186, 194, 208), cobalt_soft, wake);
+                let wire_col = lerp_color(rgb8(186, 194, 208), cobalt_soft, wake);
                 draw_wireframe_3d(
                     frame,
                     cx,
@@ -646,11 +699,11 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                 );
 
                 // Solid 3D Continents: wakes smoothly toward Klein Cobalt on hover
-                let land_col = lerp_color(Color::from_rgb8(146, 157, 174), cobalt, wake);
+                let land_col = lerp_color(rgb8(146, 157, 174), cobalt, wake);
                 draw_solid_continents_3d(frame, cx, cy, r - 0.35, rot_y, tilt_x, land_col);
 
                 // Architectural contour ring
-                let rim_col = lerp_color(Color::from_rgb8(174, 183, 198), cobalt, wake);
+                let rim_col = lerp_color(rgb8(174, 183, 198), cobalt, wake);
                 frame.stroke(
                     &Path::circle(Point::new(cx, cy), r),
                     Stroke::default()
@@ -676,39 +729,35 @@ impl<'a, Message: Clone> canvas::Program<Message> for EarthSwitchCanvas<'a, Mess
                     orbit_star,
                 );
             }
-        });
-
-        vec![geom]
+        };
+        draw(&mut painter);
+        painter.0
     }
 }
 
 /* ============================================================================
-   3. SPARKLINE, TRAFFIC DONUT & TUTORIAL SPOTLIGHT CANVASES
-   ============================================================================ */
+3. SPARKLINE, TRAFFIC DONUT & TUTORIAL SPOTLIGHT CANVASES
+============================================================================ */
 
-pub struct SparklineCanvas<'a> {
-    pub cache: &'a Cache,
+pub struct SparklineCanvas {
     pub samples: Vec<u64>,
     pub connected: bool,
     pub accent: Color,
     pub muted: Color,
 }
 
-impl<Message> canvas::Program<Message> for SparklineCanvas<'_> {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry<Renderer>> {
-        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+impl SparklineCanvas {
+    pub fn paint(&self, width: f32, height: f32, scale: f32) -> Painter {
+        let bounds = Size::new(width, height);
+        let mut painter = Frame(Painter::new().scale(scale, scale));
+        let draw = |frame: &mut Frame| {
             let w = bounds.width;
             let h = bounds.height;
-            let col = if self.connected { self.accent } else { self.muted };
+            let col = if self.connected {
+                self.accent
+            } else {
+                self.muted
+            };
             let path = Path::new(|b| {
                 if !self.connected || self.samples.len() < 2 {
                     let y = h * 0.62;
@@ -739,13 +788,13 @@ impl<Message> canvas::Program<Message> for SparklineCanvas<'_> {
                 }
                 .with_color(col),
             );
-        });
-        vec![geom]
+        };
+        draw(&mut painter);
+        painter.0
     }
 }
 
-pub struct DonutCanvas<'a> {
-    pub cache: &'a Cache,
+pub struct DonutCanvas {
     pub down_total: u64,
     pub up_total: u64,
     pub connected: bool,
@@ -753,18 +802,11 @@ pub struct DonutCanvas<'a> {
     pub track: Color,
 }
 
-impl<Message> canvas::Program<Message> for DonutCanvas<'_> {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry<Renderer>> {
-        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+impl DonutCanvas {
+    pub fn paint(&self, width: f32, height: f32, scale: f32) -> Painter {
+        let bounds = Size::new(width, height);
+        let mut painter = Frame(Painter::new().scale(scale, scale));
+        let draw = |frame: &mut Frame| {
             let cx = bounds.width * 0.5;
             let cy = bounds.height * 0.5;
             let r = (bounds.width.min(bounds.height) * 0.5 - 1.5).max(3.0);
@@ -803,41 +845,34 @@ impl<Message> canvas::Program<Message> for DonutCanvas<'_> {
                     .with_color(self.accent),
                 );
             }
-        });
-        vec![geom]
+        };
+        draw(&mut painter);
+        painter.0
     }
 }
 
 /// Spotlight cutout overlay for the 2-step onboarding tutorial:
 /// darkens surrounding chrome while keeping the highlighted target crisp and glowing.
-/// Cached via `canvas::Cache` so tiny-skia damage tracking only repaints the animated Earth rect.
-pub struct TutorialSpotlightCanvas<'a> {
-    pub cache: &'a Cache,
-    pub cutout: Rectangle,
+/// The tutorial mask has its own retained canvas, separate from the moving Earth.
+pub struct TutorialSpotlightCanvas {
+    pub cutout: Rect,
     pub is_dark: bool,
     pub accent: Color,
     pub is_circle: bool,
 }
 
-impl<'a, Message> canvas::Program<Message> for TutorialSpotlightCanvas<'a> {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry<Renderer>> {
-        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+impl TutorialSpotlightCanvas {
+    pub fn paint(&self, width: f32, height: f32, scale: f32) -> Painter {
+        let bounds = Size::new(width, height);
+        let mut painter = Frame(Painter::new().scale(scale, scale));
+        let draw = |frame: &mut Frame| {
             let w = bounds.width;
             let h = bounds.height;
             let c = self.cutout;
             let scrim = if self.is_dark {
-                Color::from_rgba8(4, 6, 10, 0.72)
+                rgba8(4, 6, 10, 0.72)
             } else {
-                Color::from_rgba8(15, 23, 42, 0.46)
+                rgba8(15, 23, 42, 0.46)
             };
 
             if self.is_circle {
@@ -847,14 +882,14 @@ impl<'a, Message> canvas::Program<Message> for TutorialSpotlightCanvas<'a> {
 
                 // True seamless circular hole using EvenOdd fill rule (zero square corners!)
                 let mask = Path::new(|b| {
-                    b.rectangle(Point::ORIGIN, Size::new(w, h));
+                    b.rectangle(Point::new(0., 0.), Size::new(w, h));
                     b.circle(Point::new(cx, cy), r);
                 });
                 frame.fill(
                     &mask,
-                    Fill {
+                    PaintFill {
                         style: scrim.into(),
-                        rule: canvas::fill::Rule::EvenOdd,
+                        rule: FillRule::EvenOdd,
                     },
                 );
 
@@ -871,14 +906,14 @@ impl<'a, Message> canvas::Program<Message> for TutorialSpotlightCanvas<'a> {
             } else {
                 // Crisp rectangular hole using EvenOdd fill rule
                 let mask = Path::new(|b| {
-                    b.rectangle(Point::ORIGIN, Size::new(w, h));
+                    b.rectangle(Point::new(0., 0.), Size::new(w, h));
                     b.rectangle(Point::new(c.x, c.y), Size::new(c.width, c.height));
                 });
                 frame.fill(
                     &mask,
-                    Fill {
+                    PaintFill {
                         style: scrim.into(),
-                        rule: canvas::fill::Rule::EvenOdd,
+                        rule: FillRule::EvenOdd,
                     },
                 );
 
@@ -899,15 +934,15 @@ impl<'a, Message> canvas::Program<Message> for TutorialSpotlightCanvas<'a> {
                     Stroke::default().with_width(2.0).with_color(self.accent),
                 );
             }
-        });
-
-        vec![geom]
+        };
+        draw(&mut painter);
+        painter.0
     }
 }
 
 /* ============================================================================
-   3D GEOMETRY & ASTROLABE HELPERS
-   ============================================================================ */
+3D GEOMETRY & ASTROLABE HELPERS
+============================================================================ */
 
 fn with_alpha(c: Color, a: f32) -> Color {
     Color {
@@ -916,11 +951,22 @@ fn with_alpha(c: Color, a: f32) -> Color {
     }
 }
 
-fn orbit_pt(cx: f32, cy: f32, rad: f32, a: f32, cos_a: f32, sin_a: f32, sin_b: f32) -> (Point, bool) {
+fn orbit_pt(
+    cx: f32,
+    cy: f32,
+    rad: f32,
+    a: f32,
+    cos_a: f32,
+    sin_a: f32,
+    sin_b: f32,
+) -> (Point, bool) {
     let px = a.cos() * rad;
     let pz = a.sin() * rad;
     let y1 = -pz * sin_b;
-    let pt = Point::new(cx + (px * cos_a - y1 * sin_a), cy + (px * sin_a + y1 * cos_a));
+    let pt = Point::new(
+        cx + (px * cos_a - y1 * sin_a),
+        cy + (px * sin_a + y1 * cos_a),
+    );
     let on_back = a.rem_euclid(TAU) > PI;
     (pt, on_back)
 }
@@ -1032,8 +1078,8 @@ fn draw_sparkle_star(frame: &mut Frame, center: Point, sz: f32, color: Color) {
         }
         b.close();
     });
-    frame.fill(&star, Fill::from(color));
-    frame.fill(&Path::circle(center, sz * 0.45), Color::WHITE);
+    frame.fill(&star, color);
+    frame.fill(&Path::circle(center, sz * 0.45), white());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1054,7 +1100,10 @@ fn draw_bezel_ticks(
             let a = angle_offset + (i as f32 / count as f32) * TAU;
             let (ca, sa) = (a.cos(), a.sin());
             b.move_to(Point::new(cx + ca * r_inner, cy + sa * r_inner));
-            b.line_to(Point::new(cx + ca * (r_inner + 3.6), cy + sa * (r_inner + 3.6)));
+            b.line_to(Point::new(
+                cx + ca * (r_inner + 3.6),
+                cy + sa * (r_inner + 3.6),
+            ));
         }
     });
     let minor_path = Path::new(|b| {
@@ -1065,7 +1114,10 @@ fn draw_bezel_ticks(
             let a = angle_offset + (i as f32 / count as f32) * TAU;
             let (ca, sa) = (a.cos(), a.sin());
             b.move_to(Point::new(cx + ca * r_inner, cy + sa * r_inner));
-            b.line_to(Point::new(cx + ca * (r_inner + 1.9), cy + sa * (r_inner + 1.9)));
+            b.line_to(Point::new(
+                cx + ca * (r_inner + 1.9),
+                cy + sa * (r_inner + 1.9),
+            ));
         }
     });
     frame.stroke(
@@ -1105,7 +1157,9 @@ fn draw_breathing_ripple(
     if alpha > 0.01 {
         frame.stroke(
             &Path::circle(Point::new(cx, cy), rad),
-            Stroke::default().with_width(1.0).with_color(with_alpha(col, alpha)),
+            Stroke::default()
+                .with_width(1.0)
+                .with_color(with_alpha(col, alpha)),
         );
     }
 }
@@ -1227,6 +1281,7 @@ fn draw_solid_continents_3d(
     color: Color,
 ) {
     let (cos_t, sin_t) = (tilt_x.cos(), tilt_x.sin());
+    let (sin_rot, cos_rot) = rot_y.sin_cos();
     // Reuse 2 small scratch buffers and batch ALL visible continents into 1 single Path fill!
     let mut proj = Vec::with_capacity(96);
     let mut clipped = Vec::with_capacity(112);
@@ -1236,10 +1291,9 @@ fn draw_solid_continents_3d(
             proj.clear();
             let mut any_front = false;
             for pt in poly {
-                let (s_lon, c_lon) = (pt.lon + rot_y).sin_cos();
-                let x0 = pt.cos_lat * s_lon;
-                let y0 = -pt.sin_lat;
-                let z0 = pt.cos_lat * c_lon;
+                let x0 = pt.x * cos_rot + pt.z * sin_rot;
+                let y0 = pt.y;
+                let z0 = pt.z * cos_rot - pt.x * sin_rot;
                 let y1 = y0 * cos_t - z0 * sin_t;
                 let z1 = y0 * sin_t + z0 * cos_t;
                 if z1 > 0.04 {
@@ -1273,7 +1327,7 @@ fn draw_solid_continents_3d(
             b.close();
         }
     });
-    frame.fill(&all_land, Fill::from(color));
+    frame.fill(&all_land, color);
 }
 
 fn clip_polygon_to_circle_into(
@@ -1349,18 +1403,11 @@ pub struct GlowingDotCanvas {
     pub glow: bool,
 }
 
-impl<M> canvas::Program<M> for GlowingDotCanvas {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry<Renderer>> {
-        let mut frame = Frame::new(renderer, bounds.size());
+impl GlowingDotCanvas {
+    pub fn paint(&self, width: f32, height: f32, scale: f32) -> Painter {
+        let bounds = Size::new(width, height);
+        let mut painter = Frame(Painter::new().scale(scale, scale));
+        let frame = &mut painter;
         let cx = bounds.width * 0.5;
         let cy = bounds.height * 0.5;
         if self.glow {
@@ -1368,33 +1415,25 @@ impl<M> canvas::Program<M> for GlowingDotCanvas {
                 a: 0.22,
                 ..self.color
             };
-            frame.fill(&Path::circle(Point::new(cx, cy), 5.2), Fill::from(halo));
+            frame.fill(&Path::circle(Point::new(cx, cy), 5.2), halo);
         }
-        frame.fill(&Path::circle(Point::new(cx, cy), 3.3), Fill::from(self.color));
-        vec![frame.into_geometry()]
+        frame.fill(&Path::circle(Point::new(cx, cy), 3.3), self.color);
+        painter.0
     }
 }
 
 /// Tokline `MiniStyle::Meter`-inspired translucent area sparkline rendered behind stacked speed figures.
-pub struct MiniWaveCanvas<'a> {
-    pub cache: &'a canvas::Cache,
+pub struct MiniWaveCanvas {
     pub samples: Vec<u64>,
     pub color: Color,
     pub active: bool,
 }
 
-impl<'a, M> canvas::Program<M> for MiniWaveCanvas<'a> {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry<Renderer>> {
-        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+impl MiniWaveCanvas {
+    pub fn paint(&self, width: f32, height: f32, scale: f32) -> Painter {
+        let bounds = Size::new(width, height);
+        let mut painter = Frame(Painter::new().scale(scale, scale));
+        let draw = |frame: &mut Frame| {
             let w = bounds.width;
             let h = bounds.height;
             if w < 4.0 || h < 4.0 || !self.active || self.samples.len() < 2 {
@@ -1431,10 +1470,10 @@ impl<'a, M> canvas::Program<M> for MiniWaveCanvas<'a> {
             });
             frame.fill(
                 &area,
-                Fill::from(Color {
+                Color {
                     a: 0.14,
                     ..self.color
-                }),
+                },
             );
 
             let line = Path::new(|b| {
@@ -1454,36 +1493,29 @@ impl<'a, M> canvas::Program<M> for MiniWaveCanvas<'a> {
                         ..self.color
                     }),
             );
-        });
-        vec![geom]
+        };
+        draw(&mut painter);
+        painter.0
     }
 }
 
 /* ============================================================================
-   9. BACKGROUND-FREE THEME-ADAPTIVE ORBSI SOLAR-ECLIPSE LOGO (0% idle cost!)
-   ============================================================================ */
+9. BACKGROUND-FREE THEME-ADAPTIVE ORBSI SOLAR-ECLIPSE LOGO (0% idle cost!)
+============================================================================ */
 
 /// Renders the Orbsi total-solar-eclipse ("日冕") mark directly without any opaque dark
 /// square tile, adapting its corona palette so every detail (crescent corona + occulted disc +
 /// 2-o'clock diamond-ring star flare) stays razor-sharp on BOTH pure-white Light and Obsidian Dark.
-pub struct OrbsiLogoCanvas<'a> {
-    pub cache: &'a Cache,
+pub struct OrbsiLogoCanvas {
     pub is_dark: bool,
     pub connected: bool,
 }
 
-impl<Message> canvas::Program<Message> for OrbsiLogoCanvas<'_> {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry<Renderer>> {
-        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+impl OrbsiLogoCanvas {
+    pub fn paint(&self, width: f32, height: f32, scale: f32) -> Painter {
+        let bounds = Size::new(width, height);
+        let mut painter = Frame(Painter::new().scale(scale, scale));
+        let draw = |frame: &mut Frame| {
             let s = bounds.width.min(bounds.height);
             let cx = bounds.width * 0.5 - s * 0.025;
             let cy = bounds.height * 0.5 + s * 0.025;
@@ -1497,14 +1529,14 @@ impl<Message> canvas::Program<Message> for OrbsiLogoCanvas<'_> {
             if self.is_dark {
                 // Dark theme: pure transparent ground -> smooth cosmic corona + satin obsidian moon disc
                 let corona_outer = if self.connected {
-                    Color::from_rgb8(255, 110, 66)
+                    rgb8(255, 110, 66)
                 } else {
-                    Color::from_rgb8(96, 150, 255)
+                    rgb8(96, 150, 255)
                 };
                 let corona_mid = if self.connected {
-                    Color::from_rgb8(255, 196, 156)
+                    rgb8(255, 196, 156)
                 } else {
-                    Color::from_rgb8(192, 218, 255)
+                    rgb8(192, 218, 255)
                 };
 
                 // Ultra-soft feathered outer corona bloom (8 micro-steps -> Gaussian-like falloff, zero rings)
@@ -1512,31 +1544,38 @@ impl<Message> canvas::Program<Message> for OrbsiLogoCanvas<'_> {
                     let frac = i as f32 / 7.0; // 0 = outermost, 1 = inner
                     let r = s * (0.475 - frac * 0.125);
                     let a = 0.022 + frac * frac * 0.075;
-                    let col = if frac > 0.65 { corona_mid } else { corona_outer };
-                    frame.fill(&Path::circle(Point::new(sun_cx, sun_cy), r), Fill::from(with_alpha(col, a)));
+                    let col = if frac > 0.65 {
+                        corona_mid
+                    } else {
+                        corona_outer
+                    };
+                    frame.fill(
+                        &Path::circle(Point::new(sun_cx, sun_cy), r),
+                        with_alpha(col, a),
+                    );
                 }
 
                 // Luminous solar corona rim hugging the moon disc
                 frame.fill(
                     &Path::circle(Point::new(sun_cx, sun_cy), moon_r * 1.105),
-                    Fill::from(Color::from_rgba(1.0, 0.99, 0.96, 0.94)),
+                    rgba(1.0, 0.99, 0.96, 0.94),
                 );
                 frame.stroke(
                     &Path::circle(Point::new(cx, cy), moon_r * 1.025),
                     Stroke::default()
                         .with_width((s * 0.040).max(1.1))
-                        .with_color(Color::from_rgba(0.92, 0.96, 1.0, 0.78)),
+                        .with_color(rgba(0.92, 0.96, 1.0, 0.78)),
                 );
 
                 // Smooth satin obsidian moon disc (true linear spherical gradient — zero hard inner highlight)
-                let moon_grad = gradient::Linear::new(
+                let moon_grad = Linear::new(
                     Point::new(cx - moon_r * 0.95, cy - moon_r * 0.95),
                     Point::new(cx + moon_r * 0.95, cy + moon_r * 0.95),
                 )
-                .add_stop(0.0, Color::from_rgb8(34, 40, 54))
-                .add_stop(0.38, Color::from_rgb8(16, 19, 28))
-                .add_stop(0.76, Color::from_rgb8(9, 11, 17))
-                .add_stop(1.0, Color::from_rgb8(5, 7, 11));
+                .add_stop(0.0, rgb8(34, 40, 54))
+                .add_stop(0.38, rgb8(16, 19, 28))
+                .add_stop(0.76, rgb8(9, 11, 17))
+                .add_stop(1.0, rgb8(5, 7, 11));
                 frame.fill(&Path::circle(Point::new(cx, cy), moon_r), moon_grad);
 
                 // 2-o'clock diamond-ring bloom & tilted 4-point star flare
@@ -1546,7 +1585,7 @@ impl<Message> canvas::Program<Message> for OrbsiLogoCanvas<'_> {
                     let a = 0.06 + frac * frac * 0.16;
                     frame.fill(
                         &Path::circle(Point::new(fx, fy), r),
-                        Fill::from(with_alpha(corona_mid, a)),
+                        with_alpha(corona_mid, a),
                     );
                 }
                 draw_eclipse_flare(
@@ -1556,27 +1595,16 @@ impl<Message> canvas::Program<Message> for OrbsiLogoCanvas<'_> {
                     s * 0.21,
                     s * 0.038,
                     -0.24,
-                    Color::from_rgba(0.88, 0.94, 1.0, 0.70),
+                    rgba(0.88, 0.94, 1.0, 0.70),
                 );
-                draw_eclipse_flare(
-                    frame,
-                    fx,
-                    fy,
-                    s * 0.145,
-                    s * 0.024,
-                    -0.24,
-                    Color::WHITE,
-                );
-                frame.fill(
-                    &Path::circle(Point::new(fx, fy), s * 0.050),
-                    Fill::from(Color::WHITE),
-                );
+                draw_eclipse_flare(frame, fx, fy, s * 0.145, s * 0.024, -0.24, white());
+                frame.fill(&Path::circle(Point::new(fx, fy), s * 0.050), white());
             } else {
                 // Light theme: refined warm solar-amber / champagne-gold corona (natural solar eclipse
                 // radiance on white — soft feathered glow, satin obsidian disc, crisp starlight flare).
-                let gold_outer = Color::from_rgb8(245, 158, 11); // warm solar amber
-                let gold_warm = Color::from_rgb8(251, 191, 36);  // radiant champagne gold
-                let amber_rim = Color::from_rgb8(217, 119, 6);   // burnished amber contrast rim
+                let gold_outer = rgb8(245, 158, 11); // warm solar amber
+                let gold_warm = rgb8(251, 191, 36); // radiant champagne gold
+                let amber_rim = rgb8(217, 119, 6); // burnished amber contrast rim
 
                 // Ultra-soft feathered golden corona bloom (9 micro-steps -> seamless fade into white)
                 let boost = if self.connected { 1.18 } else { 1.0 };
@@ -1587,19 +1615,17 @@ impl<Message> canvas::Program<Message> for OrbsiLogoCanvas<'_> {
                     let col = if frac < 0.45 { gold_warm } else { gold_outer };
                     frame.fill(
                         &Path::circle(Point::new(sun_cx, sun_cy), r),
-                        Fill::from(with_alpha(col, a)),
+                        with_alpha(col, a),
                     );
                 }
 
                 // Radiant warm-white-to-solar-gold crescent corona behind the dark disc
-                let corona_grad = gradient::Linear::new(
-                    Point::new(fx, fy),
-                    Point::new(cx - moon_r, cy + moon_r),
-                )
-                .add_stop(0.0, Color::from_rgb8(255, 250, 232))
-                .add_stop(0.32, Color::from_rgb8(252, 206, 84))
-                .add_stop(0.72, gold_outer)
-                .add_stop(1.0, with_alpha(amber_rim, 0.85));
+                let corona_grad =
+                    Linear::new(Point::new(fx, fy), Point::new(cx - moon_r, cy + moon_r))
+                        .add_stop(0.0, rgb8(255, 250, 232))
+                        .add_stop(0.32, rgb8(252, 206, 84))
+                        .add_stop(0.72, gold_outer)
+                        .add_stop(1.0, with_alpha(amber_rim, 0.85));
                 frame.fill(
                     &Path::circle(Point::new(sun_cx, sun_cy), moon_r * 1.135),
                     corona_grad,
@@ -1613,14 +1639,14 @@ impl<Message> canvas::Program<Message> for OrbsiLogoCanvas<'_> {
                 );
 
                 // Smooth satin obsidian moon disc (true linear spherical gradient — zero hard inner highlight)
-                let moon_grad = gradient::Linear::new(
+                let moon_grad = Linear::new(
                     Point::new(cx - moon_r * 0.95, cy - moon_r * 0.95),
                     Point::new(cx + moon_r * 0.95, cy + moon_r * 0.95),
                 )
-                .add_stop(0.0, Color::from_rgb8(48, 54, 68))
-                .add_stop(0.38, Color::from_rgb8(23, 27, 38))
-                .add_stop(0.78, Color::from_rgb8(12, 15, 22))
-                .add_stop(1.0, Color::from_rgb8(7, 9, 14));
+                .add_stop(0.0, rgb8(48, 54, 68))
+                .add_stop(0.38, rgb8(23, 27, 38))
+                .add_stop(0.78, rgb8(12, 15, 22))
+                .add_stop(1.0, rgb8(7, 9, 14));
                 frame.fill(&Path::circle(Point::new(cx, cy), moon_r), moon_grad);
 
                 // 2-o'clock diamond-ring flare: soft golden bloom + delicate gold/white 4-point star
@@ -1630,7 +1656,7 @@ impl<Message> canvas::Program<Message> for OrbsiLogoCanvas<'_> {
                     let a = 0.05 + frac * frac * 0.18;
                     frame.fill(
                         &Path::circle(Point::new(fx, fy), r),
-                        Fill::from(with_alpha(gold_outer, a)),
+                        with_alpha(gold_outer, a),
                     );
                 }
                 draw_eclipse_flare(
@@ -1642,31 +1668,13 @@ impl<Message> canvas::Program<Message> for OrbsiLogoCanvas<'_> {
                     -0.24,
                     with_alpha(amber_rim, 0.72),
                 );
-                draw_eclipse_flare(
-                    frame,
-                    fx,
-                    fy,
-                    s * 0.155,
-                    s * 0.025,
-                    -0.24,
-                    gold_warm,
-                );
-                draw_eclipse_flare(
-                    frame,
-                    fx,
-                    fy,
-                    s * 0.115,
-                    s * 0.018,
-                    -0.24,
-                    Color::WHITE,
-                );
-                frame.fill(
-                    &Path::circle(Point::new(fx, fy), s * 0.044),
-                    Fill::from(Color::WHITE),
-                );
+                draw_eclipse_flare(frame, fx, fy, s * 0.155, s * 0.025, -0.24, gold_warm);
+                draw_eclipse_flare(frame, fx, fy, s * 0.115, s * 0.018, -0.24, white());
+                frame.fill(&Path::circle(Point::new(fx, fy), s * 0.044), white());
             }
-        });
-        vec![geom]
+        };
+        draw(&mut painter);
+        painter.0
     }
 }
 
@@ -1680,9 +1688,7 @@ fn draw_eclipse_flare(
     col: Color,
 ) {
     let (ct, st) = (tilt.cos(), tilt.sin());
-    let rot = |x: f32, y: f32| -> Point {
-        Point::new(cx + x * ct - y * st, cy + x * st + y * ct)
-    };
+    let rot = |x: f32, y: f32| -> Point { Point::new(cx + x * ct - y * st, cy + x * st + y * ct) };
     let star = Path::new(|b| {
         b.move_to(rot(arm, 0.0));
         b.quadratic_curve_to(rot(waist, -waist), rot(0.0, -arm));
@@ -1691,48 +1697,36 @@ fn draw_eclipse_flare(
         b.quadratic_curve_to(rot(waist, waist), rot(arm, 0.0));
         b.close();
     });
-    frame.fill(&star, Fill::from(col));
+    frame.fill(&star, col);
 }
 
 /* ============================================================================
-   10. SMOOTH SLIDING MODE SEGMENT TRACK (`规则 | 全局 | 直连`, ~160ms ease)
-   ============================================================================ */
+10. SMOOTH SLIDING MODE SEGMENT TRACK (`规则 | 全局 | 直连`, ~160ms ease)
+============================================================================ */
 
-pub struct ModeSliderCanvas<'a> {
-    pub cache: &'a Cache,
+pub struct ModeSliderCanvas {
     pub palette: OrbsiPalette,
     /// Continuous pill index in `0.0..=2.0` (0=Rule, 1=Global, 2=Direct).
     pub pill_pos: f32,
 }
 
-impl<Message> canvas::Program<Message> for ModeSliderCanvas<'_> {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry<Renderer>> {
-        let geom = self.cache.draw(renderer, bounds.size(), |frame| {
+impl ModeSliderCanvas {
+    pub fn paint(&self, width: f32, height: f32, scale: f32) -> Painter {
+        let bounds = Size::new(width, height);
+        let mut painter = Frame(Painter::new().scale(scale, scale));
+        let draw = |frame: &mut Frame| {
             let pal = self.palette;
             let w = bounds.width;
             let h = bounds.height;
             // Track background
-            let track = Path::rounded_rectangle(
-                Point::ORIGIN,
-                Size::new(w, h),
-                iced::border::Radius::from(6.0),
-            );
-            frame.fill(&track, Fill::from(pal.seg_track));
+            let track = Path::rounded_rectangle(Point::new(0., 0.), Size::new(w, h), 6.0);
+            frame.fill(&track, pal.seg_track);
             if pal.is_dark {
                 frame.stroke(
                     &Path::rounded_rectangle(
                         Point::new(0.5, 0.5),
                         Size::new((w - 1.0).max(0.0), (h - 1.0).max(0.0)),
-                        iced::border::Radius::from(6.0),
+                        6.0,
                     ),
                     Stroke::default().with_width(1.0).with_color(pal.border),
                 );
@@ -1745,20 +1739,18 @@ impl<Message> canvas::Program<Message> for ModeSliderCanvas<'_> {
             let pos = self.pill_pos.clamp(0.0, 2.0);
             let pill_x = pad + pos * (slot_w + gap);
             let pill_h = (h - pad * 2.0).max(0.0);
-            let pill = Path::rounded_rectangle(
-                Point::new(pill_x, pad),
-                Size::new(slot_w, pill_h),
-                iced::border::Radius::from(4.5),
-            );
-            frame.fill(&pill, Fill::from(pal.seg_active_bg));
-        });
-        vec![geom]
+            let pill =
+                Path::rounded_rectangle(Point::new(pill_x, pad), Size::new(slot_w, pill_h), 4.5);
+            frame.fill(&pill, pal.seg_active_bg);
+        };
+        draw(&mut painter);
+        painter.0
     }
 }
 
 /* ============================================================================
-   11. LIQUID-SMOOTH ANIMATED SETTINGS TOGGLE SWITCH (~150ms glide)
-   ============================================================================ */
+11. LIQUID-SMOOTH ANIMATED SETTINGS TOGGLE SWITCH (~150ms glide)
+============================================================================ */
 
 pub struct ToggleSwitchCanvas {
     pub progress: f32,
@@ -1767,30 +1759,19 @@ pub struct ToggleSwitchCanvas {
     pub is_dark: bool,
 }
 
-impl<Message> canvas::Program<Message> for ToggleSwitchCanvas {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry<Renderer>> {
-        let mut frame = Frame::new(renderer, bounds.size());
+impl ToggleSwitchCanvas {
+    pub fn paint(&self, width: f32, height: f32, scale: f32) -> Painter {
+        let bounds = Size::new(width, height);
+        let mut painter = Frame(Painter::new().scale(scale, scale));
+        let frame = &mut painter;
         let w = bounds.width;
         let h = bounds.height;
         let t = ease_in_out_cubic(self.progress);
 
         // Track with smooth color crossfade
         let track_col = lerp_color(self.off_bg, self.on_bg, t);
-        let track = Path::rounded_rectangle(
-            Point::ORIGIN,
-            Size::new(w, h),
-            iced::border::Radius::from(h * 0.5),
-        );
-        frame.fill(&track, Fill::from(track_col));
+        let track = Path::rounded_rectangle(Point::new(0., 0.), Size::new(w, h), h * 0.5);
+        frame.fill(&track, track_col);
 
         // Subtle mid-flight pill stretch (Apple/Linear tactile spring feel, 0 stretch at rest)
         let pad = 3.0_f32;
@@ -1806,19 +1787,19 @@ impl<Message> canvas::Program<Message> for ToggleSwitchCanvas {
                 &Path::rounded_rectangle(
                     Point::new(thumb_x, pad + 0.6),
                     Size::new(thumb_w, base_d),
-                    iced::border::Radius::from(base_d * 0.5),
+                    base_d * 0.5,
                 ),
-                Fill::from(Color::from_rgba(0.06, 0.09, 0.16, 0.12)),
+                rgba(0.06, 0.09, 0.16, 0.12),
             );
         }
 
         let thumb = Path::rounded_rectangle(
             Point::new(thumb_x, pad),
             Size::new(thumb_w, base_d),
-            iced::border::Radius::from(base_d * 0.5),
+            base_d * 0.5,
         );
-        frame.fill(&thumb, Fill::from(Color::WHITE));
+        frame.fill(&thumb, white());
 
-        vec![frame.into_geometry()]
+        painter.0
     }
 }
