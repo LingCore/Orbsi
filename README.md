@@ -7,6 +7,21 @@
   <img src="assets/orbsi-256.png" width="112" alt="Orbsi Logo" />
 </p>
 
+## 客户端预览
+
+<table>
+  <tr>
+    <th width="37%">Windows</th>
+    <th width="37%">macOS</th>
+    <th width="26%">Android</th>
+  </tr>
+  <tr>
+    <td align="center" valign="top"><a href="assets/screenshots/windows.png"><img src="assets/screenshots/windows.png" alt="Orbsi Windows 浅色界面，显示规则模式和节点列表" width="100%"></a></td>
+    <td align="center" valign="top"><a href="assets/screenshots/macos.png"><img src="assets/screenshots/macos.png" alt="Orbsi macOS 深色界面，显示原生标题栏和节点列表" width="100%"></a></td>
+    <td align="center" valign="top"><a href="assets/screenshots/android.png"><img src="assets/screenshots/android.png" alt="Orbsi Android 浅色界面，显示节点列表和底部导航" width="100%"></a></td>
+  </tr>
+</table>
+
 ## 下载与更新
 
 [下载 Orbsi v0.2.0](https://github.com/LingCore/Orbsi/releases/tag/v0.2.0) · [查看更新记录](CHANGELOG.md)
