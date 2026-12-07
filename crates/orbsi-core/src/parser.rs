@@ -48,7 +48,11 @@ impl RuntimeConfigResult {
 /// Parses a Clash/Mihomo YAML config, a plain URI list, or a Base64-encoded subscription
 /// into a normalized Clash/Mihomo YAML and extracts all real proxy nodes.
 pub fn parse_subscription_content(raw: &str) -> Result<ParsedProfile, String> {
-    let (map, nodes, primary_group) = normalized_mapping(raw)?;
+    parse_mapping(subscription_mapping(raw)?)
+}
+
+pub(crate) fn parse_mapping(map: Mapping) -> Result<ParsedProfile, String> {
+    let (map, nodes, primary_group) = normalize(map)?;
     let normalized_yaml = serde_yaml_ng::to_string(&map)
         .map_err(|e| format!("生成规范 YAML 失败: {e}"))?;
     Ok(ParsedProfile { normalized_yaml, nodes, primary_group })
@@ -56,20 +60,23 @@ pub fn parse_subscription_content(raw: &str) -> Result<ParsedProfile, String> {
 
 /// Loading an existing profile into the list only needs its nodes.
 pub fn subscription_nodes(raw: &str) -> Result<Vec<NodeItem>, String> {
-    checked_nodes(&subscription_mapping(raw)?)
+    let mut map = subscription_mapping(raw)?;
+    crate::providers::expand(&mut map)?;
+    checked_nodes(&map)
 }
 
-fn subscription_mapping(raw: &str) -> Result<Mapping, String> {
+pub(crate) fn subscription_mapping(raw: &str) -> Result<Mapping, String> {
     let trimmed = raw.trim().trim_start_matches('\u{feff}');
     if trimmed.is_empty() {
         return Err("订阅内容为空，请检查链接或 YAML 文件".to_string());
     }
 
     // 1. Try parsing directly as Clash/Mihomo YAML
-    if let Ok(Value::Mapping(map)) = serde_yaml_ng::from_str::<Value>(trimmed) {
+    if let Ok(Value::Mapping(mut map)) = serde_yaml_ng::from_str::<Value>(trimmed) {
         if map.contains_key(Value::String("proxies".into()))
             || map.contains_key(Value::String("proxy-providers".into()))
         {
+            apply_provider_merges(&mut map)?;
             return Ok(map);
         }
     }
@@ -79,8 +86,9 @@ fn subscription_mapping(raw: &str) -> Result<Mapping, String> {
         trimmed.to_string()
     } else if let Some(decoded) = try_decode_base64_text(trimmed) {
         // Sometimes subscriptions base64-encode a full YAML!
-        if let Ok(Value::Mapping(map)) = serde_yaml_ng::from_str::<Value>(&decoded) {
-            if map.contains_key(Value::String("proxies".into())) {
+        if let Ok(Value::Mapping(mut map)) = serde_yaml_ng::from_str::<Value>(&decoded) {
+            if map.contains_key("proxies") || map.contains_key("proxy-providers") {
+                apply_provider_merges(&mut map)?;
                 return Ok(map);
             }
         }
@@ -91,7 +99,7 @@ fn subscription_mapping(raw: &str) -> Result<Mapping, String> {
 
     let proxies = parse_uri_lines(&decoded_text);
     if proxies.is_empty() {
-        return Err("未在订阅内容中解析出可用节点（支持 YAML、VLESS/VMess/Trojan/SS/Hysteria2）".to_string());
+        return Err("未在订阅内容中解析出可用节点（支持 YAML、VLESS/VMess/Trojan/SS/Hysteria2/TUIC/AnyTLS）".to_string());
     }
 
     let mut root = Mapping::new();
@@ -100,6 +108,15 @@ fn subscription_mapping(raw: &str) -> Result<Mapping, String> {
         Value::Sequence(proxies),
     );
     Ok(root)
+}
+
+fn apply_provider_merges(map: &mut Mapping) -> Result<(), String> {
+    if map.contains_key("proxy-providers") {
+        let mut doc = Value::Mapping(std::mem::take(map));
+        doc.apply_merge().map_err(|_| "无法展开节点来源的 YAML 引用".to_string())?;
+        if let Value::Mapping(merged) = doc { *map = merged; }
+    }
+    Ok(())
 }
 
 fn checked_nodes(map: &Mapping) -> Result<Vec<NodeItem>, String> {
@@ -111,7 +128,11 @@ fn checked_nodes(map: &Mapping) -> Result<Vec<NodeItem>, String> {
 }
 
 fn normalized_mapping(raw: &str) -> Result<(Mapping, Vec<NodeItem>, String), String> {
-    let mut map = subscription_mapping(raw)?;
+    normalize(subscription_mapping(raw)?)
+}
+
+fn normalize(mut map: Mapping) -> Result<(Mapping, Vec<NodeItem>, String), String> {
+    crate::providers::expand(&mut map)?;
     let nodes = checked_nodes(&map)?;
     let primary_group = detect_or_inject_primary_group(&mut map, &nodes);
     ensure_rules_exist(&mut map, &primary_group);
@@ -136,6 +157,18 @@ pub fn build_runtime_config(
 ) -> Result<RuntimeConfigResult, String> {
     let (mut map, nodes, primary_group) = normalized_mapping(raw_yaml)?;
 
+    // Remote updates can arrive unattended. A subscription must never start
+    // listeners, expose a second controller, or install a dashboard.
+    for key in [
+        "listeners", "tunnels", "external-controller-tls", "external-controller-unix",
+        "external-controller-pipe", "external-ui", "external-ui-url", "external-ui-name",
+        "external-controller-cors", "ss-config", "vmess-config", "tuic-server",
+    ] {
+        map.remove(key);
+    }
+    if let Some(dns) = map.get_mut("dns").and_then(Value::as_mapping_mut) {
+        dns.remove("listen");
+    }
     // Core controller & pure-TUN inbound hygiene (no system proxy ports needed)
     map.insert(
         Value::String("external-controller".into()),
@@ -185,9 +218,12 @@ pub fn build_runtime_config(
     neutralize_auto_switch_groups(&mut map, &primary_group);
 
     // Put selected node first inside primary select group so Mihomo boots straight onto it
-    let initial_node = opts.selected_node.clone().or_else(|| pick_default_node(&nodes));
+    let initial_node = opts.selected_node.as_ref()
+        .filter(|selected| nodes.iter().any(|node| node.name == **selected))
+        .cloned().or_else(|| pick_default_node(&nodes));
     if let Some(target_node) = initial_node.as_deref() {
         promote_selected_node(&mut map, &primary_group, target_node);
+        pin_global_selector(&mut map, &nodes, target_node);
     }
 
     let mut uses_rule_bundle = false;
@@ -1047,6 +1083,11 @@ fn extract_nodes_from_mapping(map: &Mapping) -> Vec<NodeItem> {
             .get(Value::String("type".into()))
             .and_then(|v| v.as_str())
             .unwrap_or("proxy");
+        // A subscription can define direct/pass adapters for its own rules.
+        // They must never become the automatic fallback when a node disappears.
+        if matches!(raw_type.trim().to_ascii_lowercase().as_str(), "direct" | "pass") {
+            continue;
+        }
         nodes.push(NodeItem {
             name: name.to_string(),
             protocol: short_protocol_badge(raw_type),
@@ -1297,6 +1338,24 @@ fn ensure_rules_exist(map: &mut Mapping, primary_group: &str) {
     );
 }
 
+/// With store-selected disabled, Mihomo otherwise selects DIRECT between loading
+/// a configuration and receiving the first selector PUT. Bind the chosen node in
+/// the payload itself, including for ordinary URL refreshes and cold starts.
+fn pin_global_selector(map: &mut Mapping, nodes: &[NodeItem], selected: &str) {
+    let Some(groups) = map.get_mut("proxy-groups").and_then(Value::as_sequence_mut) else {
+        return;
+    };
+    // Do not delegate to a group that might itself refer to GLOBAL.
+    let mut choices = vec![Value::String(selected.into())];
+    choices.extend(nodes.iter().filter(|n| n.name != selected).map(|n| Value::String(n.name.clone())));
+    let mut global = Mapping::new();
+    global.insert("name".into(), "GLOBAL".into());
+    global.insert("type".into(), "select".into());
+    global.insert("proxies".into(), Value::Sequence(choices));
+    groups.retain(|g| g.get("name").and_then(Value::as_str) != Some("GLOBAL"));
+    groups.push(Value::Mapping(global));
+}
+
 fn promote_selected_node(map: &mut Mapping, group_name: &str, selected_node: &str) {
     let Some(Value::Sequence(groups)) = map.get_mut(Value::String("proxy-groups".into())) else {
         return;
@@ -1487,10 +1546,13 @@ pub fn looks_like_proxy_uri_list(s: &str) -> bool {
         "hysteria2://",
         "hy2://",
         "tuic://",
+        "anytls://",
     ];
     s.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .take(5)
-        .any(|line| schemes.iter().any(|p| line.trim().starts_with(p)))
+        .any(|line| schemes.iter().any(|p| line.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p))))
 }
 
 pub fn decode_percent_utf8(s: &str) -> String {
@@ -1542,7 +1604,7 @@ fn parse_uri_lines(text: &str) -> Vec<Value> {
     out
 }
 
-fn deduplicate_name(base: &str, used: &mut HashSet<String>) -> String {
+pub(crate) fn deduplicate_name(base: &str, used: &mut HashSet<String>) -> String {
     if used.insert(base.to_string()) {
         return base.to_string();
     }
@@ -1786,13 +1848,27 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
             }
             Some(m)
         }
-        "trojan" => {
+        "trojan" | "anytls" => {
             let mut m = Mapping::new();
-            m.insert("name".into(), fragment.into());
-            m.insert("type".into(), "trojan".into());
+            let (name, password) = if scheme == "anytls" {
+                // URI userinfo and fragment are not form data: a literal + stays a +.
+                let decode = |s: &str| percent_encoding::percent_decode_str(s)
+                    .decode_utf8().ok().map(|s| s.into_owned());
+                if host.is_empty() || port == 0 || url.password().is_some()
+                    || query_get("security").is_some_and(|s| s.eq_ignore_ascii_case("reality")) {
+                    return None;
+                }
+                let name = url.fragment().and_then(decode)
+                    .filter(|s| !s.trim().is_empty()).unwrap_or(fragment);
+                (name, decode(url.username())?)
+            } else {
+                (fragment, percent_decode_simple(url.username()))
+            };
+            m.insert("name".into(), name.into());
+            m.insert("type".into(), scheme.as_str().into());
             m.insert("server".into(), host.into());
             m.insert("port".into(), Value::Number(port.into()));
-            m.insert("password".into(), percent_decode_simple(url.username()).into());
+            m.insert("password".into(), password.into());
             m.insert("udp".into(), Value::Bool(true));
             if let Some(sni) = query_get("sni").or_else(|| query_get("peer")) {
                 m.insert("sni".into(), sni.into());
@@ -1812,7 +1888,7 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
             {
                 m.insert("skip-cert-verify".into(), Value::Bool(true));
             }
-            if let Some(net) = query_get("type") {
+            if scheme == "trojan" && let Some(net) = query_get("type") {
                 let path = query_get("path");
                 let ws_host = query_get("host");
                 let service_name = query_get("serviceName");
@@ -2023,6 +2099,43 @@ proxy-groups:
         let rules = map["rules"].as_sequence().unwrap();
         assert_eq!(rules[rules.len() - 2], "MATCH,Orbsi-3");
         assert_eq!(rules[rules.len() - 1], "MATCH,REJECT");
+    }
+
+    #[test]
+    fn unattended_refresh_cannot_enable_extra_listeners_or_default_to_direct() {
+        let source = r#"
+proxies:
+  - {name: bypass, type: direct}
+  - {name: safe, type: http, server: 127.0.0.1, port: 1}
+proxy-groups:
+  - {name: GLOBAL, type: select, proxies: [DIRECT, safe]}
+external-controller-tls: 0.0.0.0:9091
+external-controller-unix: /tmp/example.sock
+external-ui-url: https://example.org/unused
+listeners: [{name: local, type: http, port: 1080}]
+tunnels: ["tcp,127.0.0.1:1080,127.0.0.1:1,DIRECT"]
+dns: {enable: true, listen: 0.0.0.0:5053, nameserver: [127.0.0.1]}
+"#;
+        let options = RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:12345".into(),
+            controller_secret: "test".into(),
+            mode: ProxyMode::Global,
+            override_dns: false,
+            ipv6: false,
+            tun_enable: true,
+            selected_node: Some("removed".into()),
+            global_rules_yaml: None,
+        };
+        let built = build_runtime_config(source, &options).unwrap();
+        let doc: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
+        assert_eq!(built.nodes.len(), 1);
+        assert_eq!(built.nodes[0].name, "safe");
+        assert_eq!(doc["proxy-groups"][0]["proxies"][0], "safe");
+        for key in ["external-controller-tls", "external-controller-unix", "external-ui-url", "listeners", "tunnels"] {
+            assert!(doc.get(key).is_none());
+        }
+        assert!(doc["dns"].get("listen").is_none());
+        assert_eq!(doc["dns"]["nameserver"][0], "127.0.0.1");
     }
 
     #[test]

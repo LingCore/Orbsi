@@ -13,7 +13,7 @@ use std::{
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 struct Core(Child);
 impl Drop for Core {
@@ -107,7 +107,7 @@ async fn check_tcp(mixed: u16, upstream: &tokio::net::TcpListener) {
     eprintln!("TCP CONNECT -> tcp-only, round trip OK");
 }
 
-fn probe(relay: u16, log: &Path, host: &str, port: u16, expected: &str) {
+fn probe(relay: u16, log: &Path, host: &str, port: u16, expected: &str) -> UdpSocket {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut packet = vec![0, 0, 0, 3, host.len() as u8];
     packet.extend(host.as_bytes());
@@ -126,7 +126,7 @@ fn probe(relay: u16, log: &Path, host: &str, port: u16, expected: &str) {
         {
             assert!(line.contains(&format!(" using {expected}")), "{line}");
             eprintln!("{host}:{port} -> {expected}");
-            return;
+            return socket;
         }
         assert!(
             Instant::now() < deadline,
@@ -279,6 +279,12 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
         .await
         .expect("TCP request did not traverse the selected node");
     let mut packet = [0; 2048];
+    // Mihomo caches UDP associations by source address. Keep the ephemeral ports
+    // allocated so a later probe always triggers its own routing decision.
+    let mut senders = Vec::new();
+    let mut check_udp = |relay, host: &str, port, expected: &str| {
+        senders.push(probe(relay, &log, host, port, expected));
+    };
     for node in ["tcp-only", "Orbsi", "tcp-only"] {
         http.put(format!("http://{control}/proxies/{}", built.primary_group))
             .bearer_auth("test")
@@ -300,14 +306,14 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
             ("api.anthropic.com", dest),
             ("unknown.example.org", dest),
         ] {
-            probe(relay, &log, host, port, expected);
+            check_udp(relay, host, port, expected);
             if node == "Orbsi" {
                 let n = proxy.recv(&mut packet).unwrap();
                 assert!(n > host.len());
             }
         }
-        probe(relay, &log, "claude.ai", 443, "REJECT");
-        probe(relay, &log, "ad.qq.com", dest, "REJECT");
+        check_udp(relay, "claude.ai", 443, "REJECT");
+        check_udp(relay, "ad.qq.com", dest, "REJECT");
         assert!(direct.recv(&mut packet).is_err(), "unexpected direct UDP");
         for host in [
             "audit.lan",
@@ -321,9 +327,241 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
             "openai.wf",
             "openailab.com",
         ] {
-            probe(relay, &log, host, dest, "DIRECT");
+            check_udp(relay, host, dest, "DIRECT");
             let n = direct.recv(&mut packet).unwrap();
             assert_eq!(&packet[..n], host.as_bytes());
         }
     }
+    // A normal URL refresh can land while global mode is active. Do not send
+    // any selector PUT after the reload: the very first datagram must use the node.
+    let mut ordinary = cfg.clone();
+    ordinary["mode"] = json!("global");
+    let global_cfg = build_runtime_config(
+        &source,
+        &RuntimeConfigOptions {
+            controller_addr: control.clone(),
+            controller_secret: "test".into(),
+            mode: ProxyMode::Global,
+            tun_enable: true,
+            ipv6: false,
+            override_dns: false,
+            selected_node: Some("Orbsi".into()),
+            global_rules_yaml: Some(DEFAULT_GLOBAL_RULES_YAML.into()),
+        },
+    )
+    .unwrap();
+    let rendered: Value = serde_yaml_ng::from_str(&global_cfg.yaml).unwrap();
+    ordinary["proxy-groups"] = rendered["proxy-groups"].clone();
+    http.put(format!("http://{control}/configs?force=false"))
+        .bearer_auth("test")
+        .json(&json!({"payload":ordinary.to_string()}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let global: Value = http
+        .get(format!("http://{control}/proxies/GLOBAL"))
+        .bearer_auth("test")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(global["now"], "Orbsi");
+    // The global-mode log omits the nested node. The mock upstream below verifies delivery.
+    check_udp(relay, "unknown.example.org", dest, "GLOBAL");
+    assert!(proxy.recv(&mut packet).unwrap() > 0);
+    assert!(
+        direct.recv(&mut packet).is_err(),
+        "UDP escaped on global reload"
+    );
+
+    // Replace the node list in the running core. Keep the local DNS and mock
+    // rule endpoints, with exactly the same disabled TUN and open SOCKS listener.
+    use orbsi_core::providers::{self, LocalFiles, ResolveMode};
+    let source_server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/source", source_server.local_addr().unwrap());
+    let port = upstream.local_addr().unwrap().port();
+    let serve = tokio::spawn(async move {
+        let (mut socket, _) = source_server.accept().await.unwrap();
+        let mut buf = [0; 1024];
+        assert!(socket.read(&mut buf).await.unwrap() > 0);
+        let body =
+            format!("proxies: [{{name: remote, type: http, server: 127.0.0.1, port: {port}}}]");
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    fs::write(
+        dir.join("extra.yaml"),
+        "proxies: [{name: local, type: http, server: 127.0.0.1, port: 1}]",
+    )
+    .unwrap();
+    let raw = format!(
+        r#"
+proxy-providers:
+  feed: {{type: http, url: "{url}", interval: 60}}
+  disk: {{type: file, path: extra.yaml, interval: 5}}
+  embedded:
+    type: inline
+    payload: [{{name: datagrams, type: ss, server: 127.0.0.1, port: {}, cipher: aes-128-gcm, password: fixture, udp: true}}]
+proxy-groups:
+  - {{name: regions, type: select, use: [feed,disk,embedded]}}
+"#,
+        proxy.local_addr().unwrap().port()
+    );
+    let initial = providers::resolve(
+        &raw,
+        None,
+        LocalFiles::Directory(dir),
+        ResolveMode::Import,
+        100,
+    )
+    .await
+    .unwrap();
+    serve.await.unwrap();
+    fs::write(
+        dir.join("extra.yaml"),
+        "proxies: [{name: refreshed, type: http, server: 127.0.0.1, port: 1}]",
+    )
+    .unwrap();
+    let refreshed = providers::resolve(
+        &initial.saved,
+        None,
+        LocalFiles::Directory(dir),
+        ResolveMode::Providers,
+        105,
+    )
+    .await
+    .unwrap();
+    for (profile, disk) in [(initial, "local"), (refreshed, "refreshed")] {
+        let built = build_runtime_config(
+            &profile.parsed.normalized_yaml,
+            &RuntimeConfigOptions {
+                controller_addr: control.clone(),
+                controller_secret: "test".into(),
+                mode: ProxyMode::Rule,
+                override_dns: false,
+                ipv6: false,
+                tun_enable: true,
+                selected_node: Some("remote".into()),
+                global_rules_yaml: Some(DEFAULT_GLOBAL_RULES_YAML.into()),
+            },
+        )
+        .unwrap();
+        let mut fresh: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
+        for k in ["tun", "mixed-port", "dns", "log-level", "rule-providers"] {
+            fresh[k] = cfg[k].clone();
+        }
+        http.put(format!("http://{control}/configs?force=false"))
+            .bearer_auth("test")
+            .json(&json!({"payload":fresh.to_string()}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let group: Value = http
+            .get(format!("http://{control}/proxies/Orbsi"))
+            .bearer_auth("test")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(group["all"], json!(["remote", disk, "datagrams"]));
+        assert_eq!(group["now"], "remote");
+        let global: Value = http
+            .get(format!("http://{control}/proxies/GLOBAL"))
+            .bearer_auth("test")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(global["now"], "remote");
+        check_udp(relay, "chatgpt.com", 443, "REJECT");
+        tokio::time::timeout(Duration::from_secs(4), check_tcp(mixed, &upstream))
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            check_provider_delay(&http, &control, &upstream),
+        )
+        .await
+        .unwrap();
+        for group in ["Orbsi", "GLOBAL"] {
+            http.put(format!("http://{control}/proxies/{group}"))
+                .bearer_auth("test")
+                .json(&json!({"name":"datagrams"}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+        check_udp(relay, "api.openai.com", dest, "Orbsi[datagrams]");
+        assert!(proxy.recv(&mut packet).unwrap() > 0);
+        eprintln!("Provider reload: {disk}, TCP, delay, switch and UDP verified");
+    }
+}
+
+async fn check_provider_delay(
+    http: &reqwest::Client,
+    control: &str,
+    upstream: &tokio::net::TcpListener,
+) {
+    let req = http
+        .get(format!("http://{control}/proxies/remote/delay"))
+        .query(&[
+            ("url", "http://probe.example.org:18443/ping"),
+            ("timeout", "3000"),
+        ])
+        .bearer_auth("test")
+        .send();
+    let serve = async {
+        let (socket, _) = upstream.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        for prefix in ["CONNECT probe.example.org:18443 ", "HEAD /ping "] {
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with(prefix), "{line}");
+            while line != "\r\n" {
+                line.clear();
+                assert!(socket.read_line(&mut line).await.unwrap() > 0);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let response = if prefix.starts_with("CONNECT") {
+                "HTTP/1.1 200 Connection Established\r\n\r\n"
+            } else {
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+            };
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        }
+    };
+    let (result, _) = tokio::join!(req, serve);
+    let result: Value = result
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(result["delay"].as_u64().unwrap() > 0);
 }

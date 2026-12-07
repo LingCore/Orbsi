@@ -1,4 +1,4 @@
-use crate::profile_work::{self, ImportInput, LoadedProfile, PreparedImport};
+use crate::profile_work::{self, ImportInput, LoadedProfile, PreparedImport, Refresh, RefreshKind};
 use orbsi_core::config::{
     AppPaths, AppSettings, DelayError, DelayResult, NodeItem, ProfileMeta, ProfileSource, ProxyMode, ThemeMode,
     now_epoch_secs,
@@ -68,7 +68,7 @@ pub(super) enum UpdateStage {
     Installing,
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
 type PickedYaml = Option<(String, Result<String, String>)>;
 
 #[derive(Debug, Clone)]
@@ -132,8 +132,8 @@ pub enum Message {
     },
     PickLocalYaml,
     LocalFilePicked(Option<PathBuf>),
-    #[cfg(not(windows))]
-    PickedDocument(PickedYaml),
+    #[cfg(target_os = "android")]
+    PickedDocuments(Result<Vec<(String, String)>, String>),
     #[cfg(target_os = "android")]
     PickedGlobalRules(PickedYaml),
     ActivateProfile(String),
@@ -143,6 +143,9 @@ pub enum Message {
         result: Result<FetchedSubscription, String>,
     },
     ProfilePrepared(u64, Result<PreparedImport, String>),
+    RefreshDue(Refresh),
+    RefreshPrepared(u64, Refresh, Result<PreparedImport, String>),
+    RefreshApplied(u64, Refresh, PreparedImport, Result<(), String>),
     Activated(u64, String, Result<LoadedProfile, String>),
     DeleteProfile(String),
     ToggleGlobalRules,
@@ -266,6 +269,10 @@ pub struct OrbsiApp {
     pub(super) profiles: Vec<ProfileMeta>,
     pub(super) nodes: Arc<Vec<NodeItem>>,
     active_raw_yaml: Option<Arc<String>>,
+    providers_due: Option<u64>,
+    refresh_in_flight: bool,
+    subscription_retry: std::collections::HashMap<String, u64>,
+    applying_providers: bool,
     pub(super) core_version_label: Option<String>,
     pub(super) helper_state: HelperServiceState,
     pub(super) system_proxy_warning: Option<String>,
@@ -402,6 +409,10 @@ impl OrbsiApp {
             profiles,
             nodes: Arc::default(),
             active_raw_yaml: None,
+            providers_due: None,
+            refresh_in_flight: false,
+            subscription_retry: Default::default(),
+            applying_providers: false,
             core_version_label: None,
             helper_state,
             system_proxy_warning,
@@ -500,7 +511,7 @@ impl OrbsiApp {
         self.profiles.iter().find(|p| p.id == id)
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
     fn pick_yaml(&self, finish: fn(PickedYaml) -> Message) {
         let tx = self.tx.clone();
         spawn(async move {
@@ -761,6 +772,7 @@ impl OrbsiApp {
                         self.settings.selected_node = profile.selected;
                         self.nodes = profile.nodes;
                         self.active_raw_yaml = Some(profile.raw);
+                        self.providers_due = profile.next_refresh;
                         self.save_settings_quiet();
                         if reconnect && self.profile_epoch.load(Ordering::Relaxed) == 0 {
                             let engine = self.engine.clone();
@@ -845,7 +857,7 @@ impl OrbsiApp {
             }
 
             Message::SelectMode(mode) => {
-                if self.is_connecting() || self.mode_request.is_some() {
+                if self.is_connecting() || self.applying_providers || self.mode_request.is_some() {
                     self.queued_mode = Some(mode);
                     return;
                 }
@@ -911,7 +923,7 @@ impl OrbsiApp {
                     }
                     return;
                 }
-                let connecting = self.is_connecting();
+                let connecting = self.is_connecting() || self.applying_providers;
                 if !self.node_switch.request(&name, &previous, connecting) { return; }
                 self.probe_id = self.probe_id.wrapping_add(1);
                 let engine = self.engine.clone();
@@ -1007,8 +1019,8 @@ impl OrbsiApp {
                     self.banner_msg = Some((true, "请先粘贴订阅链接或节点 URI".to_string()));
                     return;
                 }
-                // Direct offline URI / YAML paste (vless://, hy2://, ss://, vmess://, trojan://, tuic://)
-                if looks_like_proxy_uri_list(&raw_input) {
+                // Direct URI / YAML paste, including AnyTLS shares.
+                if looks_like_proxy_uri_list(&raw_input) || raw_input.contains("proxy-providers:") && !raw_input.starts_with("http") {
                     self.begin_import();
                     return self.prepare_import(None, None, ProfileSource::LocalFile {
                         original_path: "剪贴板粘贴".to_owned(),
@@ -1029,13 +1041,13 @@ impl OrbsiApp {
                 match result {
                     Ok(fetched) => {
                         let name = fetched
-                            .suggested_name
+                            .suggested_name.clone()
                             .unwrap_or_else(|| infer_name_from_url(&url));
                         return self.prepare_import(
                             None,
                             Some(name),
                             ProfileSource::Url { url },
-                            ImportInput::Text(fetched.content),
+                            ImportInput::Remote(fetched),
                         );
                     }
                     Err(e) => self.import_error(e),
@@ -1046,8 +1058,36 @@ impl OrbsiApp {
                     return;
                 }
                 self.begin_import();
-                #[cfg(not(windows))]
-                self.pick_yaml(Message::PickedDocument);
+                #[cfg(target_os = "macos")]
+                {
+                    let tx = self.tx.clone();
+                    let self_epoch = self.import_epoch;
+                    spawn(async move {
+                        use nsh_core::file_dialog::{FileFilter, OpenDialog};
+                        let dialog = OpenDialog::files().filter(FileFilter::new("YAML", ["yaml","yml"]));
+                        let picked = nsh_core::element::pick_paths(dialog).await;
+                        let _ = tx.send(match picked {
+                            Ok(paths) => Message::LocalFilePicked(paths.and_then(|p| p.into_iter().next())),
+                            Err(_) => Message::ProfilePrepared(self_epoch, Err("无法打开文件选择器".into())),
+                        });
+                    });
+                }
+                #[cfg(target_os = "android")]
+                {
+                    let tx = self.tx.clone();
+                    spawn(async move {
+                        use nsh_core::picker::{FilePickRequest, PickedStatus};
+                        let files = nsh_core::element::pick_files(FilePickRequest::new(true, 0)).await;
+                        let docs = background(async move {
+                            files.into_iter().map(|f| {
+                                if f.status != PickedStatus::Read { return Err("文件过大或读取失败".to_owned()); }
+                                let content = std::str::from_utf8(f.data.as_ref()).map_err(|_| "文件需要使用 UTF-8 编码")?;
+                                Ok((f.name,content.to_owned()))
+                            }).collect::<Result<Vec<_>,String>>()
+                        }).await.unwrap_or_else(|_| Err("文件读取任务未完成".into()));
+                        let _ = tx.send(Message::PickedDocuments(docs));
+                    });
+                }
                 #[cfg(windows)]
                 self.perform(
                     async move {
@@ -1059,18 +1099,17 @@ impl OrbsiApp {
                     Message::LocalFilePicked,
                 )
             }
-            #[cfg(not(windows))]
-            Message::PickedDocument(picked) => {
-                if let Some((name, content)) = picked {
-                    match content {
-                        Ok(raw) => {
-                            let title = std::path::Path::new(&name).file_stem().and_then(|s| s.to_str()).unwrap_or("本地配置").to_owned();
-                            self.prepare_import(None, Some(title), ProfileSource::LocalFile { original_path: name }, ImportInput::Text(raw));
-                        }
-                        Err(e) => self.import_error(e),
-                    }
-                } else { self.importing_busy = false; }
-            }
+            #[cfg(target_os = "android")]
+            Message::PickedDocuments(result) => match result {
+                Ok(mut docs) if !docs.is_empty() => {
+                    let main = docs.iter().position(|(_,raw)| raw.contains("proxy-providers:")).unwrap_or(0);
+                    let (name, raw) = docs.remove(main);
+                    let title = std::path::Path::new(&name).file_stem().and_then(|s| s.to_str()).unwrap_or("本地配置").to_owned();
+                    self.prepare_import(None, Some(title), ProfileSource::LocalFile { original_path: name }, ImportInput::Picked(raw,docs));
+                }
+                Ok(_) => self.importing_busy = false,
+                Err(e) => self.import_error(e),
+            },
             Message::LocalFilePicked(maybe_path) => {
                 if let Some(path) = maybe_path {
                     let name = path.file_stem().and_then(|s| s.to_str())
@@ -1101,6 +1140,44 @@ impl OrbsiApp {
                     Err(e) => self.import_error(e),
                 }
             }
+            Message::RefreshDue(task) => self.start_scheduled_refresh(task),
+            Message::RefreshPrepared(epoch, task, result) => {
+                self.refresh_in_flight = false;
+                if self.quitting || self.profile_epoch.load(Ordering::Relaxed) != epoch
+                    || !self.profiles.iter().any(|p| p.id == task.id) { return; }
+                let active = self.settings.active_profile_id.as_ref() == Some(&task.id);
+                if active && self.refresh_busy() { return; }
+                let Ok(mut import) = result else { return self.defer_refresh(&task) };
+                if active {
+                    // Preserve a selection made while the download was running.
+                    if let Some(name) = self.settings.selected_node.as_ref()
+                        && import.profile.nodes.iter().any(|node| &node.name == name) {
+                        import.profile.selected = Some(name.clone());
+                    }
+                    if self.is_connected() && self.active_raw_yaml.as_ref() != Some(&import.profile.raw) {
+                        let engine = self.engine.clone();
+                        let mut settings = self.settings.clone();
+                        settings.selected_node = import.profile.selected.clone();
+                        let raw = import.profile.raw.clone();
+                        let operation = engine.current_operation();
+                        let generation = self.connect_gen;
+                        self.applying_providers = true;
+                        return self.perform(async move { engine.reload_providers(operation, &raw, &settings).await },
+                            move |result| Message::RefreshApplied(generation, task, import, result));
+                    }
+                }
+                self.publish_scheduled(task, import);
+            }
+            Message::RefreshApplied(generation, task, import, result) => {
+                if generation != self.connect_gen || self.quitting { return; }
+                self.applying_providers = false;
+                if self.settings.active_profile_id.as_ref() == Some(&task.id) {
+                    if result.is_ok() { self.publish_scheduled(task, import); }
+                    else { self.defer_refresh(&task); }
+                }
+                if let Some(mode) = self.queued_mode.take() { self.update(Message::SelectMode(mode)); }
+                if let Some(node) = self.node_switch.queued.take() { self.update(Message::SelectNode(node)); }
+            }
             Message::RefreshUrlProfile(profile_id, url) => {
                 if self.importing_busy {
                     return;
@@ -1122,12 +1199,12 @@ impl OrbsiApp {
                         if let Some(existing) =
                             self.profiles.iter().find(|p| p.id == profile_id).cloned()
                         {
-                            let name = fetched.suggested_name.unwrap_or(existing.name);
+                            let name = fetched.suggested_name.clone().unwrap_or(existing.name);
                             return self.prepare_import(
                                 Some(existing.id),
                                 Some(name),
                                 existing.source,
-                                ImportInput::Text(fetched.content),
+                                ImportInput::Remote(fetched),
                             );
                         }
                         self.importing_busy = false;
@@ -1139,6 +1216,7 @@ impl OrbsiApp {
             }
             Message::DeleteProfile(id) => match self.paths.remove_profile(&id) {
                 Ok(remaining) => {
+                    self.subscription_retry.remove(&id);
                     self.profiles = remaining;
                     if self.pending_profile.as_ref() == Some(&id) {
                         self.next_selection();
@@ -1147,6 +1225,7 @@ impl OrbsiApp {
                         self.batch_probe.invalidate();
                         self.loading_initial = false;
                         self.active_raw_yaml = None;
+                        self.providers_due = None;
                         self.nodes = Arc::default();
                         self.settings.active_profile_id = None;
                         self.settings.selected_node = None;
@@ -1646,6 +1725,7 @@ impl OrbsiApp {
         }
     }
     fn new_connection_generation(&mut self) {
+        self.applying_providers = false;
         self.batch_probe.invalidate();
         self.node_switch = NodeSwitch::default();
         self.connect_gen = self.connect_gen.wrapping_add(1);
@@ -1746,6 +1826,65 @@ impl OrbsiApp {
         }
     }
 
+    fn refresh_busy(&self) -> bool {
+        self.quitting || self.loading_initial || self.importing_busy || self.pending_profile.is_some()
+            || self.is_connecting() || self.testing_delays() || self.applying_providers
+            || self.node_switch.writing.is_some() || self.mode_request.is_some()
+    }
+
+    pub(super) fn next_refresh(&self) -> Option<Refresh> {
+        if self.refresh_in_flight || self.refresh_busy() { return None; }
+        profile_work::earliest_refresh(&self.profiles, self.settings.active_profile_id.as_deref(),
+            self.providers_due, &self.subscription_retry)
+    }
+
+    fn start_scheduled_refresh(&mut self, task: Refresh) {
+        if self.next_refresh().as_ref() != Some(&task) { return; }
+        let Some(meta) = self.profiles.iter().find(|p| p.id == task.id).cloned() else { return };
+        let epoch = self.profile_epoch.load(Ordering::Relaxed);
+        let engine = self.engine.clone();
+        let selected = self.settings.selected_node.clone();
+        self.refresh_in_flight = true;
+        self.perform(profile_work::refresh(engine, meta, task.kind, selected),
+            move |r| Message::RefreshPrepared(epoch, task, r));
+    }
+
+    fn defer_refresh(&mut self, task: &Refresh) {
+        let now = now_epoch_secs();
+        match task.kind {
+            RefreshKind::Subscription => { self.subscription_retry.insert(task.id.clone(), now + 15 * 60); }
+            RefreshKind::Providers => self.providers_due = Some(now + 60),
+        }
+    }
+
+    fn publish_scheduled(&mut self, task: Refresh, import: PreparedImport) {
+        let active = self.settings.active_profile_id.as_ref() == Some(&task.id);
+        let changed = active && self.active_raw_yaml.as_ref() != Some(&import.profile.raw);
+        if import.staged.publish().is_err() {
+            self.defer_refresh(&task);
+            self.banner_msg = Some((true, "订阅更新未能保存，稍后重试".into()));
+            if !changed || !self.is_connected() { return; }
+        } else {
+            if active { self.providers_due = import.profile.next_refresh; }
+            if task.kind == RefreshKind::Subscription { self.subscription_retry.remove(&task.id); }
+            // The quota can change independently of the actual node list.
+            if let Some(slot) = self.profiles.iter_mut().find(|p| p.id == task.id) && *slot != import.meta {
+                *slot = import.meta;
+                if self.paths.save_profiles_index(&self.profiles).is_err() {
+                    self.banner_msg = Some((true, "订阅信息保存失败".into()));
+                }
+            }
+        }
+        if !changed { return; }
+        // Do not navigate, clear search or restart TUN on a scheduled update.
+        self.batch_probe.invalidate();
+        self.probe_id = self.probe_id.wrapping_add(1);
+        self.nodes = import.profile.nodes;
+        self.settings.selected_node = import.profile.selected;
+        self.active_raw_yaml = Some(import.profile.raw);
+        self.save_settings_quiet();
+    }
+
     fn prepare_import(&self, id: Option<String>, title: Option<String>, source: ProfileSource, input: ImportInput) {
         let paths = self.paths.clone();
         let selected = self.settings.selected_node.clone();
@@ -1779,6 +1918,7 @@ impl OrbsiApp {
         self.settings.selected_node = profile.selected;
         self.nodes = profile.nodes;
         self.active_raw_yaml = Some(profile.raw.clone());
+        self.providers_due = profile.next_refresh;
         self.node_query.clear();
         self.sort_by_delay = false;
         self.save_settings_quiet();
@@ -1791,6 +1931,7 @@ impl OrbsiApp {
         let id = import.meta.id.clone();
         if import.refresh && !self.profiles.iter().any(|p| p.id == id) { return; }
         if let Err(e) = import.staged.publish() { return self.import_error(e); }
+        self.subscription_retry.remove(&id);
         let title = import.meta.name.clone();
         let count = import.meta.node_count;
         if let Some(slot) = self.profiles.iter_mut().find(|p| p.id == id) {
@@ -1804,10 +1945,22 @@ impl OrbsiApp {
         if !current && !activating_same &&
             !(self.pending_profile.is_none() && self.settings.active_profile_id.as_ref() == Some(&id)) { return; }
         if activating_same { self.next_selection(); }
+        if import.refresh && !activating_same {
+            let active = self.settings.active_profile_id.as_ref() == Some(&id);
+            if !active || self.active_raw_yaml.as_ref() == Some(&import.profile.raw) {
+                if active { self.providers_due = import.profile.next_refresh; }
+                self.banner_msg = Some((false, if import.unavailable > 0 {
+                    format!("已保留可用缓存，{} 个来源暂不可用", import.unavailable)
+                } else { format!("已更新「{title}」，共 {count} 个节点") }));
+                return;
+            }
+        }
         let reload = self.is_connected() || self.is_connecting();
         self.apply_profile(id, import.profile);
         self.url_draft.clear();
-        self.banner_msg = Some((false, if reload { format!("已更新「{title}」（{count} 个节点），正在重载连接…") }
+        self.banner_msg = Some((false, if import.unavailable > 0 {
+            format!("已载入 {count} 个节点，{} 个来源暂不可用，已保留可用缓存", import.unavailable)
+        } else if reload { format!("已更新「{title}」（{count} 个节点），正在重载连接…") }
             else { format!("已导入「{title}」，共 {count} 个节点") }));
     }
 

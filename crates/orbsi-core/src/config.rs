@@ -151,6 +151,30 @@ pub struct ProfileMeta {
     pub node_count: usize,
     pub primary_group: String,
     pub updated_at_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<SubscriptionInfo>,
+}
+
+/// Optional server metadata. Only numeric values are persisted, never raw response headers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubscriptionInfo {
+    pub interval_hours: Option<u64>,
+    pub upload: Option<u64>,
+    pub download: Option<u64>,
+    pub total: Option<u64>,
+    pub expire: Option<u64>,
+}
+
+impl ProfileMeta {
+    pub fn subscription_due(&self) -> Option<u64> {
+        if !matches!(self.source, ProfileSource::Url { .. }) {
+            return None;
+        }
+        let hours = self.subscription.as_ref().and_then(|s| s.interval_hours)
+            .filter(|&hours| hours <= 365 * 24).unwrap_or(24);
+        (hours > 0).then(|| self.updated_at_secs.saturating_add(hours * 3600))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,11 +415,14 @@ pub fn now_epoch_secs() -> u64 {
 }
 
 pub fn new_profile_id() -> String {
+    // The clock can return the same timestamp to concurrent imports.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("p-{:x}", nanos)
+    format!("p-{nanos:x}-{:x}", SEQUENCE.fetch_add(1, Ordering::Relaxed))
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {

@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 
-use crate::config::{AppPaths, AppSettings, DelayError, DelayResult, NodeItem, ProxyMode};
+use crate::config::{AppPaths, AppSettings, DelayError, DelayResult, NodeItem, ProxyMode, SubscriptionInfo};
 use crate::core_binary::locate_and_verify_core;
 #[cfg(windows)]
 use crate::core_binary::locate_helper_exe;
@@ -32,6 +32,7 @@ use crate::win_net::{
 pub struct FetchedSubscription {
     pub content: String,
     pub suggested_name: Option<String>,
+    pub info: SubscriptionInfo,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -244,6 +245,7 @@ impl ProxyEngine {
             return Err(format!("订阅服务器返回状态码 HTTP {}", resp.status()));
         }
         let suggested_name = extract_subscription_title(resp.headers());
+        let info = subscription_info(resp.headers());
         let text = resp
             .text()
             .await
@@ -254,6 +256,7 @@ impl ProxyEngine {
         Ok(FetchedSubscription {
             content: text,
             suggested_name,
+            info,
         })
     }
 
@@ -658,6 +661,44 @@ impl ProxyEngine {
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
+    }
+
+    /// Apply a changed provider snapshot to this session only. Mihomo parses the
+    /// payload before swapping it. An unchanged TUN configuration keeps the same
+    /// descriptor, and force=false leaves the other inbound listeners alone.
+    pub async fn reload_providers(
+        &self, operation: u64, raw: &str, settings: &AppSettings,
+    ) -> Result<(), String> {
+        let _guard = self.lifecycle.lock().await;
+        let mut session = self.active_session().await.ok_or("连接已结束")?;
+        if !self.operation_is_current(operation) { return Err("连接已更换".into()); }
+        let built = build_runtime_config(raw, &RuntimeConfigOptions {
+            controller_addr: session.controller_addr.clone(),
+            controller_secret: session.controller_secret.clone(),
+            mode: settings.mode,
+            ipv6: settings.ipv6,
+            override_dns: settings.override_dns,
+            tun_enable: true,
+            selected_node: settings.selected_node.clone(),
+            global_rules_yaml: settings.use_global_rules
+                .then(|| self.paths.load_global_rules_yaml()).transpose()?,
+        })?;
+        let url = format!("http://{}/configs?force=false", session.controller_addr);
+        if !self.operation_is_current(operation) { return Err("连接已更换".into()); }
+        self.http.put(url).bearer_auth(&session.controller_secret)
+            .json(&serde_json::json!({"payload": built.yaml}))
+            .timeout(Duration::from_secs(25)).send().await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|_| "内核未能更新节点集合".to_string())?;
+        if !self.operation_is_current(operation) { return Err("连接已更换".into()); }
+        session.primary_group = built.primary_group;
+        if let Some(node) = settings.selected_node.as_deref() {
+            self.sync_initial_node(&session, node).await?;
+        }
+        if let Some(active) = self.inner.lock().await.session.as_mut() {
+            active.primary_group = session.primary_group;
+        }
+        Ok(())
     }
 
     /// Live-switches Mihomo mode (`rule` / `global` / `direct`) without dropping TUN.
@@ -1389,6 +1430,37 @@ fn attach_kill_on_close_job(child: &Child) -> Option<WinJobHandle> {
     }
 }
 
+/// Check new proxy credentials/protocols before committing a provider snapshot.
+/// Only node and group definitions reach the parser. No TUN, listeners, remote
+/// rules, or subscription-supplied paths are activated by this validation.
+pub fn validate_provider_nodes(paths: &AppPaths, raw: &str) -> Result<(), String> {
+    let core = locate_and_verify_core(paths)?;
+    let dir = tempfile::Builder::new().prefix("nodes-").tempdir_in(&paths.runtime_dir)
+        .map_err(|_| "创建节点校验目录失败")?;
+    let built = build_runtime_config(raw, &RuntimeConfigOptions {
+        controller_addr: "127.0.0.1:0".into(), controller_secret: String::new(),
+        mode: ProxyMode::Rule, override_dns: false, ipv6: false, tun_enable: false,
+        selected_node: None, global_rules_yaml: None,
+    })?;
+    let mut doc: serde_yaml_ng::Mapping = serde_yaml_ng::from_str(&built.yaml)
+        .map_err(|_| "无法解析节点集合")?;
+    doc.retain(|key, _| matches!(key.as_str(), Some("proxies" | "proxy-groups" | "rules")));
+    let yaml = serde_yaml_ng::to_string(&doc).map_err(|_| "无法生成校验配置")?;
+    let config = dir.path().join("config.yaml");
+    fs::write(&config, yaml).map_err(|_| "无法写入校验配置")?;
+    let mut cmd = Command::new(core.path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let status = cmd.arg("-t").arg("-d").arg(dir.path()).arg("-f").arg(config)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .status().map_err(|_| "无法启动节点校验")?;
+    if !status.success() { return Err("节点或策略组配置无效，未覆盖原配置".into()); }
+    Ok(())
+}
+
 fn pick_ephemeral_port() -> Result<u16, String> {
     let listener =
         TcpListener::bind("127.0.0.1:0").map_err(|e| format!("分配本地控制端口失败: {e}"))?;
@@ -1505,6 +1577,30 @@ fn format_compact_log_line(line: &str) -> String {
         }
     }
     line.to_string()
+}
+
+fn subscription_info(headers: &reqwest::header::HeaderMap) -> SubscriptionInfo {
+    // Profile-Update-Interval uses hours, unlike the seconds in a YAML provider.
+    let interval_hours = headers.get("profile-update-interval")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&h| h <= 365 * 24);
+    let mut info = SubscriptionInfo { interval_hours, ..Default::default() };
+    for value in headers.get_all("subscription-userinfo") {
+        let Ok(raw) = value.to_str() else { continue };
+        for field in raw.split([';', ',']) {
+            let Some((key, number)) = field.split_once('=') else { continue };
+            let Ok(n) = number.trim().parse::<u64>() else { continue };
+            match key.trim().to_ascii_lowercase().as_str() {
+                "upload" => info.upload = Some(n),
+                "download" => info.download = Some(n),
+                "total" if n > 0 => info.total = Some(n),
+                "expire" if (1..=253_402_300_799).contains(&n) => info.expire = Some(n),
+                _ => {}
+            }
+        }
+    }
+    info
 }
 
 fn extract_subscription_title(headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -1808,7 +1904,7 @@ mod tests {
         ] {
             let reply = async {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                socket.read(&mut [0; 2048]).await.unwrap();
+                assert!(socket.read(&mut [0; 2048]).await.unwrap() > 0);
                 let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 socket.write_all(response.as_bytes()).await.unwrap();
             };
@@ -1841,6 +1937,24 @@ mod tests {
         assert!(result.is_err());
         assert!(engine.operation_is_current(current));
         assert!(engine.active_session().await.is_some());
+    }
+
+    #[test]
+    fn incomplete_subscription_headers_never_imply_zero_usage_or_expiry() {
+        let mut h = HeaderMap::new();
+        assert_eq!(subscription_info(&h), SubscriptionInfo::default());
+        h.insert("profile-update-interval", HeaderValue::from_static("0"));
+        h.insert("subscription-userinfo", HeaderValue::from_static(
+            "upload=-1; download=invalid; total=0; expire=0; token=1234"));
+        assert_eq!(subscription_info(&h), SubscriptionInfo {
+            interval_hours: Some(0), ..Default::default()
+        });
+        h.insert("profile-update-interval", HeaderValue::from_static("9999999"));
+        h.insert("subscription-userinfo", HeaderValue::from_static(
+            "download=42; expire=1700000000000; upload=18446744073709551616"));
+        assert_eq!(subscription_info(&h), SubscriptionInfo {
+            download: Some(42), ..Default::default()
+        });
     }
 
     #[test]

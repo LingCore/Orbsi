@@ -8,6 +8,8 @@ description = "Orbsi proxy engine: Mihomo TUN lifecycle, subscription parser, an
 [dependencies]
 base64 = "0.22"
 dirs = "6"
+fancy-regex = "0.16.2"
+percent-encoding = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tempfile = "3"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

@@ -10,6 +10,7 @@ name = "orbsi"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 nsh-core = { version = "=0.8.1", default-features = false }
 nsh-base = { version = "=0.8.1", default-features = false }
 orbsi-core = { path = "../orbsi-core" }

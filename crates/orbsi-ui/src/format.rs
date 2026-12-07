@@ -58,6 +58,38 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Compact units for the optional second line of a saved subscription.
+fn quota_bytes(bytes: u64) -> String {
+    let mut scaled = bytes as f64;
+    let mut unit = "B";
+    for next in ["KB", "MB", "GB", "TB", "PB", "EB"] {
+        if scaled < 1024.0 { break; }
+        scaled /= 1024.0;
+        unit = next;
+    }
+    let amount = format!("{scaled:.1}");
+    format!("{} {unit}", amount.trim_end_matches(".0"))
+}
+
+pub fn subscription_quota(info: &orbsi_core::config::SubscriptionInfo) -> Option<String> {
+    let used = info.upload.zip(info.download).map(|(up, down)| up.saturating_add(down));
+    match (info.total.filter(|n| *n > 0), used) {
+        (Some(total), Some(used)) => Some(format!("剩余 {} / {}",
+            quota_bytes(total.saturating_sub(used)), quota_bytes(total))),
+        (Some(total), None) => Some(format!("总流量 {}", quota_bytes(total))),
+        (None, Some(used)) if used > 0 => Some(format!("已用 {}", quota_bytes(used))),
+        _ => None,
+    }
+}
+
+pub fn subscription_expiry(expires: Option<u64>, now: u64) -> Option<(String, bool)> {
+    let seconds = expires.filter(|n| (1..=253_402_300_799).contains(n))?;
+    let date = chrono::DateTime::from_timestamp(seconds as i64, 0)?.with_timezone(&chrono::Local);
+    let expired = seconds <= now;
+    let label = if expired { "已到期" } else { "到期" };
+    Some((format!("{} {label}", date.format("%Y-%m-%d")), expired))
+}
+
 /// Visual-width truncation calibrated for proportional `Microsoft YaHei UI` (in tenths of a
 /// lowercase ASCII width so wide uppercase letters like `W`/`M`/`S` never overflow narrow slots).
 /// `max_units` keeps the familiar half-CJK scale (e.g. `20` ≈ 10 CJK, ~15 uppercase, ~20 lowercase).
@@ -109,6 +141,30 @@ fn char_visual_tenths(ch: char) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_usage_and_expiry_do_not_fabricate_missing_data() {
+        let mut info = orbsi_core::config::SubscriptionInfo::default();
+        assert_eq!(subscription_quota(&info), None);
+        info.download = Some(512);
+        assert_eq!(subscription_quota(&info), None);
+        info.total = Some(2048);
+        assert_eq!(subscription_quota(&info).as_deref(), Some("总流量 2 KB"));
+        info.upload = Some(0);
+        assert_eq!(subscription_quota(&info).as_deref(), Some("剩余 1.5 KB / 2 KB"));
+        info.upload = Some(u64::MAX);
+        assert_eq!(subscription_quota(&info).as_deref(), Some("剩余 0 B / 2 KB"));
+        info.upload = Some(512);
+        info.total = None;
+        assert_eq!(subscription_quota(&info).as_deref(), Some("已用 1 KB"));
+        for expiry in [None, Some(0), Some(u64::MAX)] {
+            assert_eq!(subscription_expiry(expiry, 1), None);
+        }
+        let when = 1_800_000_000;
+        assert!(!subscription_expiry(Some(when), when - 1).unwrap().1);
+        let (label, expired) = subscription_expiry(Some(when), when).unwrap();
+        assert!(expired && label.ends_with(" 已到期"));
+    }
 
     #[test]
     fn delay_labels_keep_untested_failed_and_timed_out_distinct() {

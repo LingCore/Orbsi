@@ -28,7 +28,7 @@
 
 ## 下载与更新
 
-[下载 Orbsi v0.2.1](https://github.com/LingCore/Orbsi/releases/tag/v0.2.1) · [查看更新记录](CHANGELOG.md)
+[下载 Orbsi v0.2.2](https://github.com/LingCore/Orbsi/releases/tag/v0.2.2) · [查看更新记录](CHANGELOG.md)
 
 | 平台 | 版本 | 安装说明 |
 | --- | --- | --- |
@@ -47,7 +47,7 @@
 - **内置全局分流规则（开箱即用 · 支持外部编辑）**：用户只需导入订阅节点即可生效；首次启动会在数据目录自动生成 `global-rules.yaml`（基于 MetaCubeX `.mrs` 规则集），内置国内直连、海外代理、去广告及 Claude / OpenAI 等 AI 服务防风控与防 QUIC 漏 IP 规则，高级用户可用任意外部编辑器修改并支持设置内一键恢复默认。
 - **原生 Windows 界面**：节点列表按可见区域创建行，网速变化独立刷新，输入框支持系统输入法。界面可跟随显示器 DPI 和 Windows 文本缩放。
 - **昼夜双主题与悬浮网速条**：内置「瓷白 · 浅色」与「赤曜 · 暗色」双主题、交互式 3D 地球连接开关以及双形态悬浮网速条（紧凑单行 / 仪表卡，滚轮切换，自动回收工作集内存）。
-- **全格式订阅导入与测速管理**：支持远程 URL 订阅、本地 `.yaml` / `.yml` 与常见节点 URI（VLESS REALITY / WS / gRPC、VMess、Trojan、Hysteria2、TUIC v5、Shadowsocks）；支持一键测速、延迟色阶标示、按延迟排序与快速筛选。
+- **订阅导入与测速管理**：支持远程 URL 订阅、本地 `.yaml` / `.yml` 与常见节点 URI（VLESS REALITY / WS / gRPC、VMess、Trojan、Hysteria2、TUIC v5、AnyTLS、Shadowsocks）；支持一键测速、延迟色阶标示、按延迟排序与快速筛选。
 
 ## 目录结构
 
@@ -94,7 +94,29 @@ Orbsi is proud to be part of the [LINUX DO community](https://linux.do).
 - **矢量图标 [Phosphor Icons](https://phosphoricons.com/)**：[MIT License](assets/icons/phosphor/LICENSE)。
 - **分流规则集 [meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)**（GPL-3.0）。随应用提供 [14 个原始 MRS 文件的离线快照](https://github.com/MetaCubeX/meta-rules-dat/tree/c553b50afc57bf5f5acac6d4ac5005bd01d8f506/geo)，只改变打包方式。Mihomo 优先使用有效缓存，缓存缺失或损坏时从快照加载，仍会定期在线更新。
 
+## 订阅更新与节点导入
+
+- Orbsi 运行时，已保存的远程订阅按服务商返回的 `Profile-Update-Interval` 自动更新，单位为小时。未提供有效间隔时默认每 24 小时一次，明确设为 0 时仅手动更新。更新失败会保留上次可用的配置，自动更新会在 15 分钟后重试。
+- 更新备用订阅不会切换当前配置。服务商通过 `Subscription-Userinfo` 提供流量或到期信息时，订阅卡片会显示相应数据。剩余流量扣除上传量和下载量，到期日期使用本地时间。
+- 可直接粘贴 `anytls://` 节点链接，也支持订阅返回的明文或 Base64 编码节点列表。
+
+## 节点集合（proxy-providers）
+
+可从原有订阅链接或本地 YAML 导入节点集合，也可与顶层 `proxies` 混用。导入后，节点会合并到列表，重名时自动编号，可直接搜索、测速和切换。
+
+| 类型 | 节点来源 | 更新方式 |
+| --- | --- | --- |
+| `http` | HTTP 或 HTTPS 地址，支持请求头、节点 YAML、节点 URI 列表和 Base64 | 当前配置按各来源的 `interval` 秒数刷新，未指定时每 24 小时更新，设为 0 时关闭定时刷新 |
+| `file` | Windows、macOS 使用主配置所在目录内的相对路径，可含子目录 | 默认每 60 秒重读。Android 请同时选择主配置及引用的文件，按文件名匹配并保存副本，变更后重新导入 |
+| `inline` | 配置内的 `payload` 节点列表 | 随主配置更新 |
+
+支持策略组的 `use`、`include-all-providers`、`include-all`，以及常用的 `filter`、`exclude-filter`、`exclude-type`、名称前后缀和正则重命名。订阅和缓存有可能包含访问凭据，请妥善保管数据目录。
+
+从订阅地址导入时，节点集合不能引用本机文件。单个来源下载失败时，优先保留它的可用节点。首次导入也可用 `payload` 作为备用。更新后的节点会先由内核校验，未通过时保留原配置。测速沿用 Orbsi 的手动测速流程。暂不执行来源中的 `override-expr` 脚本，也不会把指定了其他下载代理的请求改为直连。
+
 ## 分流与验证
+
+全局模式在启动和重载时直接使用所选节点。订阅中的额外监听端口和控制接口不会随配置启用。
 
 在规则模式下，内置规则命中 `PROXY` 时，若所选节点不支持 UDP，该 UDP 请求会被拦截，避免转为直连。明确标为 `DIRECT` 的局域网和国内流量仍可直连。未改动的旧版默认模板会自动升级，自定义文件会保留。关闭内置分流后，订阅自带规则由订阅方维护。
 

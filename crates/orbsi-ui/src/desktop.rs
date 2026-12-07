@@ -102,6 +102,15 @@ pub fn Orbsi() -> impl IntoElement {
             }
         }
     });
+    // One timer for all ordinary subscriptions and the active profile's providers.
+    let due = ui.observe(OrbsiApp::next_refresh);
+    let refresh_ui = ui.clone();
+    effect(move || {
+        if let Some(task) = due.get() {
+            let delay = task.at.saturating_sub(orbsi_core::config::now_epoch_secs());
+            set_timeout(Duration::from_secs(delay), refresh_ui.action(Message::RefreshDue(task)));
+        }
+    });
     let updates = ui.observe(|a| a.settings.auto_check_updates);
     let check = ui.action(Message::CheckForUpdates(false));
     set_interval(Duration::from_secs(1800), move || {

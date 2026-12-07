@@ -2,7 +2,7 @@ use crate::{
     app::{APP_VERSION, ActivePane, Message, SITE_URL, UpdateStage},
     controls::{Style, layer, spacer},
     desktop::Ui,
-    format::{format_bytes, format_delay, truncate_visual},
+    format::{format_bytes, format_delay, subscription_expiry, subscription_quota, truncate_visual},
     globe::{ModeSliderCanvas, OrbsiLogoCanvas, ToggleSwitchCanvas},
     icons::PhosphorIcon as I,
     theme::OrbsiPalette,
@@ -669,30 +669,40 @@ pub fn subscriptions(s: Style) -> AnyElement {
                     p.text_muted,
                     false,
                 ));
-            col = col.child(
-                s.card()
-                    .flex_row()
-                    .items_center()
-                    .px(s.p(9.))
-                    .py(s.p(6.))
-                    .gap(s.p(6.))
-                    .bg(if selected {
-                        p.row_selected_bg
-                    } else {
-                        p.surface_card
-                    })
-                    .border_color(if selected { p.accent } else { p.border })
-                    .child(activate)
-                    .child(refresh)
-                    .child(chip(
-                        s,
-                        "删除",
-                        Some(I::TrashDuotone),
-                        Message::DeleteProfile(prof.id),
-                        false,
-                        true,
-                    )),
-            );
+            let actions = s.row(6.)
+                .child(activate)
+                .child(refresh)
+                .child(chip(
+                    s,
+                    "删除",
+                    Some(I::TrashDuotone),
+                    Message::DeleteProfile(prof.id),
+                    false,
+                    true,
+                ));
+            let mut card = s.card()
+                .px(s.p(9.))
+                .py(s.p(6.))
+                .gap(s.p(4.))
+                .bg(if selected { p.row_selected_bg } else { p.surface_card })
+                .border_color(if selected { p.accent } else { p.border })
+                .child(actions);
+            if let Some(info) = &prof.subscription {
+                let quota = subscription_quota(info);
+                let expiry = subscription_expiry(info.expire, orbsi_core::config::now_epoch_secs());
+                if quota.is_some() || expiry.is_some() {
+                    let mut details = s.row(6.).flex_wrap().justify_between().px(s.p(4.)).pb(s.p(2.));
+                    if let Some(quota) = quota {
+                        details = details.child(s.text(quota, 12., p.text_secondary, false));
+                    }
+                    if let Some((label, expired)) = expiry {
+                        let color = if expired { p.danger } else { p.text_secondary };
+                        details = details.child(s.text(label, 12., color, false));
+                    }
+                    card = card.child(details);
+                }
+            }
+            col = col.child(card);
         }
         col
     });
