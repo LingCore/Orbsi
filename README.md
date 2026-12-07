@@ -7,6 +7,10 @@
   <img src="assets/orbsi-256.png" width="112" alt="Orbsi Logo" />
 </p>
 
+<p align="center">
+  <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX%20DO-%E7%A4%BE%E5%8C%BA%20Community-1f1f1f" alt="LINUX DO 社区"></a>
+</p>
+
 ## 客户端预览
 
 <table>
@@ -75,6 +79,12 @@ cargo build --locked --release --workspace
 # 生成安装版与便携版（需提前放置校验版 core/mihomo.exe，安装包需 Inno Setup 6）
 .\scripts\package-release.ps1
 ```
+
+## LINUX DO
+
+Orbsi 积极参与并认可 [LINUX DO 社区](https://linux.do)。
+
+Orbsi is proud to be part of the [LINUX DO community](https://linux.do).
 
 ## 开源协议与致谢
 
