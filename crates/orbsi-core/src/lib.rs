@@ -12,6 +12,9 @@ pub mod win_net;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "android")]
-mod android;
+pub mod android;
 #[cfg(target_os = "android")]
-pub use android::{finish_activity, keep_tile_jni_symbols, refresh_tile_from_disk};
+pub use android::{
+    InstalledApp, finish_activity, keep_tile_jni_symbols, list_installed_apps,
+    refresh_tile_from_disk,
+};

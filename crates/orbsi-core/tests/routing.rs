@@ -76,7 +76,12 @@ fn associate(port: u16) -> (TcpStream, u16) {
 
 // A TCP-only node must still carry ordinary requests. Act as a local HTTP proxy
 // and check the CONNECT destination, then return a response over that same tunnel.
-async fn check_tcp(mixed: u16, upstream: &tokio::net::TcpListener) {
+async fn check_tcp(
+    mixed: u16,
+    upstream: &tokio::net::TcpListener,
+    http: &reqwest::Client,
+    control: &str,
+) {
     let mut client = tokio::net::TcpStream::connect(("127.0.0.1", mixed))
         .await
         .unwrap();
@@ -104,7 +109,30 @@ async fn check_tcp(mixed: u16, upstream: &tokio::net::TcpListener) {
         lines.next_line().await.unwrap().as_deref(),
         Some("verified")
     );
-    eprintln!("TCP CONNECT -> tcp-only, round trip OK");
+    // Verify live Mihomo /connections trace schema while tunnel is open.
+    let raw_conns = http
+        .get(format!("http://{control}/connections"))
+        .bearer_auth("test")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let traces = orbsi_core::mihomo::parse_connections_json(&raw_conns, 20).unwrap();
+    let hit = traces
+        .iter()
+        .find(|t| t.target == "api.openai.com:18443")
+        .unwrap_or_else(|| panic!("expected api.openai.com:18443 in live traces: {traces:?}"));
+    assert_eq!(hit.network, "TCP");
+    assert!(!hit.is_direct && !hit.is_reject, "unexpected route: {hit:?}");
+    assert!(!hit.rule.is_empty() && hit.rule != "—", "missing rule: {hit:?}");
+    eprintln!(
+        "TCP CONNECT -> {} ({} / {}), round trip + live /connections trace OK",
+        hit.outbound, hit.network, hit.rule
+    );
 }
 
 fn probe(relay: u16, log: &Path, host: &str, port: u16, expected: &str) -> UdpSocket {
@@ -275,7 +303,10 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     let (_association, relay) = associate(mixed);
-    tokio::time::timeout(Duration::from_secs(4), check_tcp(mixed, &upstream))
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        check_tcp(mixed, &upstream, &http, &control),
+    )
         .await
         .expect("TCP request did not traverse the selected node");
     let mut packet = [0; 2048];
@@ -493,7 +524,10 @@ proxy-groups:
             .unwrap();
         assert_eq!(global["now"], "remote");
         check_udp(relay, "chatgpt.com", 443, "REJECT");
-        tokio::time::timeout(Duration::from_secs(4), check_tcp(mixed, &upstream))
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            check_tcp(mixed, &upstream, &http, &control),
+        )
             .await
             .unwrap();
         tokio::time::timeout(

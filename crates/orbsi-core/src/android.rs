@@ -1,4 +1,4 @@
-use crate::config::{AppPaths, AppSettings};
+use crate::config::{AppPaths, AppProxyMode, AppSettings, normalize_package_list};
 use crate::mihomo::{
     ANDROID_STATE_CONNECTED, ANDROID_STATE_CONNECTING, ANDROID_STATE_DISCONNECTED,
     ANDROID_STATE_UNAVAILABLE, ProxyEngine,
@@ -150,20 +150,91 @@ pub fn native_library_dir() -> Result<PathBuf, String> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledApp {
+    pub package_name: String,
+    pub label: String,
+    pub is_system: bool,
+}
+
+pub fn parse_installed_apps_tsv(raw: &str) -> Vec<InstalledApp> {
+    let mut apps = Vec::new();
+    for line in raw.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(pkg) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(sys) = parts.next() else {
+            continue;
+        };
+        let label = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(pkg);
+        apps.push(InstalledApp {
+            package_name: pkg.to_string(),
+            label: label.to_string(),
+            is_system: sys == "1",
+        });
+    }
+    apps.sort_by(|a, b| {
+        a.is_system
+            .cmp(&b.is_system)
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+            .then_with(|| a.package_name.cmp(&b.package_name))
+    });
+    apps
+}
+
+pub fn list_installed_apps() -> Result<Vec<InstalledApp>, String> {
+    let raw = with_context(|env, ctx| {
+        let cls = load_class(env, ctx, "dev.lingcore.orbsi.OrbsiApps")?;
+        let text = env
+            .call_static_method(
+                cls,
+                "listInstalledApps",
+                "(Landroid/content/Context;)Ljava/lang/String;",
+                &[JValue::Object(ctx)],
+            )?
+            .l()?;
+        if text.is_null() {
+            return Ok(String::new());
+        }
+        Ok(String::from(env.get_string(&JString::from(text))?))
+    })?;
+    Ok(parse_installed_apps_tsv(&raw))
+}
+
 pub struct Lease {
     pub id: i32,
     pub fd: OwnedFd,
 }
 
 impl Lease {
-    pub fn acquire(ipv6: bool) -> Result<Self, String> {
+    pub fn acquire(
+        ipv6: bool,
+        app_mode: AppProxyMode,
+        app_packages: &[String],
+    ) -> Result<Self, String> {
+        let normalized = normalize_package_list(app_packages);
+        if app_mode == AppProxyMode::OnlySelected && normalized.is_empty() {
+            return Err("「仅代理所选」模式下请先至少选择一个应用".to_string());
+        }
+        let joined = normalized.join("\n");
         let value = with_context(|env, ctx| {
             let cls = bridge(env, ctx)?;
+            let pkg_str = env.new_string(&joined)?;
             env.call_static_method(
                 cls,
                 "acquire",
-                "(Landroid/content/Context;Z)J",
-                &[JValue::Object(ctx), JValue::Bool(ipv6.into())],
+                "(Landroid/content/Context;ZILjava/lang/String;)J",
+                &[
+                    JValue::Object(ctx),
+                    JValue::Bool(ipv6.into()),
+                    JValue::Int(app_mode.as_android_int() as jint),
+                    JValue::Object(&pkg_str),
+                ],
             )?
             .j()
         })?;

@@ -70,15 +70,52 @@ struct MihomoTrafficResp {
     down: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionTrace {
+    pub id: String,
+    pub target: String,
+    pub network: String,
+    pub rule: String,
+    pub outbound: String,
+    pub is_direct: bool,
+    pub is_reject: bool,
+    pub upload: u64,
+    pub download: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MihomoConnMetadata {
+    #[serde(default)]
+    network: String,
+    #[serde(default)]
+    host: String,
+    #[serde(rename = "destinationIP", default)]
+    destination_ip: String,
+    #[serde(rename = "destinationPort", default)]
+    destination_port: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct MihomoConnectionsResp {
     connections: Option<Vec<MihomoConnItem>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct MihomoConnItem {
     id: String,
     chains: Option<Vec<String>>,
+    #[serde(default)]
+    metadata: MihomoConnMetadata,
+    #[serde(default)]
+    rule: String,
+    #[serde(rename = "rulePayload", default)]
+    rule_payload: String,
+    #[serde(default)]
+    start: String,
+    #[serde(default)]
+    upload: u64,
+    #[serde(default)]
+    download: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -497,7 +534,11 @@ impl ProxyEngine {
             #[cfg(not(target_os = "macos"))]
             {
                 #[cfg(target_os = "android")]
-                let vpn = crate::android::Lease::acquire(settings.ipv6)?;
+                let vpn = crate::android::Lease::acquire(
+                    settings.ipv6,
+                    settings.android_app_proxy_mode,
+                    &settings.android_app_proxy_packages,
+                )?;
                 let (child, job) = spawn_mihomo_direct(&core.path, &launch_home_dir, &launch_cfg_path, &launch_log_path,
                     #[cfg(target_os = "android")] Some(&vpn.fd))?;
                 let mut guard = self.inner.lock().await;
@@ -1246,6 +1287,44 @@ impl ProxyEngine {
         }
     }
 
+    /// Fetches live active connections and rule hits from the running Mihomo controller.
+    pub async fn fetch_connections_snapshot(&self, limit: usize) -> Result<Vec<ConnectionTrace>, String> {
+        let session = self
+            .active_session()
+            .await
+            .ok_or_else(|| "当前未连接，暂无活动连接记录".to_string())?;
+        let url = format!("http://{}/connections", session.controller_addr);
+        let resp = self
+            .http
+            .get(url)
+            .bearer_auth(&session.controller_secret)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .map_err(|e| format!("读取连接列表失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("读取连接列表失败: HTTP {}", resp.status().as_u16()));
+        }
+        let body = resp
+            .json::<MihomoConnectionsResp>()
+            .await
+            .map_err(|e| format!("解析连接列表失败: {e}"))?;
+        Ok(parse_connection_traces(body.connections.unwrap_or_default(), limit))
+    }
+
+    /// Produces a strictly sanitized troubleshooting summary safe to paste into GitHub issues.
+    /// Never includes subscription URLs, node addresses, credentials, UUIDs or raw headers.
+    pub fn build_diagnostic_summary(
+        &self,
+        settings: &AppSettings,
+        active_node: Option<&NodeItem>,
+        core_version: Option<&str>,
+        connections: &[ConnectionTrace],
+    ) -> String {
+        let log_summary = format_mihomo_log_summary(&self.paths.runtime_log_path());
+        format_diagnostic_summary_inner(settings, active_node, core_version, connections, &log_summary)
+    }
+
     async fn helper_stop(&self, port: u16) -> Result<(), String> {
         let resp = self
             .http
@@ -1373,6 +1452,156 @@ fn spawn_persistent_traffic_reader(
         }
     });
     handle.abort_handle()
+}
+
+pub fn parse_connections_json(raw: &str, limit: usize) -> Result<Vec<ConnectionTrace>, String> {
+    let body: MihomoConnectionsResp =
+        serde_json::from_str(raw).map_err(|e| format!("解析连接列表失败: {e}"))?;
+    Ok(parse_connection_traces(body.connections.unwrap_or_default(), limit))
+}
+
+fn parse_connection_traces(mut items: Vec<MihomoConnItem>, limit: usize) -> Vec<ConnectionTrace> {
+    let cap = limit.max(1);
+    // Mihomo serializes `/connections` from an unordered map; sort newest first deterministically
+    // by RFC3339 `start` timestamp (falling back to input reverse order when `start` is absent).
+    let has_start = items.iter().any(|item| !item.start.is_empty());
+    if has_start {
+        items.sort_by(|a, b| b.start.cmp(&a.start).then_with(|| a.id.cmp(&b.id)));
+    } else {
+        items.reverse();
+    }
+    items
+        .into_iter()
+        .take(cap)
+        .map(|item| {
+            let host = item.metadata.host.trim();
+            let ip = item.metadata.destination_ip.trim();
+            let port = item.metadata.destination_port.trim();
+            let base = if !host.is_empty() {
+                host
+            } else if !ip.is_empty() {
+                ip
+            } else {
+                "未知目标"
+            };
+            let target = if !port.is_empty() && !base.ends_with(&format!(":{port}")) {
+                format!("{base}:{port}")
+            } else {
+                base.to_string()
+            };
+            let network = if item.metadata.network.trim().is_empty() {
+                "TCP".to_string()
+            } else {
+                item.metadata.network.trim().to_ascii_uppercase()
+            };
+            let rule = match (item.rule.trim(), item.rule_payload.trim()) {
+                ("", _) => "—".to_string(),
+                (r, "") => r.to_string(),
+                (r, p) => format!("{r} · {p}"),
+            };
+            let chains = item.chains.unwrap_or_default();
+            let outbound = chains
+                .first()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("—")
+                .to_string();
+            let is_direct = chains.iter().any(|c| c.eq_ignore_ascii_case("DIRECT"));
+            let is_reject = chains
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("REJECT") || c.eq_ignore_ascii_case("REJECT-DROP"));
+            ConnectionTrace {
+                id: item.id,
+                target,
+                network,
+                rule,
+                outbound,
+                is_direct,
+                is_reject,
+                upload: item.upload,
+                download: item.download,
+            }
+        })
+        .collect()
+}
+
+fn format_diagnostic_summary_inner(
+    settings: &AppSettings,
+    active_node: Option<&NodeItem>,
+    core_version: Option<&str>,
+    connections: &[ConnectionTrace],
+    log_summary: &str,
+) -> String {
+    let mut lines = vec![
+        format!(
+            "Orbsi v{} ({} / {})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+        format!("Core: {}", core_version.unwrap_or("未连接")),
+        format!(
+            "Mode: {} | BuiltinRules: {} | OverrideDNS: {} | IPv6: {}",
+            settings.mode.as_mihomo_str(),
+            if settings.use_global_rules { "on" } else { "off" },
+            if settings.override_dns { "on" } else { "off" },
+            if settings.ipv6 { "on" } else { "off" },
+        ),
+        format!(
+            "CustomDefaultUA: {}",
+            if settings.subscription_user_agent.is_some() {
+                "set"
+            } else {
+                "default"
+            }
+        ),
+    ];
+    if cfg!(target_os = "android") || settings.android_app_proxy_mode != crate::config::AppProxyMode::All {
+        lines.push(format!(
+            "AppProxy: {:?} ({} apps)",
+            settings.android_app_proxy_mode,
+            settings.android_app_proxy_packages.len()
+        ));
+    }
+    if let Some(node) = active_node {
+        lines.push(format!(
+            "ActiveNode: protocol={} region={} delay={}",
+            node.protocol,
+            node.region_code,
+            match (node.delay_ms, node.delay_error) {
+                (Some(ms), _) => format!("{ms}ms"),
+                (None, Some(err)) => err.label_zh().to_string(),
+                (None, None) => "untested".to_string(),
+            }
+        ));
+    }
+    let direct = connections.iter().filter(|c| c.is_direct).count();
+    let reject = connections.iter().filter(|c| c.is_reject).count();
+    let proxy = connections.len().saturating_sub(direct + reject);
+    lines.push(format!(
+        "Connections: total={} proxy={} direct={} reject={}",
+        connections.len(),
+        proxy,
+        direct,
+        reject
+    ));
+    for c in connections.iter().take(8) {
+        let route_kind = if c.is_reject {
+            "REJECT"
+        } else if c.is_direct {
+            "DIRECT"
+        } else {
+            "PROXY"
+        };
+        lines.push(format!(
+            "  - [{}] {} -> {} ({})",
+            c.network, c.target, c.rule, route_kind
+        ));
+    }
+    if !log_summary.trim().is_empty() {
+        lines.push(format!("LogTail: {}", log_summary.trim()));
+    }
+    lines.join("\n")
 }
 
 fn stale_ids(conns: Vec<MihomoConnItem>, previous: Option<&str>) -> Vec<String> {
@@ -1847,11 +2076,11 @@ mod tests {
     fn cleanup_only_touches_confirmed_unambiguous_old_connections() {
         let names = |names: &[&str]| Some(names.iter().map(|s| s.to_string()).collect());
         let list = || vec![
-            MihomoConnItem { id: "one".into(), chains: names(&["old", "PROXY"]) },
-            MihomoConnItem { id: "two".into(), chains: names(&["new", "GLOBAL"]) },
-            MihomoConnItem { id: "three".into(), chains: names(&["DIRECT", "old"]) },
-            MihomoConnItem { id: "four".into(), chains: None },
-            MihomoConnItem { id: "five".into(), chains: Some(vec![]) },
+            MihomoConnItem { id: "one".into(), chains: names(&["old", "PROXY"]), ..Default::default() },
+            MihomoConnItem { id: "two".into(), chains: names(&["new", "GLOBAL"]), ..Default::default() },
+            MihomoConnItem { id: "three".into(), chains: names(&["DIRECT", "old"]), ..Default::default() },
+            MihomoConnItem { id: "four".into(), chains: None, ..Default::default() },
+            MihomoConnItem { id: "five".into(), chains: Some(vec![]), ..Default::default() },
         ];
         assert_eq!(stale_ids(list(), Some("old")), vec!["one"]);
         assert_eq!(stale_ids(list(), None), vec!["one", "two"]);
@@ -2123,5 +2352,72 @@ mod tests {
         );
         let summary = summarize_mihomo_log_text(sample);
         assert_eq!(summary, "[warning] MMDB invalid, remove and download");
+    }
+
+    #[test]
+    fn connection_traces_and_diagnostic_summary_classify_routes_without_leaking_secrets() {
+        let json = r#"{
+            "connections": [
+                {
+                    "id": "c1",
+                    "metadata": { "network": "tcp", "host": "www.baidu.com", "destinationPort": "443" },
+                    "chains": ["DIRECT"],
+                    "rule": "RuleSet",
+                    "rulePayload": "cn",
+                    "upload": 120,
+                    "download": 450
+                },
+                {
+                    "id": "c2",
+                    "metadata": { "network": "udp", "destinationIP": "8.8.8.8", "destinationPort": "443" },
+                    "chains": ["REJECT"],
+                    "rule": "RuleSet",
+                    "rulePayload": "ads"
+                },
+                {
+                    "id": "c3",
+                    "metadata": { "network": "tcp", "host": "api.github.com", "destinationPort": "443" },
+                    "chains": ["HK-Secret-Node-01", "PROXY"],
+                    "rule": "RuleSet",
+                    "rulePayload": "proxy"
+                }
+            ]
+        }"#;
+        let parsed: MihomoConnectionsResp = serde_json::from_str(json).unwrap();
+        let traces = parse_connection_traces(parsed.connections.unwrap(), 10);
+        assert_eq!(traces.len(), 3);
+        // Newest first
+        assert_eq!(traces[0].target, "api.github.com:443");
+        assert_eq!(traces[0].outbound, "HK-Secret-Node-01");
+        assert!(!traces[0].is_direct && !traces[0].is_reject);
+        assert_eq!(traces[1].target, "8.8.8.8:443");
+        assert!(traces[1].is_reject);
+        assert_eq!(traces[2].target, "www.baidu.com:443");
+        assert!(traces[2].is_direct);
+
+        let mut settings = AppSettings::default();
+        settings.subscription_user_agent = Some("my-secret-ua".into());
+        let node = NodeItem {
+            name: "HK-Secret-Node-01".into(),
+            protocol: "VLESS".into(),
+            region_code: "HK".into(),
+            delay_ms: Some(128),
+            delay_error: None,
+        };
+        let sanitized_log = summarize_mihomo_log_text(
+            "level=error msg=\"fetch https://airport.example/sub?token=SECRET123 failed\"",
+        );
+        let report = format_diagnostic_summary_inner(
+            &settings,
+            Some(&node),
+            Some("Mihomo v1.19.34"),
+            &traces,
+            &sanitized_log,
+        );
+        assert!(report.contains("Connections: total=3 proxy=1 direct=1 reject=1"));
+        assert!(report.contains("api.github.com:443 -> RuleSet · proxy (PROXY)"));
+        assert!(!report.contains("SECRET123"));
+        assert!(!report.contains("HK-Secret-Node-01"));
+        assert!(!report.contains("my-secret-ua"));
     }
 }

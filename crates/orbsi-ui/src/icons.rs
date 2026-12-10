@@ -24,6 +24,8 @@ pub enum PhosphorIcon {
     SortAscendingDuotone,
     SortAscendingFill,
     MagnifyingGlassDuotone,
+    HeartDuotone,
+    ArrowSquareOutDuotone,
 
     // Import & profiles
     CloudArrowDownDuotone,
@@ -127,6 +129,12 @@ impl PhosphorIcon {
             }
             Self::MagnifyingGlassDuotone => {
                 include_str!("../../../assets/icons/phosphor/duotone/magnifying-glass-duotone.svg")
+            }
+            Self::HeartDuotone => {
+                include_str!("../../../assets/icons/phosphor/duotone/heart-duotone.svg")
+            }
+            Self::ArrowSquareOutDuotone => {
+                include_str!("../../../assets/icons/phosphor/duotone/arrow-square-out-duotone.svg")
             }
             Self::CloudArrowDownDuotone => {
                 include_str!("../../../assets/icons/phosphor/duotone/cloud-arrow-down-duotone.svg")

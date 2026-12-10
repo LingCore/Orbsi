@@ -1,5 +1,5 @@
 use crate::{
-    app::{APP_VERSION, ActivePane, Message, SITE_URL, UpdateStage},
+    app::{APP_VERSION, ActivePane, DiagFilter, Message, SITE_URL, UpdateStage},
     controls::{Style, layer, spacer},
     desktop::Ui,
     format::{format_bytes, format_delay, subscription_expiry, subscription_quota, truncate_visual},
@@ -13,6 +13,8 @@ use orbsi_core::{
     config::{AppSettings, ProfileSource, ProxyMode, ThemeMode},
     updater::DOWNLOADS_PAGE_URL,
 };
+#[cfg(target_os = "android")]
+use orbsi_core::config::AppProxyMode;
 
 #[cfg(windows)]
 use orbsi_core::win_net::{HelperServiceState, is_process_elevated};
@@ -31,6 +33,10 @@ fn heading(s: Style, icon: I, label: &str) -> View {
         .child(s.text(label, 14., s.pal.text_primary, true))
 }
 fn header(s: Style, title: &str) -> View {
+    sub_header(s, title, "返回节点", ActivePane::Nodes)
+}
+
+fn sub_header(s: Style, title: &str, back_label: &str, back_pane: ActivePane) -> View {
     let p = s.pal;
     view()
         .relative()
@@ -49,7 +55,7 @@ fn header(s: Style, title: &str) -> View {
                 .justify_center()
                 .child(
                     button()
-                        .accessibility_label("返回节点")
+                        .accessibility_label(back_label.to_owned())
                         .h(s.p(26.))
                         .px(s.p(6.))
                         .rounded(s.p(5.))
@@ -57,9 +63,9 @@ fn header(s: Style, title: &str) -> View {
                         .flex_row()
                         .gap(s.p(4.))
                         .hover(move |v| v.bg(p.surface_hover))
-                        .on_press(Ui::get().action(Message::Navigate(ActivePane::Nodes)))
+                        .on_press(Ui::get().action(Message::Navigate(back_pane)))
                         .child(s.image(I::ArrowLeftDuotone, 14., p.accent))
-                        .child(s.text("返回节点", 12., p.accent, true)),
+                        .child(s.text(back_label, 12., p.accent, true)),
                 ),
         )
 }
@@ -173,15 +179,22 @@ pub fn nodes(s: Style) -> AnyElement {
     let p = s.pal;
     let mode = ui.observe(|a| a.settings.mode);
     let subhead = ui.observe(|a| {
+        let fav_count = a
+            .nodes
+            .iter()
+            .filter(|n| a.settings.is_favorite_node(&n.name))
+            .count();
         (
             a.active_profile()
-                .map(|p| truncate_visual(&p.name, 16))
+                .map(|p| truncate_visual(&p.name, 14))
                 .unwrap_or_else(|| "未导入配置".into()),
             a.nodes.len(),
             a.delay_progress(),
             a.loading_initial,
             a.nodes.iter().any(|n| n.delay_ms.is_some()),
             a.sort_by_delay,
+            fav_count,
+            a.favorites_only,
         )
     });
     let modes = [ProxyMode::Rule, ProxyMode::Global, ProxyMode::Direct];
@@ -261,14 +274,14 @@ pub fn nodes(s: Style) -> AnyElement {
                 .text_color(p.text_muted),
         );
     let sub = dynamic(move || {
-        let (name, n, progress, loading, delays, sort) = subhead.get();
+        let (name, n, progress, loading, delays, sort, fav_count, fav_only) = subhead.get();
         let busy = progress.is_some();
         let title = match progress {
             Some((_, done)) => format!("测速中  {done}/{n}"),
             None if loading => "正在加载订阅…".into(),
             None => format!("{name} ({n})"),
         };
-        s.row(6.)
+        s.row(5.)
             .h(s.p(32.))
             .px(s.p(12.))
             .flex_none()
@@ -279,6 +292,16 @@ pub fn nodes(s: Style) -> AnyElement {
                     .flex_1()
                     .number_of_lines(1),
             )
+            .child((fav_count > 0 && !busy).then(|| {
+                chip(
+                    s,
+                    if fav_only { "仅收藏" } else { "收藏" },
+                    Some(I::HeartDuotone),
+                    Message::ToggleFavoritesOnly,
+                    fav_only,
+                    true,
+                )
+            }))
             .child(chip(
                 s,
                 if busy { "取消" } else { "测速" },
@@ -359,23 +382,37 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
     let query = ui.observe(|a| a.node_query.clone());
     let nodes = ui.observe(|a| a.nodes.clone());
     let sort = ui.observe(|a| a.sort_by_delay);
+    let favorites = ui.observe(|a| a.settings.favorite_nodes.clone());
+    let fav_only = ui.observe(|a| a.favorites_only);
     // Keep only indices for the filtered order; the model and the visible rows share one snapshot.
     let rows = computed(move || {
         let q = query.with(|text| text.trim().to_lowercase());
         let all = nodes.get();
+        let favs = favorites.get();
+        let only_fav = fav_only.get();
+        let is_fav = |name: &str| favs.iter().any(|f| f == name);
         let mut order: Vec<_> = (0..all.len())
             .filter(|&i| {
                 let n = &all[i];
+                if only_fav && !is_fav(&n.name) {
+                    return false;
+                }
                 q.is_empty()
                     || [&n.name, &n.region_code, &n.protocol]
                         .iter()
                         .any(|v| v.to_lowercase().contains(&q))
             })
             .collect();
-        if sort.get() {
+        let by_delay = sort.get();
+        if by_delay || !favs.is_empty() {
             order.sort_by_key(|&i| {
                 let n = &all[i];
-                (n.delay_ms.is_none(), n.delay_error.is_some(), n.delay_ms)
+                let pinned = is_fav(&n.name);
+                if by_delay {
+                    (!pinned, n.delay_ms.is_none(), n.delay_error.is_some(), n.delay_ms)
+                } else {
+                    (!pinned, false, false, None)
+                }
             });
         }
         (all, order)
@@ -437,15 +474,17 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                         .items_center()
                         .justify_center()
                         .child(s.text(geo, 11., fg, true));
+                    let is_fav = favorites.with(|favs| favs.iter().any(|f| f == &name));
+                    let fav_name = name.clone();
                     let content = s
                         .row(6.)
                         .flex_1()
                         .pl(s.p(9.))
-                        .pr(s.p(14.))
+                        .pr(s.p(4.))
                         .child(geo.mr(s.p(2.)))
                         .child(
                             s.text(
-                                truncate_visual(&name, 30),
+                                truncate_visual(&name, 26),
                                 12.5,
                                 if active {
                                     p.text_primary
@@ -465,21 +504,52 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                                 .bg(p.pill_bg)
                                 .child(s.text(n.protocol, 10.5, p.text_muted, false)),
                         )
-                        .child(view().w(s.p(44.)).items_end().child(s.text(
+                        .child(view().w(s.p(42.)).items_end().child(s.text(
                             delay,
                             12.,
                             delay_color(n.delay_ms, p),
                             n.delay_ms.is_some(),
                         )));
-                    button()
+                    let select_btn = button()
                         .selected(active)
                         .accessibility_label(name.clone())
-                        .when(truncate_visual(&name, 30) != name, |v| {
+                        .when(truncate_visual(&name, 26) != name, |v| {
                             v.tooltip(
                                 s.text(name.clone(), 12., p.text_primary, false)
                                     .bg(p.surface_card),
                             )
                         })
+                        .flex_1()
+                        .h_full()
+                        .flex_row()
+                        .items_center()
+                        .hover(move |v| v.bg(p.surface_hover))
+                        .on_press(Ui::get().action(Message::SelectNode(name)))
+                        .child(view().h_full().w(s.p(3.)).bg(if active {
+                            p.accent
+                        } else {
+                            p.window_bg
+                        }))
+                        .child(content);
+                    let fav_btn = button()
+                        .w(s.p(28.))
+                        .h_full()
+                        .mr(s.p(6.))
+                        .items_center()
+                        .justify_center()
+                        .accessibility_label(if is_fav { "取消收藏节点" } else { "收藏节点" })
+                        .hover(move |v| v.bg(p.surface_hover))
+                        .on_press(Ui::get().action(Message::ToggleFavoriteNode(fav_name)))
+                        .child(s.image(
+                            I::HeartDuotone,
+                            13.,
+                            if is_fav {
+                                p.danger
+                            } else {
+                                p.text_muted.opacity(0.45)
+                            },
+                        ));
+                    view()
                         .h(row_height)
                         .border_b(s.p(1.))
                         .border_b_color(p.border_subtle)
@@ -490,14 +560,8 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                         } else {
                             p.window_bg
                         })
-                        .hover(move |v| v.bg(p.surface_hover))
-                        .on_press(Ui::get().action(Message::SelectNode(name)))
-                        .child(view().h_full().w(s.p(3.)).bg(if active {
-                            p.accent
-                        } else {
-                            p.window_bg
-                        }))
-                        .child(content)
+                        .child(select_btn)
+                        .child(fav_btn)
                 })
             })
         },
@@ -581,6 +645,9 @@ pub fn subscriptions(s: Style) -> AnyElement {
     let global_ua = ui.observe(|a| a.settings.subscription_user_agent.clone());
     let busy = ui.observe(|a| a.importing_busy);
     let profiles = ui.observe(|a| (a.profiles.clone(), a.settings.active_profile_id.clone()));
+    let editing_id = ui.observe(|a| a.editing_profile_id.clone());
+    let edit_name = ui.observe(|a| a.edit_profile_name.clone());
+    let edit_ua = ui.observe(|a| a.edit_profile_ua.clone());
     let ua_section = view()
         .gap(s.p(5.))
         .child(dynamic(move || {
@@ -730,10 +797,12 @@ pub fn subscriptions(s: Style) -> AnyElement {
         ));
         for prof in items {
             let selected = active.as_ref() == Some(&prof.id);
-            let (kind, ua_badge, refresh) = match prof.source {
+            let is_editing = editing_id.get().as_deref() == Some(prof.id.as_str());
+            let is_url = matches!(prof.source, ProfileSource::Url { .. });
+            let (kind, custom_ua, refresh) = match prof.source {
                 ProfileSource::Url { user_agent, .. } => (
                     "订阅",
-                    user_agent.map(|ua| format!(" · UA: {}", truncate_visual(&ua, 16))),
+                    user_agent,
                     Some(chip(
                         s,
                         "更新",
@@ -745,12 +814,8 @@ pub fn subscriptions(s: Style) -> AnyElement {
                 ),
                 ProfileSource::LocalFile { .. } => ("本地", None, None),
             };
-            let name = truncate_visual(&prof.name, if refresh.is_some() { 17 } else { 22 });
-            let meta_line = format!(
-                "{kind} · {} 个节点{}",
-                prof.node_count,
-                ua_badge.as_deref().unwrap_or("")
-            );
+            let name = truncate_visual(&prof.name, if refresh.is_some() { 14 } else { 18 });
+            let meta_line = format!("{kind} · {} 个节点", prof.node_count);
             let activate = button()
                 .flex_1()
                 .py(s.p(2.))
@@ -764,9 +829,17 @@ pub fn subscriptions(s: Style) -> AnyElement {
                     s.text(meta_line, 12., p.text_muted, false)
                         .number_of_lines(1),
                 );
-            let actions = s.row(6.)
+            let actions = s.row(4.)
                 .child(activate)
                 .child(refresh)
+                .child(chip(
+                    s,
+                    if is_editing { "收起" } else { "编辑" },
+                    None,
+                    Message::StartEditProfile(prof.id.clone()),
+                    is_editing,
+                    !busy.get(),
+                ))
                 .child(chip(
                     s,
                     "删除",
@@ -778,10 +851,88 @@ pub fn subscriptions(s: Style) -> AnyElement {
             let mut card = s.card()
                 .px(s.p(9.))
                 .py(s.p(6.))
-                .gap(s.p(4.))
+                .gap(s.p(5.))
                 .bg(if selected { p.row_selected_bg } else { p.surface_card })
-                .border_color(if selected { p.accent } else { p.border })
+                .border_color(if selected || is_editing { p.accent } else { p.border })
                 .child(actions);
+            if is_editing {
+                let mut editor = view()
+                    .pt(s.p(5.))
+                    .gap(s.p(5.))
+                    .border_t(s.p(1.))
+                    .border_t_color(p.border_subtle)
+                    .child(s.text("订阅名称", 11.5, p.text_muted, false))
+                    .child(s.field(
+                        "输入自定义名称…",
+                        edit_name,
+                        Message::EditProfileNameChanged,
+                        Some(Message::SaveEditProfile),
+                    ));
+                if is_url {
+                    editor = editor
+                        .child(s.text("单条订阅 User-Agent（留空沿用全局默认）", 11.5, p.text_muted, false))
+                        .child(s.field(
+                            "留空使用全局默认 UA…",
+                            edit_ua,
+                            Message::EditProfileUaChanged,
+                            Some(Message::SaveEditProfile),
+                        ))
+                        .child(dynamic(move || {
+                            let cur = edit_ua.get();
+                            let cur_trimmed = cur.trim();
+                            let mut row = s.row(4.).flex_wrap();
+                            for (label, value) in UA_PRESETS {
+                                let preset_active = match value {
+                                    None => cur_trimmed.is_empty(),
+                                    Some(v) => cur_trimmed == v,
+                                };
+                                row = row.child(chip(
+                                    s,
+                                    label,
+                                    None,
+                                    Message::ApplyEditProfileUaPreset(value),
+                                    preset_active,
+                                    true,
+                                ));
+                            }
+                            row
+                        }));
+                }
+                editor = editor.child(
+                    s.row(6.)
+                        .child(spacer())
+                        .child(chip(
+                            s,
+                            "取消",
+                            None,
+                            Message::CancelEditProfile,
+                            false,
+                            true,
+                        ))
+                        .child(s.action(
+                            "保存更改",
+                            None,
+                            Message::SaveEditProfile,
+                            26.,
+                            12.,
+                            true,
+                            true,
+                        )),
+                );
+                card = card.child(editor);
+            }
+            if let Some(ua) = custom_ua {
+                card = card.child(
+                    s.row(4.)
+                        .px(s.p(4.))
+                        .child(s.text(
+                            format!("自定义 UA：{}", truncate_visual(&ua, 32)),
+                            11.5,
+                            p.text_muted,
+                            false,
+                        )),
+                );
+            }
             if let Some(info) = &prof.subscription {
                 let quota = subscription_quota(info);
                 let expiry = subscription_expiry(info.expire, orbsi_core::config::now_epoch_secs());
@@ -1159,6 +1310,70 @@ pub fn settings(s: Style) -> AnyElement {
             }
             row
         }));
+    #[cfg(target_os = "android")]
+    let app_proxy_summary = ui.observe(|a| {
+        a.settings
+            .android_app_proxy_mode
+            .summary_zh(a.settings.android_app_proxy_packages.len())
+    });
+    #[cfg(target_os = "android")]
+    let app_proxy_card = s
+        .card()
+        .px(s.p(9.))
+        .py(s.p(6.))
+        .flex_row()
+        .items_center()
+        .gap(s.p(6.))
+        .child(
+            view()
+                .flex_1()
+                .gap(s.p(2.))
+                .child(heading(s, I::FoldersDuotone, "分应用代理"))
+                .child(
+                    text(move || app_proxy_summary.get())
+                        .font_family(crate::controls::UI_FONT)
+                        .text_size(s.p(12.))
+                        .text_color(p.text_muted),
+                ),
+        )
+        .child(chip(
+            s,
+            "配置…",
+            None,
+            Message::Navigate(ActivePane::AppProxy),
+            false,
+            true,
+        ));
+    let diag_card = s
+        .card()
+        .px(s.p(9.))
+        .py(s.p(6.))
+        .gap(s.p(5.))
+        .child(setting_title(
+            s,
+            I::MagnifyingGlassDuotone,
+            "连接与排障诊断",
+            "查看实时分流命中规则，或一键复制脱敏诊断摘要",
+        ))
+        .child(
+            s.row(6.)
+                .child(chip(
+                    s,
+                    "查看连接命中",
+                    Some(I::ArrowSquareOutDuotone),
+                    Message::Navigate(ActivePane::Diagnostics),
+                    false,
+                    true,
+                ))
+                .child(chip(
+                    s,
+                    "复制脱敏诊断",
+                    None,
+                    Message::CopyDiagnosticSummary,
+                    false,
+                    true,
+                )),
+        );
     let body = view()
         .px(s.p(12.))
         .pt(s.p(8.))
@@ -1189,8 +1404,12 @@ pub fn settings(s: Style) -> AnyElement {
             (I::GlobeSimpleDuotone, I::GlobeSimpleFill),
             |a| a.ipv6,
             Message::ToggleIpv6,
-        ))
+        ));
+    #[cfg(target_os = "android")]
+    let body = body.child(app_proxy_card);
+    let body = body
         .child(ua_card)
+        .child(diag_card)
         .child(theme);
     #[cfg(not(target_os = "android"))]
     let body = body.child(zoom);
@@ -1299,6 +1518,14 @@ pub fn about(s: Style) -> AnyElement {
                         "免责声明",
                         Some(I::ShieldCheckDuotone),
                         Message::OpenDisclaimerPreview,
+                        false,
+                        true,
+                    ))
+                    .child(chip(
+                        s,
+                        "诊断",
+                        Some(I::MagnifyingGlassDuotone),
+                        Message::Navigate(ActivePane::Diagnostics),
                         false,
                         true,
                     ))
@@ -1530,5 +1757,490 @@ pub fn about(s: Style) -> AnyElement {
         .min_h(px(0.))
         .child(header(s, "关于 Orbsi"))
         .child(crate::controls::scroll_body(s, body))
+        .into_element()
+}
+
+pub fn diagnostics(s: Style) -> AnyElement {
+    let ui = Ui::get();
+    let p = s.pal;
+    let state = ui.observe(|a| {
+        (
+            a.diag_connections.clone(),
+            a.diag_loading,
+            a.diag_error.clone(),
+            a.diag_filter,
+            a.is_connected(),
+        )
+    });
+    let query = ui.observe(|a| a.diag_query.clone());
+    let rows = computed(move || {
+        let (all, _, _, filter, _) = state.get();
+        let q = query.with(|t| t.trim().to_lowercase());
+        let indices: Vec<usize> = (0..all.len())
+            .filter(|&i| {
+                let c = &all[i];
+                let pass_filter = match filter {
+                    DiagFilter::All => true,
+                    DiagFilter::Proxy => !c.is_direct && !c.is_reject,
+                    DiagFilter::Direct => c.is_direct,
+                    DiagFilter::Reject => c.is_reject,
+                };
+                if !pass_filter {
+                    return false;
+                }
+                q.is_empty()
+                    || c.target.to_lowercase().contains(&q)
+                    || c.rule.to_lowercase().contains(&q)
+                    || c.outbound.to_lowercase().contains(&q)
+            })
+            .collect();
+        (all, indices)
+    });
+
+    let toolbar = dynamic(move || {
+        let (all, loading, _, filter, connected) = state.get();
+        let direct = all.iter().filter(|c| c.is_direct).count();
+        let reject = all.iter().filter(|c| c.is_reject).count();
+        let proxy = all.len().saturating_sub(direct + reject);
+        let stats = if connected {
+            format!("活动连接 {} · 代理 {proxy} · 直连 {direct} · 拦截 {reject}", all.len())
+        } else {
+            "未连接 · 连接后自动展示实时规则命中".to_string()
+        };
+        let mut filter_row = s.row(4.).flex_wrap();
+        for f in [
+            DiagFilter::All,
+            DiagFilter::Proxy,
+            DiagFilter::Direct,
+            DiagFilter::Reject,
+        ] {
+            filter_row = filter_row.child(chip(
+                s,
+                f.label_zh(),
+                None,
+                Message::DiagFilterChanged(f),
+                filter == f,
+                true,
+            ));
+        }
+        view()
+            .px(s.p(12.))
+            .pt(s.p(8.))
+            .pb(s.p(6.))
+            .gap(s.p(6.))
+            .border_b(s.p(1.))
+            .border_b_color(p.border_subtle)
+            .child(banner(s, false))
+            .child(
+                s.row(6.)
+                    .child(s.text(stats, 11.5, p.text_secondary, true).flex_1().number_of_lines(1))
+                    .child(chip(
+                        s,
+                        if loading { "刷新中" } else { "刷新" },
+                        Some(I::ArrowsClockwiseDuotone),
+                        Message::RefreshDiagnostics,
+                        false,
+                        !loading,
+                    ))
+                    .child(chip(
+                        s,
+                        "复制诊断",
+                        None,
+                        Message::CopyDiagnosticSummary,
+                        true,
+                        true,
+                    )),
+            )
+            .child(filter_row)
+            .child(
+                s.row(6.)
+                    .child(s.image(I::MagnifyingGlassDuotone, 14., p.text_muted))
+                    .child(s.field(
+                        "筛选域名 / 规则 / 出口…",
+                        query,
+                        Message::DiagQueryChanged,
+                        None,
+                    ))
+                    .child(when(
+                        move || !query.get().is_empty(),
+                        move || {
+                            button()
+                                .w(s.p(24.))
+                                .accessibility_label("清除筛选")
+                                .on_press(Ui::get().action(Message::ClearDiagQuery))
+                                .child(s.image(I::XCircleFill, 14., p.text_muted))
+                        },
+                    )),
+            )
+    });
+
+    #[cfg(not(target_os = "android"))]
+    let row_height = px(s.p(52.).0.round());
+    #[cfg(target_os = "android")]
+    let row_height = s.p(52.);
+
+    let list = virtual_list(
+        move || rows.with(|(_, idx)| idx.len()),
+        move |at| {
+            let item = computed(move || {
+                rows.with(|(all, idx)| idx.get(at.index()).map(|&i| all[i].clone()))
+            });
+            dynamic(move || {
+                item.get().map(|c| {
+                    let (badge_fg, badge_bg) = if c.is_reject {
+                        (p.danger, p.danger_soft)
+                    } else if c.is_direct {
+                        (p.success, p.success_soft)
+                    } else {
+                        (p.accent, p.accent_soft)
+                    };
+                    let outbound_label = truncate_visual(&c.outbound, 12);
+                    let traffic = format!(
+                        "↓{} ↑{}",
+                        format_bytes(c.download),
+                        format_bytes(c.upload)
+                    );
+                    view()
+                        .h(row_height)
+                        .px(s.p(12.))
+                        .justify_center()
+                        .gap(s.p(3.))
+                        .border_b(s.p(1.))
+                        .border_b_color(p.border_subtle)
+                        .child(
+                            s.row(5.)
+                                .child(
+                                    s.text(truncate_visual(&c.target, 30), 12.5, p.text_primary, true)
+                                        .flex_1()
+                                        .number_of_lines(1),
+                                )
+                                .child(
+                                    view()
+                                        .px(s.p(4.))
+                                        .py(s.p(1.))
+                                        .rounded(s.p(4.))
+                                        .bg(p.pill_bg)
+                                        .child(s.text(c.network, 10., p.text_muted, false)),
+                                )
+                                .child(
+                                    view()
+                                        .px(s.p(5.))
+                                        .py(s.p(1.))
+                                        .rounded(s.p(4.))
+                                        .bg(badge_bg)
+                                        .child(s.text(outbound_label, 10.5, badge_fg, true)),
+                                ),
+                        )
+                        .child(
+                            s.row(6.)
+                                .child(
+                                    s.text(truncate_visual(&c.rule, 28), 11., p.text_muted, false)
+                                        .flex_1()
+                                        .number_of_lines(1),
+                                )
+                                .child(s.text(traffic, 11., p.text_muted, false)),
+                        )
+                })
+            })
+        },
+    )
+    .keys(move || {
+        rows.with(|(all, idx)| idx.iter().map(|&i| all[i].id.clone()).collect::<Vec<_>>())
+    })
+    .estimated_item_size(row_height)
+    .empty(dynamic(move || {
+        let (_, loading, err, _, connected) = state.get();
+        let msg = if let Some(err) = err {
+            err
+        } else if loading {
+            "正在读取活动连接…".to_string()
+        } else if !connected {
+            "连接 VPN 后可在此查看每条流量的规则命中情况".to_string()
+        } else {
+            "暂无匹配的活动连接（浏览网页后将自动刷新）".to_string()
+        };
+        s.text(msg, 12., p.text_muted, false).p(s.p(16.))
+    }))
+    .flex_1();
+
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .child(sub_header(s, "连接与排障诊断", "返回设置", ActivePane::Settings))
+        .child(toolbar)
+        .child(list)
+        .into_element()
+}
+
+#[cfg(target_os = "android")]
+pub fn app_proxy(s: Style) -> AnyElement {
+    let ui = Ui::get();
+    let p = s.pal;
+    let mode = ui.observe(|a| a.settings.android_app_proxy_mode);
+    let selected_pkgs = ui.observe(|a| a.settings.android_app_proxy_packages.clone());
+    let apps = ui.observe(|a| a.installed_apps.clone());
+    let loading = ui.observe(|a| a.installed_apps_loading);
+    let show_sys = ui.observe(|a| a.app_proxy_show_system);
+    let dirty = ui.observe(|a| a.app_proxy_dirty && a.is_connected());
+    let query = ui.observe(|a| a.app_proxy_query.clone());
+
+    let rows = computed(move || {
+        let all = apps.get();
+        let chosen = selected_pkgs.get();
+        let include_sys = show_sys.get();
+        let q = query.with(|t| t.trim().to_lowercase());
+        let is_selected = |pkg: &str| chosen.binary_search_by(|p| p.as_str().cmp(pkg)).is_ok()
+            || chosen.iter().any(|p| p == pkg);
+        let mut order: Vec<usize> = (0..all.len())
+            .filter(|&i| {
+                let app = &all[i];
+                let sel = is_selected(&app.package_name);
+                if !include_sys && app.is_system && !sel {
+                    return false;
+                }
+                q.is_empty()
+                    || app.label.to_lowercase().contains(&q)
+                    || app.package_name.to_lowercase().contains(&q)
+            })
+            .collect();
+        if q.is_empty() {
+            order.sort_by_key(|&i| (!is_selected(&all[i].package_name), all[i].is_system));
+        }
+        (all, order)
+    });
+
+    let mode_card = dynamic(move || {
+        let cur = mode.get();
+        let mut segs = s.row(3.).p(s.p(2.)).rounded(s.p(6.)).bg(p.seg_track);
+        for m in [
+            AppProxyMode::All,
+            AppProxyMode::BypassSelected,
+            AppProxyMode::OnlySelected,
+        ] {
+            let active = cur == m;
+            let ink = if active { p.seg_active_text } else { p.text_secondary };
+            segs = segs.child(
+                button()
+                    .flex_1()
+                    .h(s.p(28.))
+                    .rounded(s.p(4.))
+                    .items_center()
+                    .justify_center()
+                    .bg(if active { p.seg_active_bg } else { p.seg_track })
+                    .selected(active)
+                    .accessibility_label(m.label_zh())
+                    .on_press(Ui::get().action(Message::SetAppProxyMode(m)))
+                    .child(s.text(m.label_zh(), 12., ink, active)),
+            );
+        }
+        s.card()
+            .px(s.p(9.))
+            .py(s.p(7.))
+            .gap(s.p(5.))
+            .child(segs)
+            .child(s.text(cur.hint_zh(), 11.5, p.text_muted, false))
+    });
+
+    let reconnect_bar = when(
+        move || dirty.get(),
+        move || {
+            s.row(6.)
+                .px(s.p(9.))
+                .py(s.p(6.))
+                .rounded(s.p(6.))
+                .bg(p.accent_soft)
+                .child(
+                    s.text("分应用规则已修改，重连后生效", 12., p.accent, true)
+                        .flex_1()
+                        .number_of_lines(1),
+                )
+                .child(s.action(
+                    "立即重连",
+                    None,
+                    Message::ReconnectForAppProxy,
+                    24.,
+                    10.,
+                    true,
+                    true,
+                ))
+        },
+    );
+
+    let top = view()
+        .px(s.p(12.))
+        .pt(s.p(8.))
+        .pb(s.p(6.))
+        .gap(s.p(6.))
+        .child(banner(s, false))
+        .child(mode_card)
+        .child(reconnect_bar);
+
+    let selector = when(
+        move || mode.get() != AppProxyMode::All,
+        move || {
+            let row_height = s.p(50.);
+            let controls = dynamic(move || {
+                let count = selected_pkgs.with(|v| v.len());
+                let sys = show_sys.get();
+                let busy = loading.get();
+                view()
+                    .px(s.p(12.))
+                    .pb(s.p(6.))
+                    .gap(s.p(6.))
+                    .border_b(s.p(1.))
+                    .border_b_color(p.border_subtle)
+                    .child(
+                        s.row(6.)
+                            .child(s.image(I::MagnifyingGlassDuotone, 14., p.text_muted))
+                            .child(s.field(
+                                "筛选应用名称或包名…",
+                                query,
+                                Message::AppProxyQueryChanged,
+                                None,
+                            ))
+                            .child(when(
+                                move || !query.get().is_empty(),
+                                move || {
+                                    button()
+                                        .w(s.p(24.))
+                                        .accessibility_label("清除筛选")
+                                        .on_press(Ui::get().action(Message::ClearAppProxyQuery))
+                                        .child(s.image(I::XCircleFill, 14., p.text_muted))
+                                },
+                            )),
+                    )
+                    .child(
+                        s.row(5.)
+                            .child(s.text(format!("已选 {count} 个应用"), 11.5, p.text_secondary, true).flex_1())
+                            .child(chip(
+                                s,
+                                "系统应用",
+                                None,
+                                Message::ToggleAppProxyShowSystem,
+                                sys,
+                                true,
+                            ))
+                            .child((count > 0).then(|| {
+                                chip(
+                                    s,
+                                    "清空",
+                                    None,
+                                    Message::ClearAppProxyPackages,
+                                    false,
+                                    true,
+                                )
+                            }))
+                            .child(chip(
+                                s,
+                                if busy { "加载中" } else { "刷新" },
+                                Some(I::ArrowsClockwiseDuotone),
+                                Message::LoadInstalledApps,
+                                false,
+                                !busy,
+                            )),
+                    )
+            });
+
+            let list = virtual_list(
+                move || rows.with(|(_, order)| order.len()),
+                move |at| {
+                    let item = computed(move || {
+                        rows.with(|(all, order)| order.get(at.index()).map(|&i| all[i].clone()))
+                    });
+                    dynamic(move || {
+                        item.get().map(|app| {
+                            let checked = selected_pkgs
+                                .with(|chosen| chosen.iter().any(|p| p == &app.package_name));
+                            let pkg = app.package_name.clone();
+                            button()
+                                .h(row_height)
+                                .px(s.p(12.))
+                                .flex_row()
+                                .items_center()
+                                .gap(s.p(8.))
+                                .border_b(s.p(1.))
+                                .border_b_color(p.border_subtle)
+                                .bg(if checked { p.row_selected_bg } else { p.window_bg })
+                                .selected(checked)
+                                .accessibility_label(format!("{} {}", app.label, app.package_name))
+                                .on_press(Ui::get().action(Message::ToggleAppProxyPackage(pkg)))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .gap(s.p(2.))
+                                        .child(
+                                            s.row(5.)
+                                                .child(
+                                                    s.text(
+                                                        truncate_visual(&app.label, 24),
+                                                        13.,
+                                                        p.text_primary,
+                                                        checked,
+                                                    )
+                                                    .number_of_lines(1),
+                                                )
+                                                .child(app.is_system.then(|| {
+                                                    view()
+                                                        .px(s.p(4.))
+                                                        .py(s.p(1.))
+                                                        .rounded(s.p(4.))
+                                                        .bg(p.pill_bg)
+                                                        .child(s.text("系统", 10., p.text_muted, false))
+                                                })),
+                                        )
+                                        .child(
+                                            s.text(
+                                                truncate_visual(&app.package_name, 34),
+                                                11.,
+                                                p.text_muted,
+                                                false,
+                                            )
+                                            .number_of_lines(1),
+                                        ),
+                                )
+                                .child(if checked {
+                                    s.image(I::CheckCircleFill, 18., p.accent).into_element()
+                                } else {
+                                    view()
+                                        .w(s.p(16.))
+                                        .h(s.p(16.))
+                                        .rounded(s.p(8.))
+                                        .border(s.p(1.5))
+                                        .border_color(p.border)
+                                        .into_element()
+                                })
+                        })
+                    })
+                },
+            )
+            .keys(move || {
+                rows.with(|(all, order)| {
+                    order
+                        .iter()
+                        .map(|&i| all[i].package_name.clone())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .estimated_item_size(row_height)
+            .empty(dynamic(move || {
+                let msg = if loading.get() {
+                    "正在扫描已安装应用…"
+                } else {
+                    "没有匹配的应用（可尝试开启「系统应用」）"
+                };
+                s.text(msg, 12., p.text_muted, false).p(s.p(16.))
+            }))
+            .flex_1();
+
+            view().flex_1().min_h(px(0.)).child(controls).child(list)
+        },
+    );
+
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .child(sub_header(s, "分应用代理", "返回设置", ActivePane::Settings))
+        .child(top)
+        .child(selector)
         .into_element()
 }

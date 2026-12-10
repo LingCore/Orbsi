@@ -1,12 +1,16 @@
 use crate::profile_work::{self, ImportInput, LoadedProfile, PreparedImport, Refresh, RefreshKind};
 use orbsi_core::config::{
     AppPaths, AppSettings, DelayError, DelayResult, NodeItem, ProfileMeta, ProfileSource, ProxyMode, ThemeMode,
-    effective_user_agent, normalize_user_agent, now_epoch_secs,
+    effective_user_agent, normalize_profile_name, normalize_user_agent, now_epoch_secs,
 };
+#[cfg(target_os = "android")]
+use orbsi_core::android::InstalledApp;
+#[cfg(target_os = "android")]
+use orbsi_core::config::{AppProxyMode, normalize_package_list};
 use orbsi_core::core_binary::locate_and_verify_core;
 #[cfg(windows)]
 use orbsi_core::core_binary::locate_helper_exe;
-use orbsi_core::mihomo::{FetchedSubscription, ProxyEngine, TrafficSample};
+use orbsi_core::mihomo::{ConnectionTrace, FetchedSubscription, ProxyEngine, TrafficSample};
 use orbsi_core::parser::{
     is_info_placeholder_node, looks_like_proxy_uri_list,
 };
@@ -41,6 +45,9 @@ pub enum ActivePane {
     Import,
     Settings,
     About,
+    Diagnostics,
+    #[cfg(target_os = "android")]
+    AppProxy,
 }
 
 impl ActivePane {
@@ -50,6 +57,29 @@ impl ActivePane {
             Self::Import => "订阅",
             Self::Settings => "设置",
             Self::About => "关于",
+            Self::Diagnostics => "诊断",
+            #[cfg(target_os = "android")]
+            Self::AppProxy => "分应用",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiagFilter {
+    #[default]
+    All,
+    Proxy,
+    Direct,
+    Reject,
+}
+
+impl DiagFilter {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Proxy => "代理",
+            Self::Direct => "直连",
+            Self::Reject => "拦截",
         }
     }
 }
@@ -125,6 +155,8 @@ pub enum Message {
     NodeSearchChanged(String),
     ClearNodeSearch,
     ToggleSortByDelay,
+    ToggleFavoriteNode(String),
+    ToggleFavoritesOnly,
     DismissBanner,
     UrlInputChanged(String),
     ToggleImportUa,
@@ -133,6 +165,36 @@ pub enum Message {
     DefaultUaChanged(String),
     SaveDefaultUa,
     ApplyDefaultUaPreset(Option<&'static str>),
+    StartEditProfile(String),
+    CancelEditProfile,
+    EditProfileNameChanged(String),
+    EditProfileUaChanged(String),
+    ApplyEditProfileUaPreset(Option<&'static str>),
+    SaveEditProfile,
+    RefreshDiagnostics,
+    DiagnosticsLoaded(u64, Result<Vec<ConnectionTrace>, String>),
+    DiagFilterChanged(DiagFilter),
+    DiagQueryChanged(String),
+    ClearDiagQuery,
+    CopyDiagnosticSummary,
+    #[cfg(target_os = "android")]
+    LoadInstalledApps,
+    #[cfg(target_os = "android")]
+    InstalledAppsLoaded(Result<Vec<InstalledApp>, String>),
+    #[cfg(target_os = "android")]
+    SetAppProxyMode(AppProxyMode),
+    #[cfg(target_os = "android")]
+    ToggleAppProxyPackage(String),
+    #[cfg(target_os = "android")]
+    ClearAppProxyPackages,
+    #[cfg(target_os = "android")]
+    AppProxyQueryChanged(String),
+    #[cfg(target_os = "android")]
+    ClearAppProxyQuery,
+    #[cfg(target_os = "android")]
+    ToggleAppProxyShowSystem,
+    #[cfg(target_os = "android")]
+    ReconnectForAppProxy,
     SubmitUrlImport,
     UrlImportDone {
         url: String,
@@ -306,8 +368,29 @@ pub struct OrbsiApp {
     pub(super) import_ua_open: bool,
     pub(super) import_ua_draft: String,
     pub(super) default_ua_draft: String,
+    pub(super) editing_profile_id: Option<String>,
+    pub(super) edit_profile_name: String,
+    pub(super) edit_profile_ua: String,
     pub(super) node_query: String,
     pub(super) sort_by_delay: bool,
+    pub(super) favorites_only: bool,
+    pub(super) diag_connections: Arc<Vec<ConnectionTrace>>,
+    pub(super) diag_loading: bool,
+    pub(super) diag_error: Option<String>,
+    pub(super) diag_filter: DiagFilter,
+    pub(super) diag_query: String,
+    diag_gen: u64,
+    diag_tick: u32,
+    #[cfg(target_os = "android")]
+    pub(super) installed_apps: Arc<Vec<InstalledApp>>,
+    #[cfg(target_os = "android")]
+    pub(super) installed_apps_loading: bool,
+    #[cfg(target_os = "android")]
+    pub(super) app_proxy_query: String,
+    #[cfg(target_os = "android")]
+    pub(super) app_proxy_show_system: bool,
+    #[cfg(target_os = "android")]
+    pub(super) app_proxy_dirty: bool,
     pub(super) speed_down_bps: u64,
     pub(super) speed_up_bps: u64,
     pub(super) total_down_bytes: u64,
@@ -395,8 +478,29 @@ impl OrbsiApp {
             import_ua_open: false,
             import_ua_draft: String::new(),
             default_ua_draft,
+            editing_profile_id: None,
+            edit_profile_name: String::new(),
+            edit_profile_ua: String::new(),
             node_query: String::new(),
             sort_by_delay: false,
+            favorites_only: false,
+            diag_connections: Arc::default(),
+            diag_loading: false,
+            diag_error: None,
+            diag_filter: DiagFilter::All,
+            diag_query: String::new(),
+            diag_gen: 0,
+            diag_tick: 0,
+            #[cfg(target_os = "android")]
+            installed_apps: Arc::default(),
+            #[cfg(target_os = "android")]
+            installed_apps_loading: false,
+            #[cfg(target_os = "android")]
+            app_proxy_query: String::new(),
+            #[cfg(target_os = "android")]
+            app_proxy_show_system: false,
+            #[cfg(target_os = "android")]
+            app_proxy_dirty: false,
             speed_down_bps: 0,
             speed_up_bps: 0,
             total_down_bytes: 0,
@@ -659,6 +763,13 @@ impl OrbsiApp {
                 if pane == ActivePane::Settings {
                     self.helper_state = query_helper_state();
                     self.system_proxy_warning = detect_system_proxy_warning();
+                }
+                if pane == ActivePane::Diagnostics {
+                    self.refresh_diagnostics();
+                }
+                #[cfg(target_os = "android")]
+                if pane == ActivePane::AppProxy && self.installed_apps.is_empty() && !self.installed_apps_loading {
+                    self.load_installed_apps();
                 }
             }
             Message::CoreLabelReady(label) => {
@@ -1080,6 +1191,21 @@ impl OrbsiApp {
             Message::ToggleSortByDelay => {
                 self.sort_by_delay = !self.sort_by_delay;
             }
+            Message::ToggleFavoriteNode(name) => {
+                self.settings.toggle_favorite_node(&name);
+                if self.favorites_only
+                    && !self
+                        .nodes
+                        .iter()
+                        .any(|n| self.settings.is_favorite_node(&n.name))
+                {
+                    self.favorites_only = false;
+                }
+                self.save_settings_quiet();
+            }
+            Message::ToggleFavoritesOnly => {
+                self.favorites_only = !self.favorites_only;
+            }
             Message::DismissBanner => {
                 self.banner_msg = None;
             }
@@ -1128,6 +1254,184 @@ impl OrbsiApp {
                         None => "已恢复内置默认订阅 UA".to_string(),
                     },
                 ));
+            }
+            Message::StartEditProfile(id) => {
+                if self.editing_profile_id.as_deref() == Some(id.as_str()) {
+                    self.editing_profile_id = None;
+                    return;
+                }
+                if let Some(prof) = self.profiles.iter().find(|p| p.id == id) {
+                    self.editing_profile_id = Some(id);
+                    self.edit_profile_name = prof.name.clone();
+                    self.edit_profile_ua = match &prof.source {
+                        ProfileSource::Url { user_agent, .. } => {
+                            user_agent.clone().unwrap_or_default()
+                        }
+                        ProfileSource::LocalFile { .. } => String::new(),
+                    };
+                }
+            }
+            Message::CancelEditProfile => {
+                self.editing_profile_id = None;
+            }
+            Message::EditProfileNameChanged(val) => {
+                self.edit_profile_name = val;
+            }
+            Message::EditProfileUaChanged(val) => {
+                self.edit_profile_ua = val;
+            }
+            Message::ApplyEditProfileUaPreset(preset) => {
+                self.edit_profile_ua = preset.unwrap_or("").to_string();
+            }
+            Message::SaveEditProfile => {
+                let Some(id) = self.editing_profile_id.clone() else {
+                    return;
+                };
+                let new_name = match normalize_profile_name(&self.edit_profile_name) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.banner_msg = Some((true, e));
+                        return;
+                    }
+                };
+                let Some(slot) = self.profiles.iter_mut().find(|p| p.id == id) else {
+                    self.editing_profile_id = None;
+                    return;
+                };
+                if let ProfileSource::Url { user_agent, .. } = &mut slot.source {
+                    match normalize_user_agent(Some(&self.edit_profile_ua)) {
+                        Ok(ua) => *user_agent = ua,
+                        Err(e) => {
+                            self.banner_msg = Some((true, e));
+                            return;
+                        }
+                    }
+                }
+                if slot.name != new_name {
+                    slot.name = new_name.clone();
+                    slot.custom_name = true;
+                }
+                if let Err(e) = self.paths.save_profiles_index(&self.profiles) {
+                    self.banner_msg = Some((true, e));
+                    return;
+                }
+                self.editing_profile_id = None;
+                self.banner_msg = Some((false, format!("已保存「{new_name}」的订阅设置")));
+            }
+            Message::RefreshDiagnostics => {
+                self.refresh_diagnostics();
+            }
+            Message::DiagnosticsLoaded(gen_id, result) => {
+                if gen_id != self.diag_gen {
+                    return;
+                }
+                self.diag_loading = false;
+                match result {
+                    Ok(items) => {
+                        self.diag_error = None;
+                        self.diag_connections = Arc::new(items);
+                    }
+                    Err(err) => {
+                        self.diag_connections = Arc::default();
+                        self.diag_error = Some(err);
+                    }
+                }
+            }
+            Message::DiagFilterChanged(filter) => {
+                self.diag_filter = filter;
+            }
+            Message::DiagQueryChanged(q) => {
+                self.diag_query = q;
+            }
+            Message::ClearDiagQuery => {
+                self.diag_query.clear();
+            }
+            Message::CopyDiagnosticSummary => {
+                let core_ver = match &self.conn {
+                    ConnState::Connected { core_version } => Some(core_version.as_str()),
+                    _ => self.core_version_label.as_deref(),
+                };
+                let summary = self.engine.build_diagnostic_summary(
+                    &self.settings,
+                    self.active_node(),
+                    core_ver,
+                    &self.diag_connections,
+                );
+                let _ = nsh_core::element::set_clipboard(summary);
+                self.banner_msg = Some((
+                    false,
+                    "已复制脱敏诊断摘要到剪贴板（不含订阅地址与节点凭据）".to_string(),
+                ));
+            }
+            #[cfg(target_os = "android")]
+            Message::LoadInstalledApps => {
+                self.load_installed_apps();
+            }
+            #[cfg(target_os = "android")]
+            Message::InstalledAppsLoaded(result) => {
+                self.installed_apps_loading = false;
+                match result {
+                    Ok(apps) => self.installed_apps = Arc::new(apps),
+                    Err(e) => self.banner_msg = Some((true, format!("读取已安装应用失败: {e}"))),
+                }
+            }
+            #[cfg(target_os = "android")]
+            Message::SetAppProxyMode(mode) => {
+                if self.settings.android_app_proxy_mode != mode {
+                    self.settings.android_app_proxy_mode = mode;
+                    self.save_settings_quiet();
+                    if self.is_connected() {
+                        self.app_proxy_dirty = true;
+                    }
+                }
+            }
+            #[cfg(target_os = "android")]
+            Message::ToggleAppProxyPackage(pkg) => {
+                if let Some(pos) = self
+                    .settings
+                    .android_app_proxy_packages
+                    .iter()
+                    .position(|p| p == &pkg)
+                {
+                    self.settings.android_app_proxy_packages.remove(pos);
+                } else {
+                    self.settings.android_app_proxy_packages.push(pkg);
+                    self.settings.android_app_proxy_packages =
+                        normalize_package_list(&self.settings.android_app_proxy_packages);
+                }
+                self.save_settings_quiet();
+                if self.is_connected() {
+                    self.app_proxy_dirty = true;
+                }
+            }
+            #[cfg(target_os = "android")]
+            Message::ClearAppProxyPackages => {
+                if !self.settings.android_app_proxy_packages.is_empty() {
+                    self.settings.android_app_proxy_packages.clear();
+                    self.save_settings_quiet();
+                    if self.is_connected() {
+                        self.app_proxy_dirty = true;
+                    }
+                }
+            }
+            #[cfg(target_os = "android")]
+            Message::AppProxyQueryChanged(q) => {
+                self.app_proxy_query = q;
+            }
+            #[cfg(target_os = "android")]
+            Message::ClearAppProxyQuery => {
+                self.app_proxy_query.clear();
+            }
+            #[cfg(target_os = "android")]
+            Message::ToggleAppProxyShowSystem => {
+                self.app_proxy_show_system = !self.app_proxy_show_system;
+            }
+            #[cfg(target_os = "android")]
+            Message::ReconnectForAppProxy => {
+                self.app_proxy_dirty = false;
+                if let Some(raw) = self.active_raw_yaml.clone() {
+                    self.start_connect(raw);
+                }
             }
             Message::SubmitUrlImport => {
                 if self.importing_busy {
@@ -1360,7 +1664,11 @@ impl OrbsiApp {
                         if let Some(existing) =
                             self.profiles.iter().find(|p| p.id == profile_id).cloned()
                         {
-                            let name = fetched.suggested_name.clone().unwrap_or(existing.name);
+                            let name = if existing.custom_name {
+                                existing.name
+                            } else {
+                                fetched.suggested_name.clone().unwrap_or(existing.name)
+                            };
                             return self.prepare_import(
                                 Some(existing.id),
                                 Some(name),
@@ -1377,6 +1685,9 @@ impl OrbsiApp {
             }
             Message::DeleteProfile(id) => match self.paths.remove_profile(&id) {
                 Ok(remaining) => {
+                    if self.editing_profile_id.as_deref() == Some(id.as_str()) {
+                        self.editing_profile_id = None;
+                    }
                     self.subscription_retry.remove(&id);
                     self.profiles = remaining;
                     if self.pending_profile.as_ref() == Some(&id) {
@@ -1821,6 +2132,12 @@ impl OrbsiApp {
                 if !self.is_connected() || self.traffic_pending {
                     return;
                 }
+                if self.pane == ActivePane::Diagnostics && !self.diag_loading {
+                    self.diag_tick = self.diag_tick.wrapping_add(1);
+                    if self.diag_tick % 2 == 0 {
+                        self.refresh_diagnostics();
+                    }
+                }
                 self.traffic_pending = true;
                 let generation = self.connect_gen;
                 let engine = self.engine.clone();
@@ -1921,6 +2238,10 @@ impl OrbsiApp {
     fn start_connect_internal(&mut self, raw_yaml: Arc<String>, allow_uac: bool) {
         self.settle_mode_preference();
         self.traffic_pending = false;
+        #[cfg(target_os = "android")]
+        {
+            self.app_proxy_dirty = false;
+        }
         self.new_connection_generation();
         let gen_id = self.connect_gen;
         self.system_proxy_warning = detect_system_proxy_warning();
@@ -1948,6 +2269,11 @@ impl OrbsiApp {
     fn start_disconnect(&mut self) {
         self.settle_mode_preference();
         self.traffic_pending = false;
+        #[cfg(target_os = "android")]
+        {
+            self.app_proxy_dirty = false;
+        }
+        self.diag_connections = Arc::default();
         self.new_connection_generation();
         self.conn = ConnState::Disconnected;
         if self.settings.last_connected {
@@ -2095,13 +2421,21 @@ impl OrbsiApp {
         if import.refresh && !self.profiles.iter().any(|p| p.id == id) { return; }
         if let Err(e) = import.staged.publish() { return self.import_error(e); }
         self.subscription_retry.remove(&id);
-        let title = import.meta.name.clone();
         let count = import.meta.node_count;
-        if let Some(slot) = self.profiles.iter_mut().find(|p| p.id == id) {
+        let title = if let Some(slot) = self.profiles.iter_mut().find(|p| p.id == id) {
+            let keep_custom = slot.custom_name;
+            let prev_name = slot.name.clone();
             *slot = import.meta;
+            if keep_custom {
+                slot.name = prev_name;
+                slot.custom_name = true;
+            }
+            slot.name.clone()
         } else {
+            let t = import.meta.name.clone();
             self.profiles.insert(0, import.meta);
-        }
+            t
+        };
         if let Err(e) = self.paths.save_profiles_index(&self.profiles) { return self.import_error(e); }
         let current = self.profile_epoch.load(Ordering::Relaxed) == epoch;
         let activating_same = self.pending_profile.as_ref() == Some(&id);
@@ -2147,6 +2481,39 @@ impl OrbsiApp {
         } else {
             Some(format!("当前节点测速{status}，可切换其他节点或重新测速"))
         }
+    }
+
+    fn refresh_diagnostics(&mut self) {
+        self.diag_gen = self.diag_gen.wrapping_add(1);
+        let gen_id = self.diag_gen;
+        if !self.is_connected() {
+            self.diag_loading = false;
+            self.diag_connections = Arc::default();
+            self.diag_error = Some("当前未连接，连接后即可查看实时分流命中".to_string());
+            return;
+        }
+        self.diag_loading = true;
+        let engine = self.engine.clone();
+        self.perform(
+            async move { engine.fetch_connections_snapshot(80).await },
+            move |res| Message::DiagnosticsLoaded(gen_id, res),
+        );
+    }
+
+    #[cfg(target_os = "android")]
+    fn load_installed_apps(&mut self) {
+        if self.installed_apps_loading {
+            return;
+        }
+        self.installed_apps_loading = true;
+        self.perform(
+            async move {
+                tokio::task::spawn_blocking(orbsi_core::android::list_installed_apps)
+                    .await
+                    .unwrap_or_else(|_| Err("读取应用列表任务未完成".to_string()))
+            },
+            Message::InstalledAppsLoaded,
+        );
     }
 }
 fn display_plan(pref: Option<u16>) -> crate::window_plan::DisplayPlan {

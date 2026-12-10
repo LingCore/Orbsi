@@ -129,6 +129,11 @@ fn pane_icon(p: ActivePane, selected: bool) -> I {
         (ActivePane::Settings, true) => I::SlidersHorizontalFill,
         (ActivePane::Settings, false) => I::SlidersHorizontalDuotone,
         (ActivePane::About, _) => I::InfoDuotone,
+        (ActivePane::Diagnostics, _) => I::MagnifyingGlassDuotone,
+        #[cfg(target_os = "android")]
+        (ActivePane::AppProxy, true) => I::FoldersFill,
+        #[cfg(target_os = "android")]
+        (ActivePane::AppProxy, false) => I::FoldersDuotone,
     }
 }
 fn bind(key: &str, msg: Message) {
@@ -274,7 +279,9 @@ fn settings_button(s: Style, c: Chrome, pane: Memo<ActivePane>) -> AnyElement {
     let ui = Ui::get();
     let p = s.pal;
     let pending = ui.observe(|a| a.has_unskipped_update());
-    let active = computed(move || pane.get() == ActivePane::Settings || c.tools.get());
+    let active = computed(move || {
+        matches!(pane.get(), ActivePane::Settings | ActivePane::Diagnostics) || c.tools.get()
+    });
     let icon = svg(move || {
         (if active.get() { I::GearSixFill } else { I::GearSixDuotone }).image_source()
     })
@@ -1424,6 +1431,9 @@ fn content_panes(
         .child(dynamic(move || match pane.get() {
             ActivePane::Import => Some(panes::subscriptions(s)),
             ActivePane::About => Some(panes::about(s)),
+            ActivePane::Diagnostics => Some(panes::diagnostics(s)),
+            #[cfg(target_os = "android")]
+            ActivePane::AppProxy => Some(panes::app_proxy(s)),
             ActivePane::Nodes | ActivePane::Settings => None,
         }))
 }
@@ -1464,6 +1474,12 @@ pub fn phone_screen() -> AnyElement {
             } else {
                 Message::TutorialPrev
             });
+            true
+        } else if matches!(
+            pane.get_untracked(),
+            ActivePane::Diagnostics | ActivePane::AppProxy
+        ) {
+            back.send(Message::Navigate(ActivePane::Settings));
             true
         } else if pane.get_untracked() != ActivePane::Nodes {
             back.send(Message::Navigate(ActivePane::Nodes));
@@ -1554,7 +1570,12 @@ pub fn phone_screen() -> AnyElement {
                     })
                     .collect::<Vec<_>>(),
             );
-        let in_settings = computed(move || pane.get() == ActivePane::Settings);
+        let in_settings = computed(move || {
+            matches!(
+                pane.get(),
+                ActivePane::Settings | ActivePane::Diagnostics | ActivePane::AppProxy
+            )
+        });
         let gear = s.icon_button_with_image(
             phone_nav_icon(s, 18., in_settings, |on| {
                 if on {

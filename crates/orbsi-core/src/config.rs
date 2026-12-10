@@ -93,6 +93,85 @@ pub fn effective_user_agent<'a>(
         .unwrap_or(DEFAULT_SUBSCRIPTION_USER_AGENT)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AppProxyMode {
+    #[default]
+    All,
+    BypassSelected,
+    OnlySelected,
+}
+
+impl AppProxyMode {
+    pub fn as_android_int(self) -> i32 {
+        match self {
+            Self::All => 0,
+            Self::BypassSelected => 1,
+            Self::OnlySelected => 2,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::All => "全部应用",
+            Self::BypassSelected => "绕过所选",
+            Self::OnlySelected => "仅代理所选",
+        }
+    }
+
+    pub fn hint_zh(self) -> &'static str {
+        match self {
+            Self::All => "设备上所有应用流量均由 VPN 接管",
+            Self::BypassSelected => "勾选的应用直连不走 VPN（适合银行、微信、局域网工具）",
+            Self::OnlySelected => "仅勾选的应用走 VPN，其余应用全部直连",
+        }
+    }
+
+    pub fn summary_zh(self, count: usize) -> String {
+        match self {
+            Self::All => "全部应用".to_string(),
+            Self::BypassSelected if count == 0 => "绕过所选（未选应用）".to_string(),
+            Self::BypassSelected => format!("已绕过 {count} 个应用"),
+            Self::OnlySelected if count == 0 => "仅代理所选（未选应用）".to_string(),
+            Self::OnlySelected => format!("仅代理 {count} 个应用"),
+        }
+    }
+}
+
+/// Normalizes a list of Android package names: trims whitespace, removes malformed or duplicate
+/// entries, and sorts deterministically so `settings.json` stays clean and diff-stable.
+pub fn normalize_package_list(packages: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = packages
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 200
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Validates and trims a user-edited profile name.
+pub fn normalize_profile_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("订阅名称不能为空".to_string());
+    }
+    if trimmed.chars().count() > 80 {
+        return Err("订阅名称不能超过 80 个字符".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("订阅名称不能包含换行或控制字符".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -140,10 +219,23 @@ pub struct AppSettings {
     /// Optional global default User-Agent for fetching subscription URLs and proxy-providers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_user_agent: Option<String>,
+    /// Starred/pinned node names (surfaced to top of node list across refreshes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favorite_nodes: Vec<String>,
+    /// Android per-app VPN split-tunneling mode.
+    #[serde(default)]
+    pub android_app_proxy_mode: AppProxyMode,
+    /// Android package names selected for BypassSelected / OnlySelected split tunneling.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub android_app_proxy_packages: Vec<String>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 impl Default for AppSettings {
@@ -164,6 +256,26 @@ impl Default for AppSettings {
             active_profile_id: None,
             selected_node: None,
             subscription_user_agent: None,
+            favorite_nodes: Vec::new(),
+            android_app_proxy_mode: AppProxyMode::All,
+            android_app_proxy_packages: Vec::new(),
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn is_favorite_node(&self, name: &str) -> bool {
+        self.favorite_nodes.iter().any(|n| n == name)
+    }
+
+    /// Toggles a node in `favorite_nodes`, returning `true` if now favorited.
+    pub fn toggle_favorite_node(&mut self, name: &str) -> bool {
+        if let Some(pos) = self.favorite_nodes.iter().position(|n| n == name) {
+            self.favorite_nodes.remove(pos);
+            false
+        } else {
+            self.favorite_nodes.push(name.to_string());
+            true
         }
     }
 }
@@ -189,6 +301,9 @@ pub struct ProfileMeta {
     pub updated_at_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription: Option<SubscriptionInfo>,
+    /// True when the user explicitly renamed this profile; refreshes must preserve `name`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub custom_name: bool,
 }
 
 /// Optional server metadata. Only numeric values are persisted, never raw response headers.
@@ -530,5 +645,35 @@ mod tests {
             }
         );
         assert!(!serde_json::to_string(&legacy).unwrap().contains("user_agent"));
+    }
+
+    #[test]
+    fn v024_settings_defaults_favorites_and_app_proxy_compat() {
+        let legacy: AppSettings = serde_json::from_str(r#"{"mode":"rule"}"#).unwrap();
+        assert_eq!(legacy.android_app_proxy_mode, AppProxyMode::All);
+        assert!(legacy.android_app_proxy_packages.is_empty());
+        assert!(legacy.favorite_nodes.is_empty());
+
+        let mut s = AppSettings::default();
+        assert!(s.toggle_favorite_node("HK-01"));
+        assert!(s.is_favorite_node("HK-01"));
+        assert!(!s.toggle_favorite_node("HK-01"));
+        assert!(!s.is_favorite_node("HK-01"));
+
+        let cleaned = normalize_package_list(&[
+            " com.tencent.mm ".into(),
+            "com.eg.android.AlipayGphone".into(),
+            "com.tencent.mm".into(),
+            "bad pkg name".into(),
+            "".into(),
+        ]);
+        assert_eq!(
+            cleaned,
+            vec!["com.eg.android.AlipayGphone", "com.tencent.mm"]
+        );
+
+        assert_eq!(normalize_profile_name("  主力机场  ").unwrap(), "主力机场");
+        assert!(normalize_profile_name("   ").is_err());
+        assert!(normalize_profile_name("a\nb").is_err());
     }
 }

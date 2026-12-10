@@ -20,13 +20,24 @@ public final class OrbsiVpn extends VpnService {
     private static Session current;
     private Session owned;
 
+    public static final int APP_MODE_ALL = 0;
+    public static final int APP_MODE_BYPASS = 1;
+    public static final int APP_MODE_ONLY = 2;
+
     private static final class Session {
         final int id;
         final boolean ipv6;
+        final int appMode;
+        final String[] appPackages;
         final CountDownLatch ready = new CountDownLatch(1);
         ParcelFileDescriptor tunnel;
         String error;
-        Session(int id, boolean ipv6) { this.id = id; this.ipv6 = ipv6; }
+        Session(int id, boolean ipv6, int appMode, String[] appPackages) {
+            this.id = id;
+            this.ipv6 = ipv6;
+            this.appMode = appMode;
+            this.appPackages = appPackages;
+        }
     }
 
     public static void finishActivity(Context ctx) {
@@ -34,11 +45,14 @@ public final class OrbsiVpn extends VpnService {
         for (android.app.ActivityManager.AppTask task : manager.getAppTasks()) task.finishAndRemoveTask();
     }
 
-    public static long acquire(Context context, boolean ipv6) throws Exception {
+    public static long acquire(Context context, boolean ipv6, int appMode, String packagesCsv) throws Exception {
+        String[] packages = (packagesCsv == null || packagesCsv.isEmpty())
+            ? new String[0]
+            : packagesCsv.split("\n");
         Session session;
         synchronized (OrbsiVpn.class) {
             if (current != null) throw new IOException("已有 VPN 连接正在启动");
-            session = current = new Session(++sequence, ipv6);
+            session = current = new Session(++sequence, ipv6, appMode, packages);
         }
         try {
             if (prepare(context) != null) {
@@ -106,12 +120,39 @@ public final class OrbsiVpn extends VpnService {
             owned = current;
             try {
                 Builder b = new Builder().setSession("Orbsi").setMtu(1500)
-                    .addAddress("198.18.0.1", 30).addRoute("0.0.0.0", 0).addDnsServer("198.18.0.2")
-                    .addDisallowedApplication(getPackageName());
+                    .addAddress("198.18.0.1", 30).addRoute("0.0.0.0", 0).addDnsServer("198.18.0.2");
+                String selfPkg = getPackageName();
+                if (owned.appMode == APP_MODE_ONLY) {
+                    int allowed = 0;
+                    for (String pkg : owned.appPackages) {
+                        if (pkg == null) continue;
+                        pkg = pkg.trim();
+                        if (pkg.isEmpty() || selfPkg.equals(pkg)) continue;
+                        try {
+                            b.addAllowedApplication(pkg);
+                            allowed++;
+                        } catch (Exception ignored) {}
+                    }
+                    if (allowed == 0) {
+                        throw new IOException("所选代理应用均未安装或列表为空，请检查分应用代理设置");
+                    }
+                } else {
+                    b.addDisallowedApplication(selfPkg);
+                    if (owned.appMode == APP_MODE_BYPASS) {
+                        for (String pkg : owned.appPackages) {
+                            if (pkg == null) continue;
+                            pkg = pkg.trim();
+                            if (pkg.isEmpty() || selfPkg.equals(pkg)) continue;
+                            try {
+                                b.addDisallowedApplication(pkg);
+                            } catch (Exception ignored) {}
+                        }
+                    }
+                }
                 if (owned.ipv6) b.addAddress("fdfe:dcba:9876::1", 126).addRoute("::", 0);
                 owned.tunnel = b.establish();
                 if (owned.tunnel == null) throw new IOException("系统收回了 VPN 授权");
-            } catch (Exception e) { owned.error = e.toString(); stopSelf(startId); }
+            } catch (Exception e) { owned.error = e.getMessage() != null ? e.getMessage() : e.toString(); stopSelf(startId); }
             finally { owned.ready.countDown(); }
         }
         return START_NOT_STICKY;
