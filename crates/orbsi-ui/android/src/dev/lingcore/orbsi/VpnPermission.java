@@ -20,7 +20,11 @@ public final class VpnPermission extends Activity {
     }
 
     private void finishRequest(boolean granted) {
-        OrbsiVpn.authorized(this, getIntent().getIntExtra("session", 0), granted);
+        if (getIntent().getBooleanExtra("from_tile", false)) {
+            OrbsiTileService.onVpnPermissionResult(this, granted);
+        } else {
+            OrbsiVpn.authorized(this, getIntent().getIntExtra("session", 0), granted);
+        }
         finish();
     }
 }

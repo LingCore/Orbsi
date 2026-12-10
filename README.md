@@ -28,7 +28,7 @@
 
 ## 下载与更新
 
-[下载 Orbsi v0.2.2](https://github.com/LingCore/Orbsi/releases/tag/v0.2.2) · [查看更新记录](CHANGELOG.md)
+[下载 Orbsi v0.2.3](https://github.com/LingCore/Orbsi/releases/tag/v0.2.3) · [查看更新记录](CHANGELOG.md)
 
 | 平台 | 版本 | 安装说明 |
 | --- | --- | --- |
@@ -47,7 +47,7 @@
 - **内置全局分流规则（开箱即用 · 支持外部编辑）**：用户只需导入订阅节点即可生效；首次启动会在数据目录自动生成 `global-rules.yaml`（基于 MetaCubeX `.mrs` 规则集），内置国内直连、海外代理、去广告及 Claude / OpenAI 等 AI 服务防风控与防 QUIC 漏 IP 规则，高级用户可用任意外部编辑器修改并支持设置内一键恢复默认。
 - **原生 Windows 界面**：节点列表按可见区域创建行，网速变化独立刷新，输入框支持系统输入法。界面可跟随显示器 DPI 和 Windows 文本缩放。
 - **昼夜双主题与悬浮网速条**：内置「瓷白 · 浅色」与「赤曜 · 暗色」双主题、交互式 3D 地球连接开关以及双形态悬浮网速条（紧凑单行 / 仪表卡，滚轮切换，自动回收工作集内存）。
-- **订阅导入与测速管理**：支持远程 URL 订阅、本地 `.yaml` / `.yml` 与常见节点 URI（VLESS REALITY / WS / gRPC、VMess、Trojan、Hysteria2、TUIC v5、AnyTLS、Shadowsocks）；支持一键测速、延迟色阶标示、按延迟排序与快速筛选。
+- **订阅导入与测速管理**：支持远程 URL 订阅、本地 `.yaml` / `.yml` 与常见节点 URI（VLESS REALITY / WS / gRPC、VMess、Trojan、Hysteria2、TUIC v5、AnyTLS、Shadowsocks）；支持全局与单订阅自定义 User-Agent、一键测速、延迟色阶标示、按延迟排序与快速筛选。
 
 ## 目录结构
 
@@ -97,6 +97,8 @@ Orbsi is proud to be part of the [LINUX DO community](https://linux.do).
 ## 订阅更新与节点导入
 
 - Orbsi 运行时，已保存的远程订阅按服务商返回的 `Profile-Update-Interval` 自动更新，单位为小时。未提供有效间隔时默认每 24 小时一次，明确设为 0 时仅手动更新。更新失败会保留上次可用的配置，自动更新会在 15 分钟后重试。
+- 支持在「偏好设置」中配置全局默认订阅 User-Agent，也支持在导入订阅链接时按单条订阅单独指定并记住 User-Agent（手动更新、定时更新与未显式指定请求头的节点集合均会自动沿用）。
+- Android 端支持系统下拉快捷设置磁贴（Quick Settings Tile），可直接在控制中心一键连接/断开并显示当前节点名称，长按磁贴可快速进入主界面。
 - 更新备用订阅不会切换当前配置。服务商通过 `Subscription-Userinfo` 提供流量或到期信息时，订阅卡片会显示相应数据。剩余流量扣除上传量和下载量，到期日期使用本地时间。
 - 可直接粘贴 `anytls://` 节点链接，也支持订阅返回的明文或 Base64 编码节点列表。
 

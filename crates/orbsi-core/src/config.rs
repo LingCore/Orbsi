@@ -65,6 +65,34 @@ impl MiniStyle {
     }
 }
 
+pub const DEFAULT_SUBSCRIPTION_USER_AGENT: &str =
+    concat!("clash-verge/v2.0.0 mihomo/1.19.34 Orbsi/", env!("CARGO_PKG_VERSION"));
+
+/// Validates and trims an optional custom HTTP User-Agent string.
+/// Empty/whitespace input normalizes to `None` (use built-in default).
+pub fn normalize_user_agent(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if s.len() > 256 || !s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        return Err("User-Agent 仅支持单行可见 ASCII 字符（不超过 256 字符）".to_string());
+    }
+    Ok(Some(s.to_string()))
+}
+
+/// Resolves the effective User-Agent in priority order:
+/// per-subscription custom UA -> global default UA -> built-in default UA.
+pub fn effective_user_agent<'a>(
+    per_profile: Option<&'a str>,
+    global_default: Option<&'a str>,
+) -> &'a str {
+    per_profile
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| global_default.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or(DEFAULT_SUBSCRIPTION_USER_AGENT)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -109,6 +137,9 @@ pub struct AppSettings {
     pub active_profile_id: Option<String>,
     #[serde(default)]
     pub selected_node: Option<String>,
+    /// Optional global default User-Agent for fetching subscription URLs and proxy-providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_user_agent: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -132,6 +163,7 @@ impl Default for AppSettings {
             auto_check_updates: true,
             active_profile_id: None,
             selected_node: None,
+            subscription_user_agent: None,
         }
     }
 }
@@ -139,7 +171,11 @@ impl Default for AppSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProfileSource {
-    Url { url: String },
+    Url {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_agent: Option<String>,
+    },
     LocalFile { original_path: String },
 }
 
@@ -459,5 +495,40 @@ mod tests {
         assert!(loaded.launch_on_startup);
         assert!(loaded.last_connected);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_user_agent_validation_and_legacy_source_compat() {
+        assert_eq!(normalize_user_agent(None).unwrap(), None);
+        assert_eq!(normalize_user_agent(Some("   ")).unwrap(), None);
+        assert_eq!(
+            normalize_user_agent(Some("  clash.meta  ")).unwrap().as_deref(),
+            Some("clash.meta")
+        );
+        assert!(normalize_user_agent(Some("bad\r\nheader")).is_err());
+        assert!(normalize_user_agent(Some("中文UA")).is_err());
+        assert!(normalize_user_agent(Some(&"a".repeat(257))).is_err());
+
+        assert_eq!(
+            effective_user_agent(Some("per-sub"), Some("global")),
+            "per-sub"
+        );
+        assert_eq!(effective_user_agent(None, Some("global")), "global");
+        assert_eq!(
+            effective_user_agent(None, None),
+            DEFAULT_SUBSCRIPTION_USER_AGENT
+        );
+
+        // Legacy profiles/index.json without `user_agent` must deserialize cleanly.
+        let legacy: ProfileSource =
+            serde_json::from_str(r#"{"kind":"url","url":"https://example.org/sub"}"#).unwrap();
+        assert_eq!(
+            legacy,
+            ProfileSource::Url {
+                url: "https://example.org/sub".into(),
+                user_agent: None,
+            }
+        );
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("user_agent"));
     }
 }

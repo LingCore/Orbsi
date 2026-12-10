@@ -1,6 +1,6 @@
 use orbsi_core::config::{
-    AppPaths, NodeItem, ProfileMeta, ProfileSource, StagedProfileYaml, new_profile_id,
-    now_epoch_secs,
+    AppPaths, NodeItem, ProfileMeta, ProfileSource, StagedProfileYaml, effective_user_agent,
+    new_profile_id, now_epoch_secs,
 };
 use orbsi_core::mihomo::{FetchedSubscription, ProxyEngine};
 use orbsi_core::parser::{is_info_placeholder_node, pick_default_node, subscription_nodes};
@@ -70,6 +70,7 @@ pub fn prepare(
     id: Option<String>,
     title: Option<String>,
     source: ProfileSource,
+    default_user_agent: Option<String>,
 ) -> Result<PreparedImport, String> {
     let old = id
         .as_deref()
@@ -108,12 +109,18 @@ pub fn prepare(
             (old.as_deref().ok_or("已保存的配置不存在")?, files)
         }
     };
-    let snapshot = tokio::runtime::Handle::current().block_on(providers::resolve(
+    let source_ua = match &source {
+        ProfileSource::Url { user_agent, .. } => user_agent.as_deref(),
+        ProfileSource::LocalFile { .. } => None,
+    };
+    let effective_ua = effective_user_agent(source_ua, default_user_agent.as_deref());
+    let snapshot = tokio::runtime::Handle::current().block_on(providers::resolve_with_ua(
         raw,
         old.as_deref().filter(|_| mode != ResolveMode::Providers),
         files,
         mode,
         now_epoch_secs(),
+        Some(effective_ua),
     ))?;
     let parsed = snapshot.parsed;
     let subscription = match input {
@@ -208,14 +215,16 @@ pub async fn refresh(
     meta: ProfileMeta,
     kind: RefreshKind,
     selected: Option<String>,
+    default_user_agent: Option<String>,
 ) -> Result<PreparedImport, String> {
     let paths = engine.paths().clone();
     let (input, title) = match kind {
         RefreshKind::Subscription => {
-            let ProfileSource::Url { url } = &meta.source else {
+            let ProfileSource::Url { url, user_agent } = &meta.source else {
                 return Err("订阅已变更".into());
             };
-            let fetched = engine.fetch_subscription_url(url).await?;
+            let ua = effective_user_agent(user_agent.as_deref(), default_user_agent.as_deref());
+            let fetched = engine.fetch_subscription_url_with_ua(url, Some(ua)).await?;
             let title = fetched.suggested_name.clone().unwrap_or(meta.name);
             (ImportInput::Scheduled(fetched), title)
         }
@@ -229,6 +238,7 @@ pub async fn refresh(
             Some(meta.id),
             Some(title),
             meta.source,
+            default_user_agent,
         )?;
         if kind == RefreshKind::Providers {
             // Child refreshes must not postpone the parent or erase its usage.
@@ -266,6 +276,7 @@ mod tests {
             primary_group: "G".into(),
             source: ProfileSource::Url {
                 url: format!("https://example.org/{id}"),
+                user_agent: None,
             },
             updated_at_secs: 10,
             subscription: Some(orbsi_core::config::SubscriptionInfo {
@@ -321,6 +332,7 @@ mod tests {
                 Some("fixture".into()),
                 None,
                 source.clone(),
+                None,
             )
         };
         assert!(prep("proxies: []").is_err());
@@ -357,6 +369,7 @@ mod tests {
             ProfileSource::LocalFile {
                 original_path: "input.yaml".into(),
             },
+            None,
         )
         .unwrap();
         assert_eq!(imported.meta.node_count, 2);

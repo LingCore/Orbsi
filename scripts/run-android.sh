@@ -27,7 +27,12 @@ fi
 "$JAVA_HOME/bin/javac" -encoding UTF-8 --release 8 -classpath "$platform" -d "$out/classes" "$ui"/android/src/dev/lingcore/orbsi/*.java
 "$JAVA_HOME/bin/jar" cf "$out/library/classes.jar" -C "$out/classes" .
 cp "$ui/android/AndroidManifest.xml" "$out/library/"
-(cd "$out/library" && zip -q -r "$out/orbsi-vpn.aar" AndroidManifest.xml classes.jar jni)
+rm -rf "$out/library/res"
+cp -R "$ui/android/res" "$out/library/res"
+cat > "$out/library/R.txt" <<'EOF'
+int drawable ic_orbsi_tile 0x0
+EOF
+(cd "$out/library" && zip -q -r "$out/orbsi-vpn.aar" AndroidManifest.xml classes.jar jni res R.txt)
 # Use the project-local Java fix only with the runtime it patches.
 if [[ "$(nsh --version)" == "nsh 0.8.1 "* ]]; then
     runtime=$(mktemp -d)

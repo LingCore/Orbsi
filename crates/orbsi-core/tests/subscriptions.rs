@@ -124,3 +124,97 @@ async fn remote_headers_and_mixed_base64_nodes_are_usable_by_mihomo() {
         assert!(check.status.success(), "{check:?}");
     }
 }
+
+#[tokio::test]
+async fn custom_user_agent_is_sent_for_subscriptions_and_providers() {
+    use orbsi_core::config::DEFAULT_SUBSCRIPTION_USER_AGENT;
+    use orbsi_core::providers::{LocalFiles, ResolveMode, resolve_with_ua};
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = ProxyEngine::new(AppPaths::from_root(dir.path().to_owned()).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    async fn read_ua_and_reply(listener: &tokio::net::TcpListener, body: &str) -> String {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let n = socket.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let ua = req
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("user-agent").then(|| v.trim().to_string())
+            })
+            .unwrap_or_default();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(reply.as_bytes()).await.unwrap();
+        ua
+    }
+
+    let sample_yaml = "proxies:\n  - {name: n1, type: socks5, server: 127.0.0.1, port: 1080}\n";
+    let url = format!("http://{addr}/sub");
+
+    // 1. Default UA
+    let (ua, fetched) = tokio::join!(
+        read_ua_and_reply(&listener, sample_yaml),
+        engine.fetch_subscription_url_with_ua(&url, None)
+    );
+    assert_eq!(ua, DEFAULT_SUBSCRIPTION_USER_AGENT);
+    assert!(fetched.is_ok());
+
+    // 2. Explicit custom UA
+    let (ua, fetched) = tokio::join!(
+        read_ua_and_reply(&listener, sample_yaml),
+        engine.fetch_subscription_url_with_ua(&url, Some("MyAirport/2.0"))
+    );
+    assert_eq!(ua, "MyAirport/2.0");
+    assert!(fetched.is_ok());
+
+    // 3. Invalid UA fails before touching the network
+    assert!(
+        engine
+            .fetch_subscription_url_with_ua(&url, Some("bad\r\nua"))
+            .await
+            .is_err()
+    );
+
+    // 4. Provider inherits custom UA when no header.User-Agent is specified
+    let provider_doc = format!(
+        "proxy-providers:\n  p1:\n    type: http\n    url: http://{addr}/p1\n"
+    );
+    let (ua, snap) = tokio::join!(
+        read_ua_and_reply(&listener, sample_yaml),
+        resolve_with_ua(
+            &provider_doc,
+            None,
+            LocalFiles::None,
+            ResolveMode::Import,
+            100,
+            Some("GlobalCustom/1.0"),
+        )
+    );
+    assert_eq!(ua, "GlobalCustom/1.0");
+    assert_eq!(snap.unwrap().parsed.nodes.len(), 1);
+
+    // 5. Provider's explicit header.User-Agent takes precedence over global UA
+    let provider_override = format!(
+        "proxy-providers:\n  p2:\n    type: http\n    url: http://{addr}/p2\n    header:\n      User-Agent:\n        - ProviderSpecific/9.9\n"
+    );
+    let (ua, snap) = tokio::join!(
+        read_ua_and_reply(&listener, sample_yaml),
+        resolve_with_ua(
+            &provider_override,
+            None,
+            LocalFiles::None,
+            ResolveMode::Import,
+            100,
+            Some("GlobalCustom/1.0"),
+        )
+    );
+    assert_eq!(ua, "ProviderSpecific/9.9");
+    assert_eq!(snap.unwrap().parsed.nodes.len(), 1);
+}

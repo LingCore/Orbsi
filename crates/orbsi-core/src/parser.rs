@@ -1949,10 +1949,13 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
             if let Some(sni) = query_get("sni") {
                 m.insert("sni".into(), sni.into());
             }
-            if let Some(cc) = query_get("congestion_control") {
+            if let Some(cc) = query_get("congestion_control")
+                .or_else(|| query_get("congestion-control"))
+                .or_else(|| query_get("congestion-controller"))
+            {
                 m.insert("congestion-controller".into(), cc.into());
             }
-            if let Some(urm) = query_get("udp_relay_mode") {
+            if let Some(urm) = query_get("udp_relay_mode").or_else(|| query_get("udp-relay-mode")) {
                 m.insert("udp-relay-mode".into(), urm.into());
             }
             if let Some(alpn) = query_get("alpn") {
@@ -1962,7 +1965,9 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
                 }
             }
             if query_get("allow_insecure")
+                .or_else(|| query_get("allowInsecure"))
                 .or_else(|| query_get("insecure"))
+                .or_else(|| query_get("skip-cert-verify"))
                 .is_some_and(|v| is_truthy_flag(&v))
             {
                 m.insert("skip-cert-verify".into(), Value::Bool(true));
@@ -2767,5 +2772,20 @@ rules:
             );
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn tuic_uri_accepts_hyphenated_and_underscored_query_params() {
+        let uri = "tuic://11111111-2222-3333-4444-555555555555:pw@1.2.3.4:443?sni=example.com&alpn=h3&congestion-control=bbr&udp-relay-mode=quic&allowInsecure=1#TUIC%20Hyphen";
+        let parsed = parse_subscription_content(uri).expect("parse hyphenated tuic uri");
+        assert_eq!(parsed.nodes.len(), 1);
+        assert_eq!(parsed.nodes[0].name, "TUIC Hyphen");
+        let doc: Value = serde_yaml_ng::from_str(&parsed.normalized_yaml).unwrap();
+        let node = &doc["proxies"][0];
+        assert_eq!(node["type"], "tuic");
+        assert_eq!(node["sni"], "example.com");
+        assert_eq!(node["congestion-controller"], "bbr");
+        assert_eq!(node["udp-relay-mode"], "quic");
+        assert_eq!(node["skip-cert-verify"], true);
     }
 }

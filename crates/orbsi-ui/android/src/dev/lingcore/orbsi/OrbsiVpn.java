@@ -97,7 +97,7 @@ public final class OrbsiVpn extends VpnService {
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "VPN 连接", NotificationManager.IMPORTANCE_LOW));
         Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
         Notification.Builder notice = new Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_lock_lock).setContentTitle("Orbsi").setContentText("VPN 服务运行中").setOngoing(true);
+            .setSmallIcon(OrbsiTileService.resolveIconRes(this)).setContentTitle("Orbsi").setContentText("VPN 服务运行中").setOngoing(true);
         if (launch != null) notice.setContentIntent(PendingIntent.getActivity(this, 0, launch, PendingIntent.FLAG_IMMUTABLE));
         startForeground(1, notice.build());
         synchronized (OrbsiVpn.class) {
@@ -120,11 +120,16 @@ public final class OrbsiVpn extends VpnService {
     @Override public void onRevoke() { shutdown(); super.onRevoke(); }
     @Override public void onDestroy() { shutdown(); super.onDestroy(); }
     private void shutdown() {
+        boolean revokedActive;
         synchronized (OrbsiVpn.class) {
+            revokedActive = owned != null && current == owned;
             if (owned != null) close(owned);
             if (current == owned) current = null;
             owned = null;
         }
         stopForeground(STOP_FOREGROUND_REMOVE);
+        if (revokedActive) {
+            OrbsiTileService.syncState(this, OrbsiTileService.STATE_DISCONNECTED, "");
+        }
     }
 }

@@ -2,7 +2,14 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED"/>
     <application>
-        <activity android:name="dev.lingcore.orbsi.VpnPermission" android:exported="false" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <activity android:name="dev.lingcore.orbsi.VpnPermission" android:exported="false" android:excludeFromRecents="true" android:noHistory="true" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <activity android:name="dev.lingcore.orbsi.TilePreferencesActivity" android:exported="true" android:excludeFromRecents="true" android:noHistory="true" android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES"/></intent-filter>
+        </activity>
+        <service android:name="dev.lingcore.orbsi.OrbsiTileService" android:label="Orbsi" android:icon="@drawable/ic_orbsi_tile" android:exported="true" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE"/></intent-filter>
+            <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="true"/>
+        </service>
         <service android:name="dev.lingcore.orbsi.OrbsiVpn" android:exported="false" android:permission="android.permission.BIND_VPN_SERVICE" android:foregroundServiceType="systemExempted">
             <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false"/>
             <intent-filter><action android:name="android.net.VpnService"/></intent-filter>

@@ -14,4 +14,4 @@ mod macos;
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "android")]
-pub use android::finish_activity;
+pub use android::{finish_activity, keep_tile_jni_symbols, refresh_tile_from_disk};

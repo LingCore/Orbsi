@@ -1397,7 +1397,7 @@ fn content_panes(
                 mounted.set(true);
             } else if mounted.get_untracked() {
                 #[cfg(target_os = "android")]
-                let editing = page == ActivePane::Nodes
+                let editing = matches!(page, ActivePane::Nodes | ActivePane::Settings)
                     && (focused.get_untracked() || untracked(keyboard_height).0 > 0.);
                 #[cfg(not(target_os = "android"))]
                 let editing = focused.get_untracked();

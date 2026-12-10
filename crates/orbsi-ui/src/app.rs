@@ -1,7 +1,7 @@
 use crate::profile_work::{self, ImportInput, LoadedProfile, PreparedImport, Refresh, RefreshKind};
 use orbsi_core::config::{
     AppPaths, AppSettings, DelayError, DelayResult, NodeItem, ProfileMeta, ProfileSource, ProxyMode, ThemeMode,
-    now_epoch_secs,
+    effective_user_agent, normalize_user_agent, now_epoch_secs,
 };
 use orbsi_core::core_binary::locate_and_verify_core;
 #[cfg(windows)]
@@ -96,6 +96,8 @@ pub enum Message {
     ToggleConnect,
     #[cfg(target_os = "android")]
     ExistingVpn(Option<String>),
+    #[cfg(target_os = "android")]
+    AndroidServiceState(orbsi_core::mihomo::AndroidVpnSnapshot),
     BootProfile(String, bool, Result<LoadedProfile, String>),
     BootAutoReconnectReady(bool),
     ConnectDone {
@@ -125,9 +127,16 @@ pub enum Message {
     ToggleSortByDelay,
     DismissBanner,
     UrlInputChanged(String),
+    ToggleImportUa,
+    ImportUaChanged(String),
+    ApplyImportUaPreset(Option<&'static str>),
+    DefaultUaChanged(String),
+    SaveDefaultUa,
+    ApplyDefaultUaPreset(Option<&'static str>),
     SubmitUrlImport,
     UrlImportDone {
         url: String,
+        user_agent: Option<String>,
         result: Result<FetchedSubscription, String>,
     },
     PickLocalYaml,
@@ -137,7 +146,7 @@ pub enum Message {
     #[cfg(target_os = "android")]
     PickedGlobalRules(PickedYaml),
     ActivateProfile(String),
-    RefreshUrlProfile(String, String),
+    RefreshUrlProfile(String),
     UrlRefreshDone {
         profile_id: String,
         result: Result<FetchedSubscription, String>,
@@ -294,6 +303,9 @@ pub struct OrbsiApp {
     pub(super) helper_busy: bool,
     pub(super) banner_msg: Option<(bool, String)>,
     pub(super) url_draft: String,
+    pub(super) import_ua_open: bool,
+    pub(super) import_ua_draft: String,
+    pub(super) default_ua_draft: String,
     pub(super) node_query: String,
     pub(super) sort_by_delay: bool,
     pub(super) speed_down_bps: u64,
@@ -352,6 +364,7 @@ impl OrbsiApp {
             startup_post_update_check(&paths, APP_VERSION).map(|n| (n.is_error, n.message));
         let update_state = UpdateState::load(&paths);
         let auto_updates = settings.auto_check_updates;
+        let default_ua_draft = settings.subscription_user_agent.clone().unwrap_or_default();
         let _ = paths.ensure_global_rules_file();
         let app = Self {
             tx,
@@ -379,6 +392,9 @@ impl OrbsiApp {
             helper_busy: false,
             banner_msg: startup_banner,
             url_draft: String::new(),
+            import_ua_open: false,
+            import_ua_draft: String::new(),
+            default_ua_draft,
             node_query: String::new(),
             sort_by_delay: false,
             speed_down_bps: 0,
@@ -426,6 +442,16 @@ impl OrbsiApp {
                 let session = service.active_session().await?;
                 service.is_core_alive().await.then_some(session.core_version)
             }, Message::ExistingVpn);
+            let mut rx = engine.subscribe_android_state();
+            let tx_state = app.tx.clone();
+            spawn(async move {
+                while rx.changed().await.is_ok() {
+                    let snap = rx.borrow().clone();
+                    if tx_state.send(Message::AndroidServiceState(snap)).is_err() {
+                        break;
+                    }
+                }
+            });
         }
         let reconnect = silent_autostart && app.settings.last_connected && initial.is_some();
         if let Some(id) = initial {
@@ -535,6 +561,16 @@ impl OrbsiApp {
 
     fn save_settings_quiet(&self) {
         let _ = self.paths.save_settings(&self.settings);
+        #[cfg(target_os = "android")]
+        {
+            let paths = self.paths.clone();
+            spawn(async move {
+                let _ = background(async move {
+                    orbsi_core::refresh_tile_from_disk(&paths);
+                })
+                .await;
+            });
+        }
     }
 
     fn switch_window(&mut self, mini: bool) {
@@ -742,6 +778,47 @@ impl OrbsiApp {
                 if self.connect_gen == 0 && let Some(core_version) = version {
                     self.core_version_label = Some(format!("Mihomo {core_version}"));
                     self.conn = ConnState::Connected { core_version };
+                }
+            }
+            #[cfg(target_os = "android")]
+            Message::AndroidServiceState(snap) => {
+                use orbsi_core::mihomo::{
+                    ANDROID_STATE_CONNECTED, ANDROID_STATE_CONNECTING, ANDROID_STATE_DISCONNECTED,
+                };
+                match snap.state {
+                    ANDROID_STATE_CONNECTED => {
+                        let ver = snap.core_version.unwrap_or_else(|| "v1.19.34".to_string());
+                        if !self.is_connected() {
+                            self.core_version_label = Some(format!("Mihomo {ver}"));
+                            self.conn = ConnState::Connected { core_version: ver };
+                            self.banner_msg = None;
+                            self.traffic_miss_count = 0;
+                        }
+                        if let Some(node) = snap.node_name
+                            && self.nodes.iter().any(|n| n.name == node)
+                            && self.settings.selected_node.as_deref() != Some(node.as_str())
+                        {
+                            self.settings.selected_node = Some(node);
+                            self.save_settings_quiet();
+                        }
+                    }
+                    ANDROID_STATE_CONNECTING => {
+                        if matches!(self.conn, ConnState::Disconnected | ConnState::Error(_)) {
+                            self.conn = ConnState::Connecting;
+                            self.banner_msg = None;
+                        }
+                    }
+                    ANDROID_STATE_DISCONNECTED => {
+                        if self.is_connected() || self.is_connecting() {
+                            self.conn = ConnState::Disconnected;
+                            self.speed_down_bps = 0;
+                            self.speed_up_bps = 0;
+                            for v in self.speed_history.iter_mut() {
+                                *v = 0;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             Message::ToggleConnect => {
@@ -1010,6 +1087,48 @@ impl OrbsiApp {
             Message::UrlInputChanged(val) => {
                 self.url_draft = val;
             }
+            Message::ToggleImportUa => {
+                self.import_ua_open = !self.import_ua_open;
+            }
+            Message::ImportUaChanged(val) => {
+                self.import_ua_draft = val;
+            }
+            Message::ApplyImportUaPreset(preset) => {
+                self.import_ua_draft = preset.unwrap_or("").to_string();
+            }
+            Message::DefaultUaChanged(val) => {
+                self.default_ua_draft = val;
+            }
+            Message::SaveDefaultUa => match normalize_user_agent(Some(&self.default_ua_draft)) {
+                Ok(ua) => {
+                    self.default_ua_draft = ua.clone().unwrap_or_default();
+                    self.settings.subscription_user_agent = ua.clone();
+                    self.save_settings_quiet();
+                    self.banner_msg = Some((
+                        false,
+                        match ua {
+                            Some(val) => format!("已保存默认订阅 UA：{val}"),
+                            None => "已恢复内置默认订阅 UA".to_string(),
+                        },
+                    ));
+                }
+                Err(e) => {
+                    self.banner_msg = Some((true, e));
+                }
+            },
+            Message::ApplyDefaultUaPreset(preset) => {
+                let ua = preset.map(str::to_string);
+                self.default_ua_draft = ua.clone().unwrap_or_default();
+                self.settings.subscription_user_agent = ua.clone();
+                self.save_settings_quiet();
+                self.banner_msg = Some((
+                    false,
+                    match ua {
+                        Some(val) => format!("已切换默认订阅 UA：{val}"),
+                        None => "已恢复内置默认订阅 UA".to_string(),
+                    },
+                ));
+            }
             Message::SubmitUrlImport => {
                 if self.importing_busy {
                     return;
@@ -1026,18 +1145,40 @@ impl OrbsiApp {
                         original_path: "剪贴板粘贴".to_owned(),
                     }, ImportInput::Text(raw_input));
                 }
+                let custom_ua = match normalize_user_agent(Some(&self.import_ua_draft)) {
+                    Ok(ua) => ua,
+                    Err(e) => {
+                        self.banner_msg = Some((true, e));
+                        return;
+                    }
+                };
+                let fetch_ua = effective_user_agent(
+                    custom_ua.as_deref(),
+                    self.settings.subscription_user_agent.as_deref(),
+                )
+                .to_string();
                 self.begin_import();
                 self.banner_msg = Some((false, "正在拉取并解析订阅配置…".to_string()));
                 let engine = self.engine.clone();
                 self.perform(
                     async move {
-                        let result = engine.fetch_subscription_url(&raw_input).await;
-                        (raw_input, result)
+                        let result = engine
+                            .fetch_subscription_url_with_ua(&raw_input, Some(&fetch_ua))
+                            .await;
+                        (raw_input, custom_ua, result)
                     },
-                    |(url, result)| Message::UrlImportDone { url, result },
+                    |(url, user_agent, result)| Message::UrlImportDone {
+                        url,
+                        user_agent,
+                        result,
+                    },
                 )
             }
-            Message::UrlImportDone { url, result } => {
+            Message::UrlImportDone {
+                url,
+                user_agent,
+                result,
+            } => {
                 match result {
                     Ok(fetched) => {
                         let name = fetched
@@ -1046,7 +1187,7 @@ impl OrbsiApp {
                         return self.prepare_import(
                             None,
                             Some(name),
-                            ProfileSource::Url { url },
+                            ProfileSource::Url { url, user_agent },
                             ImportInput::Remote(fetched),
                         );
                     }
@@ -1178,16 +1319,36 @@ impl OrbsiApp {
                 if let Some(mode) = self.queued_mode.take() { self.update(Message::SelectMode(mode)); }
                 if let Some(node) = self.node_switch.queued.take() { self.update(Message::SelectNode(node)); }
             }
-            Message::RefreshUrlProfile(profile_id, url) => {
+            Message::RefreshUrlProfile(profile_id) => {
                 if self.importing_busy {
                     return;
                 }
+                let Some((url, user_agent)) = self.profiles.iter().find_map(|p| {
+                    if p.id != profile_id {
+                        return None;
+                    }
+                    match &p.source {
+                        ProfileSource::Url { url, user_agent } => {
+                            Some((url.clone(), user_agent.clone()))
+                        }
+                        ProfileSource::LocalFile { .. } => None,
+                    }
+                }) else {
+                    return;
+                };
+                let fetch_ua = effective_user_agent(
+                    user_agent.as_deref(),
+                    self.settings.subscription_user_agent.as_deref(),
+                )
+                .to_string();
                 self.begin_import();
                 self.banner_msg = Some((false, "正在更新远程订阅…".to_string()));
                 let engine = self.engine.clone();
                 self.perform(
                     async move {
-                        let result = engine.fetch_subscription_url(&url).await;
+                        let result = engine
+                            .fetch_subscription_url_with_ua(&url, Some(&fetch_ua))
+                            .await;
                         (profile_id, result)
                     },
                     |(profile_id, result)| Message::UrlRefreshDone { profile_id, result },
@@ -1844,8 +2005,9 @@ impl OrbsiApp {
         let epoch = self.profile_epoch.load(Ordering::Relaxed);
         let engine = self.engine.clone();
         let selected = self.settings.selected_node.clone();
+        let default_ua = self.settings.subscription_user_agent.clone();
         self.refresh_in_flight = true;
-        self.perform(profile_work::refresh(engine, meta, task.kind, selected),
+        self.perform(profile_work::refresh(engine, meta, task.kind, selected, default_ua),
             move |r| Message::RefreshPrepared(epoch, task, r));
     }
 
@@ -1888,9 +2050,10 @@ impl OrbsiApp {
     fn prepare_import(&self, id: Option<String>, title: Option<String>, source: ProfileSource, input: ImportInput) {
         let paths = self.paths.clone();
         let selected = self.settings.selected_node.clone();
+        let default_ua = self.settings.subscription_user_agent.clone();
         let epoch = self.import_epoch;
         self.perform(async move {
-            tokio::task::spawn_blocking(move || profile_work::prepare(paths, input, selected, id, title, source))
+            tokio::task::spawn_blocking(move || profile_work::prepare(paths, input, selected, id, title, source, default_ua))
                 .await.map_err(|_| "订阅解析任务未完成".to_owned())?
         }, move |r| Message::ProfilePrepared(epoch, r));
     }
@@ -1958,6 +2121,8 @@ impl OrbsiApp {
         let reload = self.is_connected() || self.is_connecting();
         self.apply_profile(id, import.profile);
         self.url_draft.clear();
+        self.import_ua_draft.clear();
+        self.import_ua_open = false;
         self.banner_msg = Some((false, if import.unavailable > 0 {
             format!("已载入 {count} 个节点，{} 个来源暂不可用，已保留可用缓存", import.unavailable)
         } else if reload { format!("已更新「{title}」（{count} 个节点），正在重载连接…") }

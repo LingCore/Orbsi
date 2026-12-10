@@ -1,3 +1,25 @@
+# Orbsi v0.2.3 · 2026-12-10
+
+Orbsi 0.2.3 新增订阅自定义 User-Agent 与 Android 下拉通知栏快捷磁贴，同时优化节点测速冷握手超时容忍度与 TUIC 分享链接参数兼容。应用不附带节点或订阅服务。
+
+## 主要变化
+
+- 支持自定义订阅 User-Agent（[#4](https://github.com/LingCore/Orbsi/issues/4)）：可在导入远程订阅时为单条订阅单独指定并记住 UA，也可在「偏好设置」中配置全局默认 UA（提供常用预设与手填），手动刷新、后台定时更新及未自带请求头的 `proxy-providers` 均会自动沿用。
+- Android 新增系统下拉通知栏快捷磁贴（Quick Settings Tile，[#5](https://github.com/LingCore/Orbsi/issues/5)）：无需打开应用即可在控制中心一键连接或断开代理，Android 10+ 副标题实时显示当前节点名，长按磁贴可快速打开主界面，并同步替换常驻通知图标为 Orbsi 矢量图标。
+- 优化测速超时容忍度：批量测速与单节点复核超时分别调整为 `4500ms` / `5000ms`，减少 `unified-delay` 模式下 TUIC v5、Hysteria2、VLESS Reality 等跨境节点冷握手时的误超时。
+- 扩展 TUIC 分享链接（`tuic://`）解析兼容性，同时支持连字符与下划线参数写法（如 `udp-relay-mode` / `udp_relay_mode`、`congestion-control` / `congestion_control`、`allowInsecure`）。
+
+## 选择下载文件
+
+| 平台 | 文件 | 说明 |
+| --- | --- | --- |
+| Windows x64 | `Orbsi-0.2.3-x64-setup.exe` | 安装版，可覆盖安装旧版 |
+| Windows x64 | `Orbsi-0.2.3-x64-portable.zip` | 便携版，手动升级时保留原有 `data` 目录 |
+| Android ARM64 | `Orbsi-0.2.3-android-arm64-v8a.apk` | 可覆盖安装 0.2.2 正式版，调试版用户请先备份配置 |
+| macOS Apple Silicon | `Orbsi-0.2.3-macOS-arm64-preview.zip` | 预览版，仅本地签名，未经 Apple 公证，真实 TUN 接管尚未完成验收 |
+
+下载后可用 `SHA256SUMS.txt` 校验文件。请勿在公开反馈中粘贴订阅地址、节点凭据或完整日志。
+
 # Orbsi v0.2.2 · 2026-12-07
 
 Orbsi 0.2.2 新增节点集合导入、订阅自动更新和 AnyTLS 链接支持，并修复全局模式重载配置时可能短暂直连的问题。应用不附带节点或订阅服务。

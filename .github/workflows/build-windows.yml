@@ -1,0 +1,71 @@
+name: Build Windows Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.98.0
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download and verify Mihomo core
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content 'core/core-manifest.json' -Raw | ConvertFrom-Json
+          $url = "https://github.com/MetaCubeX/mihomo/releases/download/$($manifest.version)/$($manifest.asset_name)"
+          $zip = Join-Path $env:RUNNER_TEMP $manifest.asset_name
+          $extract = Join-Path $env:RUNNER_TEMP 'mihomo-extract'
+          Write-Host "Downloading $url ..."
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
+          Expand-Archive -Path $zip -DestinationPath $extract -Force
+          $exe = Get-ChildItem -Path $extract -Filter '*.exe' -Recurse | Select-Object -First 1
+          if (-not $exe) { throw 'mihomo exe not found inside archive' }
+          Copy-Item -LiteralPath $exe.FullName -Destination 'core/mihomo.exe' -Force
+          $actual = (Get-FileHash -LiteralPath 'core/mihomo.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $manifest.sha256.ToLowerInvariant()) {
+            throw "SHA-256 mismatch: expected $($manifest.sha256), got $actual"
+          }
+          Write-Host "Verified core/mihomo.exe ($actual)"
+
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Run Windows workspace tests
+        shell: pwsh
+        run: cargo test --locked --workspace
+
+      - name: Build and package Windows x64 distributions
+        shell: pwsh
+        run: .\scripts\package-release.ps1
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: orbsi-windows-x64
+          path: |
+            dist/Orbsi-*-x64-setup.exe
+            dist/Orbsi-*-x64-portable.zip
+          if-no-files-found: error
+          retention-days: 7

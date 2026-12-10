@@ -48,5 +48,7 @@ use nsh_core::prelude::{native_module, Registry};
 
 #[native_module("orbsi/native")]
 fn native(registry: &mut Registry) {
+    #[cfg(target_os = "android")]
+    orbsi_core::keep_tile_jni_symbols();
     registry.register::<desktop::Orbsi>();
 }

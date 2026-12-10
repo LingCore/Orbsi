@@ -2,6 +2,7 @@
 //! Only the private saved document holds source URLs, headers and refresh deadlines.
 //! Runtime configs contain ordinary proxies so selectors and /proxies/{name}/delay
 //! address the same node, even when several providers return the same display name.
+use crate::config::{DEFAULT_SUBSCRIPTION_USER_AGENT, normalize_user_agent};
 use crate::parser::{self, ParsedProfile};
 use fancy_regex::Regex;
 use futures_util::{StreamExt, stream};
@@ -194,6 +195,19 @@ pub async fn resolve(
     mode: ResolveMode,
     now: u64,
 ) -> Result<Snapshot, String> {
+    resolve_with_ua(raw, previous, files, mode, now, None).await
+}
+
+/// Same as [`resolve`], but uses an optional custom User-Agent for HTTP providers that do not
+/// declare their own `header.User-Agent`.
+pub async fn resolve_with_ua(
+    raw: &str,
+    previous: Option<&str>,
+    files: LocalFiles<'_>,
+    mode: ResolveMode,
+    now: u64,
+    user_agent: Option<&str>,
+) -> Result<Snapshot, String> {
     let due_only = mode == ResolveMode::Providers;
     let mut map = parser::subscription_mapping(raw)?;
     if !map.contains_key("proxy-providers") {
@@ -215,8 +229,10 @@ pub async fn resolve(
     if sources.len() > MAX_PROVIDERS {
         return Err("单个配置的节点来源过多".into());
     }
+    let ua = normalize_user_agent(user_agent)?
+        .unwrap_or_else(|| DEFAULT_SUBSCRIPTION_USER_AGENT.to_string());
     let client = reqwest::Client::builder()
-        .user_agent(concat!("mihomo/1.19.34 Orbsi/", env!("CARGO_PKG_VERSION")))
+        .user_agent(ua)
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {

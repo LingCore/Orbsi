@@ -564,12 +564,102 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
         ))
         .child(list)
 }
+const UA_PRESETS: [(&str, Option<&str>); 5] = [
+    ("默认", None),
+    ("Clash Meta", Some("clash.meta")),
+    ("Mihomo", Some("mihomo/1.19.34")),
+    ("v2rayN", Some("v2rayN/6.33")),
+    ("Shadowrocket", Some("Shadowrocket/2122")),
+];
+
 pub fn subscriptions(s: Style) -> AnyElement {
     let ui = Ui::get();
     let p = s.pal;
     let draft = ui.observe(|a| a.url_draft.clone());
+    let ua_open = ui.observe(|a| a.import_ua_open);
+    let ua_draft = ui.observe(|a| a.import_ua_draft.clone());
+    let global_ua = ui.observe(|a| a.settings.subscription_user_agent.clone());
     let busy = ui.observe(|a| a.importing_busy);
     let profiles = ui.observe(|a| (a.profiles.clone(), a.settings.active_profile_id.clone()));
+    let ua_section = view()
+        .gap(s.p(5.))
+        .child(dynamic(move || {
+            let open = ua_open.get();
+            let draft_val = ua_draft.get();
+            let trimmed = draft_val.trim();
+            let summary = if !trimmed.is_empty() {
+                format!("自定义 UA：{}", truncate_visual(trimmed, 24))
+            } else if let Some(def) = global_ua.get() {
+                format!("自定义 UA（当前沿用默认：{}）", truncate_visual(&def, 18))
+            } else {
+                "自定义 User-Agent（可选）".to_string()
+            };
+            let active = !trimmed.is_empty();
+            button()
+                .accessibility_label("自定义 User-Agent")
+                .h(s.p(22.))
+                .px(s.p(4.))
+                .rounded(s.p(4.))
+                .flex_row()
+                .items_center()
+                .gap(s.p(4.))
+                .hover(move |v| v.bg(p.surface_hover))
+                .on_press(Ui::get().action(Message::ToggleImportUa))
+                .child(s.image(
+                    I::SlidersHorizontalDuotone,
+                    12.,
+                    if active || open { p.accent } else { p.text_muted },
+                ))
+                .child(
+                    s.text(
+                        summary,
+                        11.5,
+                        if active { p.accent } else { p.text_muted },
+                        active,
+                    )
+                    .flex_1()
+                    .number_of_lines(1),
+                )
+                .child(s.text(
+                    if open { "收起" } else { "设置" },
+                    11.5,
+                    p.accent,
+                    false,
+                ))
+        }))
+        .child(when(
+            move || ua_open.get(),
+            move || {
+                view()
+                    .gap(s.p(5.))
+                    .child(s.field(
+                        "留空使用默认 UA，如 clash.meta / v2rayN…",
+                        ua_draft,
+                        Message::ImportUaChanged,
+                        Some(Message::SubmitUrlImport),
+                    ))
+                    .child(dynamic(move || {
+                        let cur = ua_draft.get();
+                        let cur_trimmed = cur.trim();
+                        let mut row = s.row(4.).flex_wrap();
+                        for (label, value) in UA_PRESETS {
+                            let active = match value {
+                                None => cur_trimmed.is_empty(),
+                                Some(v) => cur_trimmed == v,
+                            };
+                            row = row.child(chip(
+                                s,
+                                label,
+                                None,
+                                Message::ApplyImportUaPreset(value),
+                                active,
+                                !busy.get(),
+                            ));
+                        }
+                        row
+                    }))
+            },
+        ));
     let url = s
         .card()
         .px(s.p(9.))
@@ -595,7 +685,8 @@ pub fn subscriptions(s: Style) -> AnyElement {
                         !busy.get(),
                     )
                 })),
-        );
+        )
+        .child(ua_section);
     let local = s
         .card()
         .px(s.p(9.))
@@ -639,21 +730,27 @@ pub fn subscriptions(s: Style) -> AnyElement {
         ));
         for prof in items {
             let selected = active.as_ref() == Some(&prof.id);
-            let (kind, refresh) = match prof.source {
-                ProfileSource::Url { url } => (
+            let (kind, ua_badge, refresh) = match prof.source {
+                ProfileSource::Url { user_agent, .. } => (
                     "订阅",
+                    user_agent.map(|ua| format!(" · UA: {}", truncate_visual(&ua, 16))),
                     Some(chip(
                         s,
                         "更新",
                         Some(I::ArrowsClockwiseDuotone),
-                        Message::RefreshUrlProfile(prof.id.clone(), url),
+                        Message::RefreshUrlProfile(prof.id.clone()),
                         false,
                         !busy.get(),
                     )),
                 ),
-                ProfileSource::LocalFile { .. } => ("本地", None),
+                ProfileSource::LocalFile { .. } => ("本地", None, None),
             };
             let name = truncate_visual(&prof.name, if refresh.is_some() { 17 } else { 22 });
+            let meta_line = format!(
+                "{kind} · {} 个节点{}",
+                prof.node_count,
+                ua_badge.as_deref().unwrap_or("")
+            );
             let activate = button()
                 .flex_1()
                 .py(s.p(2.))
@@ -663,12 +760,10 @@ pub fn subscriptions(s: Style) -> AnyElement {
                 .accessibility_label(prof.name)
                 .on_press(Ui::get().action(Message::ActivateProfile(prof.id.clone())))
                 .child(s.text(name, 14., p.text_primary, true).number_of_lines(1))
-                .child(s.text(
-                    format!("{kind} · {} 个节点", prof.node_count),
-                    12.,
-                    p.text_muted,
-                    false,
-                ));
+                .child(
+                    s.text(meta_line, 12., p.text_muted, false)
+                        .number_of_lines(1),
+                );
             let actions = s.row(6.)
                 .child(activate)
                 .child(refresh)
@@ -815,6 +910,8 @@ pub fn settings(s: Style) -> AnyElement {
     let p = s.pal;
     let ui = Ui::get();
     let rules = ui.observe(|a| a.settings.use_global_rules);
+    let default_ua_draft = ui.observe(|a| a.default_ua_draft.clone());
+    let saved_default_ua = ui.observe(|a| a.settings.subscription_user_agent.clone());
     #[cfg(not(target_os = "android"))]
     let pref = ui.observe(|a| a.settings.ui_scale_percent);
     #[cfg(not(target_os = "android"))]
@@ -1012,6 +1109,56 @@ pub fn settings(s: Style) -> AnyElement {
                     )),
             )
     });
+    let ua_card = s
+        .card()
+        .px(s.p(9.))
+        .py(s.p(6.))
+        .gap(s.p(6.))
+        .child(setting_title(
+            s,
+            I::LinkSimpleDuotone,
+            "默认订阅 User-Agent",
+            "拉取订阅与节点集时默认携带 · 留空使用内置默认",
+        ))
+        .child(
+            s.row(6.)
+                .child(s.field(
+                    "默认：clash-verge / mihomo（可手填或点下方预设）",
+                    default_ua_draft,
+                    Message::DefaultUaChanged,
+                    Some(Message::SaveDefaultUa),
+                ))
+                .child(dynamic(move || {
+                    let cur = default_ua_draft.get();
+                    let saved = saved_default_ua.get().unwrap_or_default();
+                    let changed = cur.trim() != saved.as_str();
+                    s.action(
+                        "保存",
+                        None,
+                        Message::SaveDefaultUa,
+                        27.,
+                        12.,
+                        changed,
+                        changed,
+                    )
+                })),
+        )
+        .child(dynamic(move || {
+            let saved = saved_default_ua.get();
+            let mut row = s.row(4.).flex_wrap();
+            for (label, value) in UA_PRESETS {
+                let active = saved.as_deref() == value;
+                row = row.child(chip(
+                    s,
+                    label,
+                    None,
+                    Message::ApplyDefaultUaPreset(value),
+                    active,
+                    true,
+                ));
+            }
+            row
+        }));
     let body = view()
         .px(s.p(12.))
         .pt(s.p(8.))
@@ -1043,6 +1190,7 @@ pub fn settings(s: Style) -> AnyElement {
             |a| a.ipv6,
             Message::ToggleIpv6,
         ))
+        .child(ua_card)
         .child(theme);
     #[cfg(not(target_os = "android"))]
     let body = body.child(zoom);

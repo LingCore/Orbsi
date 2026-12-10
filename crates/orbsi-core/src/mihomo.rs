@@ -11,7 +11,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 
-use crate::config::{AppPaths, AppSettings, DelayError, DelayResult, NodeItem, ProxyMode, SubscriptionInfo};
+use crate::config::{
+    AppPaths, AppSettings, DEFAULT_SUBSCRIPTION_USER_AGENT, DelayError, DelayResult, NodeItem,
+    ProxyMode, SubscriptionInfo, normalize_user_agent,
+};
 use crate::core_binary::locate_and_verify_core;
 #[cfg(windows)]
 use crate::core_binary::locate_helper_exe;
@@ -99,6 +102,34 @@ struct MihomoTunStatus {
     enable: Option<bool>,
 }
 
+#[cfg(target_os = "android")]
+pub const ANDROID_STATE_DISCONNECTED: u8 = 0;
+#[cfg(target_os = "android")]
+pub const ANDROID_STATE_CONNECTING: u8 = 1;
+#[cfg(target_os = "android")]
+pub const ANDROID_STATE_CONNECTED: u8 = 2;
+#[cfg(target_os = "android")]
+pub const ANDROID_STATE_UNAVAILABLE: u8 = 3;
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AndroidVpnSnapshot {
+    pub state: u8,
+    pub core_version: Option<String>,
+    pub node_name: Option<String>,
+}
+
+#[cfg(target_os = "android")]
+impl Default for AndroidVpnSnapshot {
+    fn default() -> Self {
+        Self {
+            state: ANDROID_STATE_DISCONNECTED,
+            core_version: None,
+            node_name: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ProxyEngine {
     paths: AppPaths,
@@ -108,6 +139,8 @@ pub struct ProxyEngine {
     latest_operation: Arc<AtomicU64>,
     #[cfg(target_os = "android")]
     revoked_operation: Arc<AtomicU64>,
+    #[cfg(target_os = "android")]
+    android_state: Arc<tokio::sync::watch::Sender<AndroidVpnSnapshot>>,
 }
 
 struct TrafficStreamShared {
@@ -192,6 +225,8 @@ impl ProxyEngine {
             latest_operation: Arc::new(AtomicU64::new(0)),
             #[cfg(target_os = "android")]
             revoked_operation: Arc::new(AtomicU64::new(0)),
+            #[cfg(target_os = "android")]
+            android_state: Arc::new(tokio::sync::watch::channel(AndroidVpnSnapshot::default()).0),
             inner: Arc::new(Mutex::new(EngineInner {
                 session: None,
                 direct_child: None,
@@ -214,6 +249,32 @@ impl ProxyEngine {
         SERVICE.get_or_init(|| Self::new(paths)).clone()
     }
 
+    #[cfg(target_os = "android")]
+    pub fn subscribe_android_state(&self) -> tokio::sync::watch::Receiver<AndroidVpnSnapshot> {
+        self.android_state.subscribe()
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn android_snapshot(&self) -> AndroidVpnSnapshot {
+        self.android_state.borrow().clone()
+    }
+
+    #[cfg(target_os = "android")]
+    fn publish_android_state(
+        &self,
+        state: u8,
+        core_version: Option<String>,
+        node_name: Option<String>,
+    ) {
+        let subtitle = node_name.clone().unwrap_or_default();
+        self.android_state.send_replace(AndroidVpnSnapshot {
+            state,
+            core_version,
+            node_name,
+        });
+        crate::android::sync_tile_state(state, &subtitle);
+    }
+
     pub fn paths(&self) -> &AppPaths {
         &self.paths
     }
@@ -222,15 +283,26 @@ impl ProxyEngine {
         self.inner.lock().await.session.clone()
     }
 
-    /// Downloads a remote subscription URL and extracts any server-provided profile title
-    /// (`profile-title` or `Content-Disposition` filename).
+    /// Downloads a remote subscription URL using the default User-Agent and extracts any
+    /// server-provided profile title (`profile-title` or `Content-Disposition` filename).
     pub async fn fetch_subscription_url(&self, raw_url: &str) -> Result<FetchedSubscription, String> {
+        self.fetch_subscription_url_with_ua(raw_url, None).await
+    }
+
+    /// Downloads a remote subscription URL with an optional custom User-Agent override.
+    pub async fn fetch_subscription_url_with_ua(
+        &self,
+        raw_url: &str,
+        user_agent: Option<&str>,
+    ) -> Result<FetchedSubscription, String> {
         let trimmed = raw_url.trim();
         if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
             return Err("订阅链接必须以 http:// 或 https:// 开头".to_string());
         }
+        let ua = normalize_user_agent(user_agent)?
+            .unwrap_or_else(|| DEFAULT_SUBSCRIPTION_USER_AGENT.to_string());
         let client = reqwest::Client::builder()
-            .user_agent(concat!("clash-verge/v2.0.0 mihomo/1.19.34 Orbsi/", env!("CARGO_PKG_VERSION")))
+            .user_agent(ua)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
             .build()
@@ -315,6 +387,26 @@ impl ProxyEngine {
             return Err("连接请求已取消".into());
         }
         self.stop_locked().await;
+        #[cfg(target_os = "android")]
+        self.publish_android_state(ANDROID_STATE_CONNECTING, None, settings.selected_node.clone());
+        let result = self
+            .start_reserved_tun_locked(operation, raw_profile_yaml, settings, allow_uac)
+            .await;
+        #[cfg(target_os = "android")]
+        if result.is_err() && self.operation_is_current(operation) {
+            let idle_node = self.paths.load_settings().selected_node;
+            self.publish_android_state(ANDROID_STATE_DISCONNECTED, None, idle_node);
+        }
+        result
+    }
+
+    async fn start_reserved_tun_locked(
+        &self,
+        operation: u64,
+        raw_profile_yaml: &str,
+        settings: &AppSettings,
+        allow_uac: bool,
+    ) -> Result<ActiveSession, String> {
 
         let core = locate_and_verify_core(&self.paths)?;
         let port = pick_ephemeral_port()?;
@@ -418,6 +510,8 @@ impl ProxyEngine {
                 {
                     let id = vpn.id;
                     let revoked = self.revoked_operation.clone();
+                    let android_state = self.android_state.clone();
+                    let paths = self.paths.clone();
                     guard.vpn = Some(vpn);
                     let inner = self.inner.clone();
                     tokio::spawn(async move {
@@ -430,6 +524,16 @@ impl ProxyEngine {
                                 let _ = child.wait();
                             }
                             state.vpn.take();
+                            state.session.take();
+                            drop(state);
+                            let idle_node = paths.load_settings().selected_node;
+                            let subtitle = idle_node.clone().unwrap_or_default();
+                            android_state.send_replace(AndroidVpnSnapshot {
+                                state: ANDROID_STATE_DISCONNECTED,
+                                core_version: None,
+                                node_name: idle_node,
+                            });
+                            crate::android::sync_tile_state(ANDROID_STATE_DISCONNECTED, &subtitle);
                         }
                     });
                 }
@@ -532,6 +636,12 @@ impl ProxyEngine {
             self.stop_locked().await;
             return Err("连接请求已取消".into());
         }
+        #[cfg(target_os = "android")]
+        self.publish_android_state(
+            ANDROID_STATE_CONNECTED,
+            Some(session.core_version.clone()),
+            effective_node.map(str::to_string),
+        );
         Ok(session)
     }
 
@@ -604,6 +714,11 @@ impl ProxyEngine {
         if session.is_some() {
             // Flush Windows DNS cache after TUN teardown so browsers immediately resume direct DNS
             flush_windows_dns_cache();
+        }
+        #[cfg(target_os = "android")]
+        {
+            let idle_node = self.paths.load_settings().selected_node;
+            self.publish_android_state(ANDROID_STATE_DISCONNECTED, None, idle_node);
         }
     }
 
@@ -794,6 +909,12 @@ impl ProxyEngine {
             }
             return Err("全局节点切换失败，已恢复原节点".into());
         }
+        #[cfg(target_os = "android")]
+        self.publish_android_state(
+            ANDROID_STATE_CONNECTED,
+            Some(sess.core_version.clone()),
+            Some(node_name.to_string()),
+        );
         let http = self.http.clone();
         tokio::spawn(async move {
             let addr = &sess.controller_addr;
@@ -882,7 +1003,7 @@ impl ProxyEngine {
             let node = &nodes[index];
             let budget = &budget;
             async move {
-                let probe = || probe_delay(&self.http, addr, secret, &node.name, 3000, 3800);
+                let probe = || probe_delay(&self.http, addr, secret, &node.name, 4500, 5300);
                 let mut delay = probe().await;
                 if delay == Err(DelayError::TimedOut) &&
                     budget.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
@@ -914,7 +1035,7 @@ impl ProxyEngine {
     pub async fn test_single_node_delay(&self, operation: u64, node_name: &str) -> DelayResult {
         let sess = self.active_session().await.ok_or(DelayError::Failed)?;
         if !self.operation_is_current(operation) { return Err(DelayError::Failed); }
-        let probe = || probe_delay(&self.http, &sess.controller_addr, &sess.controller_secret, node_name, 3500, 4200);
+        let probe = || probe_delay(&self.http, &sess.controller_addr, &sess.controller_secret, node_name, 5000, 5800);
         let delay = probe().await;
         if delay != Err(DelayError::TimedOut) { return delay; }
         tokio::time::sleep(Duration::from_millis(500)).await;

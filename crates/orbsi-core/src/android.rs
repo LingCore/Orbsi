@@ -1,20 +1,88 @@
+use crate::config::{AppPaths, AppSettings};
+use crate::mihomo::{
+    ANDROID_STATE_CONNECTED, ANDROID_STATE_CONNECTING, ANDROID_STATE_DISCONNECTED,
+    ANDROID_STATE_UNAVAILABLE, ProxyEngine,
+};
+use crate::parser::{is_info_placeholder_node, pick_default_node, subscription_nodes};
 use jni::{
     JNIEnv, JavaVM,
-    objects::{JClass, JObject, JString, JValue},
+    objects::{GlobalRef, JClass, JObject, JString, JValue},
+    sys::{jint, jstring},
 };
 use std::{
     os::fd::{FromRawFd, OwnedFd},
     path::PathBuf,
+    sync::OnceLock,
 };
+
+struct AndroidHost {
+    vm: JavaVM,
+    app_ctx: GlobalRef,
+}
+
+static ANDROID_HOST: OnceLock<AndroidHost> = OnceLock::new();
+static TILE_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+fn tile_runtime() -> &'static tokio::runtime::Runtime {
+    TILE_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build android tile runtime")
+    })
+}
+
+/// Captures the JVM and ApplicationContext from TileService JNI calls without
+/// touching `ndk_context`, so opening NSH's `AppActivity` later can still
+/// initialize `ndk_context` once without panicking.
+fn register_host(env: &mut JNIEnv, ctx: &JObject) {
+    if ANDROID_HOST.get().is_some() || ctx.is_null() {
+        return;
+    }
+    let Ok(vm) = env.get_java_vm() else {
+        return;
+    };
+    let app = env
+        .call_method(ctx, "getApplicationContext", "()Landroid/content/Context;", &[])
+        .and_then(|v| v.l())
+        .ok()
+        .filter(|o| !o.is_null());
+    let target = app.as_ref().unwrap_or(ctx);
+    if let Ok(global) = env.new_global_ref(target) {
+        let _ = ANDROID_HOST.set(AndroidHost {
+            vm,
+            app_ctx: global,
+        });
+    } else {
+        let _ = env.exception_clear();
+    }
+}
 
 fn with_context<T>(
     call: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<T>,
 ) -> Result<T, String> {
+    if let Some(host) = ANDROID_HOST.get() {
+        let mut env = host
+            .vm
+            .attach_current_thread()
+            .map_err(|e| e.to_string())?;
+        let ctx = host.app_ctx.as_obj();
+        return run_jni_call(&mut env, ctx, call);
+    }
     let android = ndk_context::android_context();
     let vm = unsafe { JavaVM::from_raw(android.vm().cast()) }.map_err(|e| e.to_string())?;
     let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
     let ctx = unsafe { JObject::from_raw(android.context().cast()) };
-    match call(&mut env, &ctx) {
+    run_jni_call(&mut env, &ctx, call)
+}
+
+fn run_jni_call<T>(
+    env: &mut JNIEnv,
+    ctx: &JObject,
+    call: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<T>,
+) -> Result<T, String> {
+    match call(env, ctx) {
         Ok(value) => Ok(value),
         Err(error) => {
             let exception = env.exception_occurred().ok();
@@ -32,21 +100,27 @@ fn with_context<T>(
         }
     }
 }
-fn bridge<'a>(env: &mut JNIEnv<'a>, ctx: &JObject) -> jni::errors::Result<JClass<'a>> {
+
+fn load_class<'a>(env: &mut JNIEnv<'a>, ctx: &JObject, name: &str) -> jni::errors::Result<JClass<'a>> {
     let loader = env
         .call_method(ctx, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
         .l()?;
-    let name = env.new_string("dev.lingcore.orbsi.OrbsiVpn")?;
+    let class_name = env.new_string(name)?;
     Ok(env
         .call_method(
             loader,
             "loadClass",
             "(Ljava/lang/String;)Ljava/lang/Class;",
-            &[JValue::Object(&name)],
+            &[JValue::Object(&class_name)],
         )?
         .l()?
         .into())
 }
+
+fn bridge<'a>(env: &mut JNIEnv<'a>, ctx: &JObject) -> jni::errors::Result<JClass<'a>> {
+    load_class(env, ctx, "dev.lingcore.orbsi.OrbsiVpn")
+}
+
 pub fn data_dir() -> Result<PathBuf, String> {
     with_context(|env, ctx| {
         let file = env
@@ -58,6 +132,7 @@ pub fn data_dir() -> Result<PathBuf, String> {
         Ok(PathBuf::from(String::from(env.get_string(&path.into())?)))
     })
 }
+
 pub fn native_library_dir() -> Result<PathBuf, String> {
     with_context(|env, ctx| {
         let info = env
@@ -74,10 +149,12 @@ pub fn native_library_dir() -> Result<PathBuf, String> {
         Ok(PathBuf::from(String::from(env.get_string(&path.into())?)))
     })
 }
+
 pub struct Lease {
     pub id: i32,
     pub fd: OwnedFd,
 }
+
 impl Lease {
     pub fn acquire(ipv6: bool) -> Result<Self, String> {
         let value = with_context(|env, ctx| {
@@ -95,6 +172,7 @@ impl Lease {
             fd: unsafe { OwnedFd::from_raw_fd(value as i32) },
         })
     }
+
     pub fn await_revocation(id: i32) -> Result<(), String> {
         with_context(|env, ctx| {
             let cls = bridge(env, ctx)?;
@@ -103,6 +181,7 @@ impl Lease {
         })
     }
 }
+
 impl Drop for Lease {
     fn drop(&mut self) {
         let _ = with_context(|env, ctx| {
@@ -129,4 +208,195 @@ pub fn finish_activity() -> Result<(), String> {
         )?
         .v()
     })
+}
+
+pub(crate) fn sync_tile_state(state: u8, subtitle: &str) {
+    let _ = with_context(|env, ctx| {
+        let cls = load_class(env, ctx, "dev.lingcore.orbsi.OrbsiTileService")?;
+        let text = env.new_string(subtitle)?;
+        env.call_static_method(
+            cls,
+            "syncState",
+            "(Landroid/content/Context;ILjava/lang/String;)V",
+            &[
+                JValue::Object(ctx),
+                JValue::Int(state as jint),
+                JValue::Object(&text),
+            ],
+        )?
+        .v()
+    });
+}
+
+fn active_profile_id(paths: &AppPaths, settings: &AppSettings) -> Option<String> {
+    let profiles = paths.load_profiles();
+    settings
+        .active_profile_id
+        .clone()
+        .filter(|id| profiles.iter().any(|p| &p.id == id))
+        .or_else(|| profiles.first().map(|p| p.id.clone()))
+        .filter(|id| paths.profile_yaml_path(id).is_file())
+}
+
+fn has_ready_profile(paths: &AppPaths) -> bool {
+    let settings = paths.load_settings();
+    settings.disclaimer_accepted && active_profile_id(paths, &settings).is_some()
+}
+
+fn load_ready_profile(paths: &AppPaths) -> Option<(AppSettings, String)> {
+    let mut settings = paths.load_settings();
+    if !settings.disclaimer_accepted {
+        return None;
+    }
+    let id = active_profile_id(paths, &settings)?;
+    let raw = paths.load_profile_yaml(&id).ok()?;
+    let (normalized, nodes) = if raw.contains("proxy-providers") {
+        let (parsed, _) = crate::providers::restore(&raw).ok()?;
+        (parsed.normalized_yaml, parsed.nodes)
+    } else {
+        let nodes = subscription_nodes(&raw).ok()?;
+        (raw, nodes)
+    };
+    let selected = settings
+        .selected_node
+        .clone()
+        .filter(|name| !is_info_placeholder_node(name) && nodes.iter().any(|n| n.name == *name))
+        .or_else(|| pick_default_node(&nodes));
+    settings.active_profile_id = Some(id);
+    settings.selected_node = selected;
+    let _ = paths.save_settings(&settings);
+    Some((settings, normalized))
+}
+
+/// Refreshes the Quick Settings tile after non-connection state changes
+/// (disclaimer accepted, profile imported/deleted, node changed while idle).
+pub fn refresh_tile_from_disk(paths: &AppPaths) {
+    let engine = ProxyEngine::for_android_service(paths.clone());
+    let snap = engine.android_snapshot();
+    if snap.state == ANDROID_STATE_CONNECTED || snap.state == ANDROID_STATE_CONNECTING {
+        sync_tile_state(snap.state, snap.node_name.as_deref().unwrap_or(""));
+        return;
+    }
+    if has_ready_profile(paths) {
+        let settings = paths.load_settings();
+        sync_tile_state(
+            ANDROID_STATE_DISCONNECTED,
+            settings.selected_node.as_deref().unwrap_or(""),
+        );
+    } else {
+        sync_tile_state(ANDROID_STATE_UNAVAILABLE, "");
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_lingcore_orbsi_OrbsiTileService_nativeQueryState(
+    mut env: JNIEnv,
+    _class: JClass,
+    ctx: JObject,
+) -> jint {
+    register_host(&mut env, &ctx);
+    let Ok(paths) = AppPaths::default_app() else {
+        return ANDROID_STATE_UNAVAILABLE as jint;
+    };
+    let engine = ProxyEngine::for_android_service(paths.clone());
+    let snap = engine.android_snapshot();
+    if snap.state == ANDROID_STATE_CONNECTED || snap.state == ANDROID_STATE_CONNECTING {
+        return snap.state as jint;
+    }
+    if has_ready_profile(&paths) {
+        ANDROID_STATE_DISCONNECTED as jint
+    } else {
+        ANDROID_STATE_UNAVAILABLE as jint
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_lingcore_orbsi_OrbsiTileService_nativeQuerySubtitle(
+    mut env: JNIEnv,
+    _class: JClass,
+    ctx: JObject,
+) -> jstring {
+    register_host(&mut env, &ctx);
+    let subtitle = AppPaths::default_app()
+        .ok()
+        .map(|paths| {
+            let engine = ProxyEngine::for_android_service(paths.clone());
+            let snap = engine.android_snapshot();
+            match snap.state {
+                ANDROID_STATE_CONNECTED => snap
+                    .node_name
+                    .or_else(|| paths.load_settings().selected_node)
+                    .unwrap_or_default(),
+                ANDROID_STATE_CONNECTING => "连接中…".to_string(),
+                _ => {
+                    if has_ready_profile(&paths) {
+                        paths.load_settings().selected_node.unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
+                }
+            }
+        })
+        .unwrap_or_default();
+    env.new_string(subtitle)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_lingcore_orbsi_OrbsiTileService_nativeConnect(
+    mut env: JNIEnv,
+    _class: JClass,
+    ctx: JObject,
+) {
+    register_host(&mut env, &ctx);
+    let Ok(paths) = AppPaths::default_app() else {
+        sync_tile_state(ANDROID_STATE_UNAVAILABLE, "");
+        return;
+    };
+    let engine = ProxyEngine::for_android_service(paths.clone());
+    tile_runtime().spawn(async move {
+        let Some((mut settings, raw)) = load_ready_profile(&paths) else {
+            sync_tile_state(ANDROID_STATE_UNAVAILABLE, "");
+            return;
+        };
+        if engine.start_tun(&raw, &settings).await.is_ok() && !settings.last_connected {
+            settings.last_connected = true;
+            let _ = paths.save_settings(&settings);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_lingcore_orbsi_OrbsiTileService_nativeDisconnect(
+    mut env: JNIEnv,
+    _class: JClass,
+    ctx: JObject,
+) {
+    register_host(&mut env, &ctx);
+    let Ok(paths) = AppPaths::default_app() else {
+        sync_tile_state(ANDROID_STATE_DISCONNECTED, "");
+        return;
+    };
+    let engine = ProxyEngine::for_android_service(paths.clone());
+    tile_runtime().spawn(async move {
+        engine.stop_tun().await;
+        let mut settings = paths.load_settings();
+        if settings.last_connected {
+            settings.last_connected = false;
+            let _ = paths.save_settings(&settings);
+        }
+        refresh_tile_from_disk(&paths);
+    });
+}
+
+/// Keeps JNI tile entry points reachable through LTO and section GC in `libnsh.so`.
+pub fn keep_tile_jni_symbols() {
+    let ptrs: [usize; 4] = [
+        Java_dev_lingcore_orbsi_OrbsiTileService_nativeQueryState as *const () as usize,
+        Java_dev_lingcore_orbsi_OrbsiTileService_nativeQuerySubtitle as *const () as usize,
+        Java_dev_lingcore_orbsi_OrbsiTileService_nativeConnect as *const () as usize,
+        Java_dev_lingcore_orbsi_OrbsiTileService_nativeDisconnect as *const () as usize,
+    ];
+    std::hint::black_box(ptrs);
 }
