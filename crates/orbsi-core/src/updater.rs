@@ -19,7 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::config::{now_epoch_secs, AppPaths};
+#[cfg(windows)]
+use crate::config::now_epoch_secs;
+use crate::config::AppPaths;
 
 /// Fixed Inno Setup AppId GUID — MUST match `installer/Orbsi.iss` identically!
 pub const ORBSI_APP_GUID: &str = "8F3C9A1E-6D4B-4E2A-9B7F-3C5E8A1D4B20";
@@ -459,6 +461,19 @@ fn extract_zh_highlights(notes: &str) -> Vec<String> {
 
 /// Selects the right verified package asset for this installation kind (Setup or Portable ZIP).
 pub fn select_asset(info: &ReleaseInfo, kind: InstallKind) -> Option<ReleaseAsset> {
+    if cfg!(target_os = "macos") && kind == InstallKind::None {
+        return info
+            .assets
+            .iter()
+            .find(|a| {
+                a.name.starts_with("Orbsi-")
+                    && a.name.contains("-macOS-arm64")
+                    && (a.name.ends_with(".zip") || a.name.ends_with(".dmg"))
+                    && a.size > 0
+                    && a.size <= MAX_PACKAGE_BYTES
+            })
+            .cloned();
+    }
     let suffix = if kind.is_portable() {
         "-x64-portable.zip"
     } else {
@@ -484,7 +499,11 @@ pub async fn check_for_update(
 ) -> Result<CheckOutcome, String> {
     let feed_url = build_feed_url(kind);
     let client = reqwest::Client::builder()
-        .user_agent(format!("Orbsi/{current_version} (Windows; x64)"))
+        .user_agent(format!(
+            "Orbsi/{current_version} ({}; {})",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(18))
         .build()

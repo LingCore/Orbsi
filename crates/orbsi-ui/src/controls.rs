@@ -160,7 +160,7 @@ impl Style {
             .placeholder_color(Hsla::from(self.pal.text_muted))
             .flex_1()
             .min_w(px(0.))
-            .h(self.p(if submit.is_some() { 27. } else { 23. }))
+            .h(self.p(if submit.is_some() { 30. } else { 23. }))
             .px(self.p(8.))
             .bg(self.pal.input_bg)
             .border(self.p(1.))

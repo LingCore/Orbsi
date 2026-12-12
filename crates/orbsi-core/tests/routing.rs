@@ -221,6 +221,7 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
             override_dns: false,
             selected_node: Some("tcp-only".into()),
             global_rules_yaml: Some(DEFAULT_GLOBAL_RULES_YAML.into()),
+            ai_outlet: None,
         },
     )
     .unwrap();
@@ -344,6 +345,9 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
             }
         }
         check_udp(relay, "claude.ai", 443, "REJECT");
+        check_udp(relay, "code.claude.com", 443, "REJECT");
+        check_udp(relay, "js.stripe.com", 443, "REJECT");
+        check_udp(relay, "cdn.auth0.com", 443, "REJECT");
         check_udp(relay, "ad.qq.com", dest, "REJECT");
         assert!(direct.recv(&mut packet).is_err(), "unexpected direct UDP");
         for host in [
@@ -378,6 +382,7 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
             override_dns: false,
             selected_node: Some("Orbsi".into()),
             global_rules_yaml: Some(DEFAULT_GLOBAL_RULES_YAML.into()),
+            ai_outlet: None,
         },
     )
     .unwrap();
@@ -487,6 +492,7 @@ proxy-groups:
                 tun_enable: true,
                 selected_node: Some("remote".into()),
                 global_rules_yaml: Some(DEFAULT_GLOBAL_RULES_YAML.into()),
+                ai_outlet: None,
             },
         )
         .unwrap();

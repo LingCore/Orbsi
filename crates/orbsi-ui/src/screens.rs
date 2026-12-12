@@ -631,8 +631,12 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
                 )
             },
         ));
+    let ai_label = ui.observe(|a| {
+        a.active_ai_node().map(|n| (n.name.clone(), n.delay_ms))
+    });
     let info = dynamic(move || {
         let (conn, node, empty, loading) = state.get();
+        let ai_info = ai_label.get();
         let (dot, status, ink) = match conn {
             ConnState::Connected { .. } => (p.success, "已连接", p.success),
             ConnState::Connecting => (p.accent, "连接中…", p.accent),
@@ -675,6 +679,27 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
                     .child(s.text("·", 12., p.text_muted, false))
                     .child(s.text(status, 12., ink, true)),
             )
+            .child(ai_info.map(|(ai_name, ai_ms)| {
+                let suffix = ai_ms.map(|ms| format!(" · {ms}ms")).unwrap_or_default();
+                s.row(4.)
+                    .child(
+                        view()
+                            .px(s.p(4.))
+                            .py(s.p(1.))
+                            .rounded(s.p(3.))
+                            .bg(p.geo_active_bg)
+                            .child(s.text("AI", 9.5, p.geo_active_text, true)),
+                    )
+                    .child(
+                        s.text(
+                            format!("{}{suffix}", truncate_visual(&ai_name, 19)),
+                            11.,
+                            p.text_secondary,
+                            false,
+                        )
+                        .number_of_lines(1),
+                    )
+            }))
     });
     let telemetry = dynamic(move || {
         let (samples, d, u, td, tu) = values.get();

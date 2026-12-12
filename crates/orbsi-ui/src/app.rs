@@ -1,14 +1,15 @@
 use crate::profile_work::{self, ImportInput, LoadedProfile, PreparedImport, Refresh, RefreshKind};
 use orbsi_core::config::{
     AppPaths, AppSettings, DelayError, DelayResult, NodeItem, ProfileMeta, ProfileSource, ProxyMode, ThemeMode,
-    effective_user_agent, normalize_profile_name, normalize_user_agent, now_epoch_secs,
+    effective_user_agent, normalize_profile_name, normalize_subscription_url, normalize_user_agent,
+    now_epoch_secs,
 };
 #[cfg(target_os = "android")]
 use orbsi_core::android::InstalledApp;
 #[cfg(target_os = "android")]
 use orbsi_core::config::{AppProxyMode, normalize_package_list};
 use orbsi_core::core_binary::locate_and_verify_core;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use orbsi_core::core_binary::locate_helper_exe;
 use orbsi_core::mihomo::{ConnectionTrace, FetchedSubscription, ProxyEngine, TrafficSample};
 use orbsi_core::parser::{
@@ -33,7 +34,7 @@ use crate::format::infer_name_from_url;
 #[cfg(windows)]
 use crate::window_win;
 use nsh_core::prelude::{background, spawn};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc::UnboundedSender;
 pub const MAIN_WINDOW_TITLE: &str = "Orbsi";
 pub const MINI_WINDOW_TITLE: &str = "Orbsi · 网速";
@@ -168,9 +169,20 @@ pub enum Message {
     StartEditProfile(String),
     CancelEditProfile,
     EditProfileNameChanged(String),
+    EditProfileUrlChanged(String),
+    SetEditProfileAutoHours(Option<u64>),
     EditProfileUaChanged(String),
     ApplyEditProfileUaPreset(Option<&'static str>),
     SaveEditProfile,
+    ToggleAiPicker,
+    SetAiProfile(Option<String>),
+    AiProfileLoaded(u64, String, bool, Result<LoadedProfile, String>),
+    SelectAiNode(String),
+    AiNodeApplied(u64, String, Result<(), String>),
+    StartAiDelayTest,
+    CancelAiDelayTest(u64),
+    AiDelayProgress(u64, Vec<(usize, DelayResult)>),
+    AiDelaysDone(u64, Result<(), String>),
     RefreshDiagnostics,
     DiagnosticsLoaded(u64, Result<Vec<ConnectionTrace>, String>),
     DiagFilterChanged(DiagFilter),
@@ -257,6 +269,7 @@ pub enum Message {
     HelperOpDone(Result<String, String>),
     TrafficPollTick,
     TrafficSampleReady(u64, Option<TrafficSample>, bool),
+    WakeRecoveryDone(u64, bool),
     Noop,
 }
 
@@ -324,6 +337,13 @@ fn missed_health_check(misses: &mut u32, healthy: bool) -> bool {
     *misses >= 3
 }
 
+/// Detects system sleep-wake jumps by comparing wall-clock progression against monotonic uptime
+/// (which pauses during macOS/Windows sleep) as well as severe process suspension gaps.
+fn detect_sleep_wake_jump(mono_elapsed: Duration, wall_elapsed: Duration) -> bool {
+    wall_elapsed > mono_elapsed.saturating_add(Duration::from_secs(15))
+        || mono_elapsed > Duration::from_secs(25)
+}
+
 pub struct OrbsiApp {
     tx: UnboundedSender<Message>,
     pub view_menu_request: u64,
@@ -370,7 +390,15 @@ pub struct OrbsiApp {
     pub(super) default_ua_draft: String,
     pub(super) editing_profile_id: Option<String>,
     pub(super) edit_profile_name: String,
+    pub(super) edit_profile_url: String,
+    pub(super) edit_profile_auto_hours: Option<u64>,
     pub(super) edit_profile_ua: String,
+    pub(super) ai_picker_open: bool,
+    pub(super) ai_nodes: Arc<Vec<NodeItem>>,
+    ai_raw_yaml: Option<Arc<String>>,
+    ai_load_gen: u64,
+    ai_node_switch: NodeSwitch,
+    ai_batch_probe: BatchProbe,
     pub(super) node_query: String,
     pub(super) sort_by_delay: bool,
     pub(super) favorites_only: bool,
@@ -412,6 +440,9 @@ pub struct OrbsiApp {
     update_progress_shared: Arc<(AtomicU64, AtomicU64)>,
     pub(super) tutorial_step: Option<u8>,
     traffic_miss_count: u32,
+    last_poll_mono: Option<Instant>,
+    last_poll_wall: Option<SystemTime>,
+    wake_recovering: bool,
 }
 
 impl OrbsiApp {
@@ -426,6 +457,10 @@ impl OrbsiApp {
         {
             settings.launch_on_startup = window_win::is_autostart_enabled();
         }
+        #[cfg(target_os = "macos")]
+        {
+            settings.launch_on_startup = orbsi_core::macos::is_autostart_enabled();
+        }
         let silent_autostart = std::env::args().any(|a| a.eq_ignore_ascii_case("--autostart"))
             && settings.disclaimer_accepted;
         let profiles = paths.load_profiles();
@@ -434,6 +469,12 @@ impl OrbsiApp {
             .or_else(|| profiles.first().map(|p| p.id.clone()));
         settings.active_profile_id = initial.clone();
         if initial.is_none() { settings.selected_node = None; }
+        if let Some(ai_id) = settings.ai_profile_id.as_deref()
+            && !profiles.iter().any(|p| p.id == ai_id)
+        {
+            settings.ai_profile_id = None;
+            settings.ai_selected_node = None;
+        }
         let _ = paths.save_settings(&settings);
 
         let helper_state = query_helper_state();
@@ -480,7 +521,15 @@ impl OrbsiApp {
             default_ua_draft,
             editing_profile_id: None,
             edit_profile_name: String::new(),
+            edit_profile_url: String::new(),
+            edit_profile_auto_hours: None,
             edit_profile_ua: String::new(),
+            ai_picker_open: false,
+            ai_nodes: Arc::default(),
+            ai_raw_yaml: None,
+            ai_load_gen: 0,
+            ai_node_switch: NodeSwitch::default(),
+            ai_batch_probe: BatchProbe::default(),
             node_query: String::new(),
             sort_by_delay: false,
             favorites_only: false,
@@ -522,6 +571,9 @@ impl OrbsiApp {
             update_progress_shared: Arc::new((AtomicU64::new(0), AtomicU64::new(0))),
             tutorial_step,
             traffic_miss_count: 0,
+            last_poll_mono: None,
+            last_poll_wall: None,
+            wake_recovering: false,
 
             paths,
             engine: engine.clone(),
@@ -566,6 +618,15 @@ impl OrbsiApp {
                 tokio::task::spawn_blocking(move || LoadedProfile::restore(&paths, &target, saved))
                     .await.unwrap_or_else(|_| Err("配置加载任务未完成".into()))
             }, move |result| Message::BootProfile(id, reconnect, result));
+        }
+        if let Some(ai_id) = app.settings.ai_profile_id.clone() {
+            let paths = app.paths.clone();
+            let saved_ai = app.settings.ai_selected_node.clone();
+            let target = ai_id.clone();
+            app.perform(async move {
+                tokio::task::spawn_blocking(move || LoadedProfile::restore(&paths, &target, saved_ai))
+                    .await.unwrap_or_else(|_| Err("AI 专线配置加载未完成".into()))
+            }, move |result| Message::AiProfileLoaded(0, ai_id, false, result));
         }
         if !reconnect {
             app.perform(async move { engine.cleanup_orphan_helper_core().await }, |_| Message::Noop);
@@ -639,6 +700,32 @@ impl OrbsiApp {
     pub fn active_profile(&self) -> Option<&ProfileMeta> {
         let id = self.settings.active_profile_id.as_deref()?;
         self.profiles.iter().find(|p| p.id == id)
+    }
+
+    pub fn ai_profile(&self) -> Option<&ProfileMeta> {
+        let id = self.settings.ai_profile_id.as_deref()?;
+        self.profiles.iter().find(|p| p.id == id)
+    }
+
+    pub fn active_ai_node(&self) -> Option<&NodeItem> {
+        self.settings.ai_profile_id.as_ref()?;
+        let sel = self.settings.ai_selected_node.as_deref();
+        sel.and_then(|name| self.ai_nodes.iter().find(|n| n.name == name))
+            .or_else(|| {
+                self.ai_nodes
+                    .iter()
+                    .find(|n| !is_info_placeholder_node(&n.name))
+            })
+            .or_else(|| self.ai_nodes.first())
+    }
+
+    pub(super) fn ai_delay_progress(&self) -> Option<(u64, usize)> {
+        self.testing_ai_delays()
+            .then_some((self.ai_batch_probe.generation, self.ai_batch_probe.completed))
+    }
+
+    pub(super) fn testing_ai_delays(&self) -> bool {
+        self.ai_batch_probe.cancel.is_some()
     }
 
     #[cfg(target_os = "android")]
@@ -837,7 +924,12 @@ impl OrbsiApp {
                     return;
                 }
                 #[cfg(windows)]
-                if let Some((rx, tx)) = window_win::read_system_nic_totals() {
+                let sample = window_win::read_system_nic_totals();
+                #[cfg(target_os = "macos")]
+                let sample = orbsi_core::macos::read_system_nic_totals();
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let sample: Option<(u64, u64)> = None;
+                if let Some((rx, tx)) = sample {
                     let now = Instant::now();
                     if let Some((prev_rx, prev_tx, prev_at)) = self.nic_last_sample {
                         let dt = now.saturating_duration_since(prev_at).as_secs_f64();
@@ -1003,8 +1095,14 @@ impl OrbsiApp {
                             self.settings.last_connected = true;
                             self.save_settings_quiet();
                         }
-                        self.banner_msg = None;
+                        self.banner_msg = self
+                            .system_proxy_warning
+                            .clone()
+                            .map(|w| (true, w));
                         self.traffic_miss_count = 0;
+                        self.last_poll_mono = Some(Instant::now());
+                        self.last_poll_wall = Some(SystemTime::now());
+                        self.wake_recovering = false;
                         if let Some(mode) = self.queued_mode.take() {
                             self.update(Message::SelectMode(mode));
                         }
@@ -1014,6 +1112,9 @@ impl OrbsiApp {
                         } else {
                             self.probe_active_node();
                         }
+                        if let Some(ai_name) = self.ai_node_switch.queued.take() {
+                            self.update(Message::SelectAiNode(ai_name));
+                        }
                     }
                     Err(err) => {
                         self.helper_state = query_helper_state();
@@ -1021,6 +1122,9 @@ impl OrbsiApp {
                         self.conn = ConnState::Error(err);
                         if let Some(name) = self.node_switch.queued.take() {
                             self.update(Message::SelectNode(name));
+                        }
+                        if let Some(ai_name) = self.ai_node_switch.queued.take() {
+                            self.update(Message::SelectAiNode(ai_name));
                         }
                         if let Some(mode) = self.queued_mode.take() {
                             self.update(Message::SelectMode(mode));
@@ -1263,12 +1367,17 @@ impl OrbsiApp {
                 if let Some(prof) = self.profiles.iter().find(|p| p.id == id) {
                     self.editing_profile_id = Some(id);
                     self.edit_profile_name = prof.name.clone();
-                    self.edit_profile_ua = match &prof.source {
-                        ProfileSource::Url { user_agent, .. } => {
-                            user_agent.clone().unwrap_or_default()
+                    self.edit_profile_auto_hours = prof.auto_update_hours;
+                    match &prof.source {
+                        ProfileSource::Url { url, user_agent } => {
+                            self.edit_profile_url = url.clone();
+                            self.edit_profile_ua = user_agent.clone().unwrap_or_default();
                         }
-                        ProfileSource::LocalFile { .. } => String::new(),
-                    };
+                        ProfileSource::LocalFile { .. } => {
+                            self.edit_profile_url.clear();
+                            self.edit_profile_ua.clear();
+                        }
+                    }
                 }
             }
             Message::CancelEditProfile => {
@@ -1276,6 +1385,12 @@ impl OrbsiApp {
             }
             Message::EditProfileNameChanged(val) => {
                 self.edit_profile_name = val;
+            }
+            Message::EditProfileUrlChanged(val) => {
+                self.edit_profile_url = val;
+            }
+            Message::SetEditProfileAutoHours(hours) => {
+                self.edit_profile_auto_hours = hours;
             }
             Message::EditProfileUaChanged(val) => {
                 self.edit_profile_ua = val;
@@ -1298,14 +1413,26 @@ impl OrbsiApp {
                     self.editing_profile_id = None;
                     return;
                 };
-                if let ProfileSource::Url { user_agent, .. } = &mut slot.source {
-                    match normalize_user_agent(Some(&self.edit_profile_ua)) {
-                        Ok(ua) => *user_agent = ua,
+                let mut should_refresh = false;
+                if let ProfileSource::Url { url, user_agent } = &mut slot.source {
+                    let new_url = match normalize_subscription_url(&self.edit_profile_url) {
+                        Ok(u) => u,
                         Err(e) => {
                             self.banner_msg = Some((true, e));
                             return;
                         }
-                    }
+                    };
+                    let new_ua = match normalize_user_agent(Some(&self.edit_profile_ua)) {
+                        Ok(ua) => ua,
+                        Err(e) => {
+                            self.banner_msg = Some((true, e));
+                            return;
+                        }
+                    };
+                    should_refresh = *url != new_url || *user_agent != new_ua;
+                    *url = new_url;
+                    *user_agent = new_ua;
+                    slot.auto_update_hours = self.edit_profile_auto_hours;
                 }
                 if slot.name != new_name {
                     slot.name = new_name.clone();
@@ -1315,8 +1442,187 @@ impl OrbsiApp {
                     self.banner_msg = Some((true, e));
                     return;
                 }
+                self.subscription_retry.remove(&id);
                 self.editing_profile_id = None;
+                if should_refresh && !self.importing_busy {
+                    return self.update(Message::RefreshUrlProfile(id));
+                }
                 self.banner_msg = Some((false, format!("已保存「{new_name}」的订阅设置")));
+            }
+            Message::ToggleAiPicker => {
+                self.ai_picker_open = !self.ai_picker_open;
+            }
+            Message::SetAiProfile(maybe_id) => {
+                match maybe_id {
+                    None => {
+                        let was_set = self.settings.ai_profile_id.is_some();
+                        self.ai_load_gen = self.ai_load_gen.wrapping_add(1);
+                        self.ai_batch_probe.invalidate();
+                        self.ai_node_switch = NodeSwitch::default();
+                        self.ai_nodes = Arc::default();
+                        self.ai_raw_yaml = None;
+                        self.settings.ai_profile_id = None;
+                        self.settings.ai_selected_node = None;
+                        self.save_settings_quiet();
+                        if was_set {
+                            self.banner_msg = Some((false, "已关闭独立 AI 专线，AI 流量将跟随日常主节点".into()));
+                            if (self.is_connected() || self.is_connecting())
+                                && let Some(raw) = self.active_raw_yaml.clone()
+                            {
+                                return self.start_connect(raw);
+                            }
+                        }
+                    }
+                    Some(id) => {
+                        if !self.profiles.iter().any(|p| p.id == id) {
+                            return;
+                        }
+                        let changed = self.settings.ai_profile_id.as_deref() != Some(id.as_str());
+                        if !changed && !self.ai_nodes.is_empty() {
+                            return;
+                        }
+                        self.settings.ai_profile_id = Some(id.clone());
+                        if changed {
+                            self.settings.ai_selected_node = None;
+                        }
+                        self.save_settings_quiet();
+                        self.load_ai_profile(id, true);
+                    }
+                }
+            }
+            Message::AiProfileLoaded(gen_id, id, reload_if_connected, result) => {
+                if gen_id != self.ai_load_gen || self.settings.ai_profile_id.as_deref() != Some(id.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(profile) => {
+                        self.ai_batch_probe.invalidate();
+                        self.ai_nodes = profile.nodes;
+                        self.ai_raw_yaml = Some(profile.raw);
+                        self.settings.ai_selected_node = profile.selected;
+                        self.save_settings_quiet();
+                        if reload_if_connected {
+                            let prof_name = self.ai_profile().map(|p| p.name.as_str()).unwrap_or("AI 订阅");
+                            let node_name = self.active_ai_node().map(|n| n.name.as_str()).unwrap_or("");
+                            if self.is_connected() || self.is_connecting() {
+                                self.banner_msg = Some((
+                                    false,
+                                    format!("已启用 AI 专线（{prof_name} · {node_name}），正在重载分流…"),
+                                ));
+                                if let Some(raw) = self.active_raw_yaml.clone() {
+                                    return self.start_connect(raw);
+                                }
+                            } else {
+                                self.banner_msg = Some((
+                                    false,
+                                    format!("已设置 AI 专线：{prof_name} · {node_name}"),
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.banner_msg = Some((true, format!("加载 AI 专线订阅失败: {e}")));
+                    }
+                }
+            }
+            Message::SelectAiNode(name) => {
+                if !self.ai_nodes.iter().any(|n| n.name == name) {
+                    return;
+                }
+                let previous = self.active_ai_node().map(|n| n.name.clone()).unwrap_or_default();
+                if !self.is_connected() && !self.is_connecting() {
+                    if previous != name {
+                        self.settings.ai_selected_node = Some(name);
+                        self.save_settings_quiet();
+                    }
+                    return;
+                }
+                let connecting = self.is_connecting() || self.applying_providers;
+                if !self.ai_node_switch.request(&name, &previous, connecting) {
+                    return;
+                }
+                let engine = self.engine.clone();
+                let operation = engine.current_operation();
+                let gen_id = self.connect_gen;
+                self.perform(
+                    async move {
+                        let result = engine.select_ai_node(operation, &previous, &name).await;
+                        (name, result)
+                    },
+                    move |(name, result)| Message::AiNodeApplied(gen_id, name, result),
+                );
+            }
+            Message::AiNodeApplied(gen_id, name, result) => {
+                if gen_id != self.connect_gen
+                    || !self.is_connected()
+                    || self.ai_node_switch.writing.as_ref() != Some(&name)
+                {
+                    return;
+                }
+                self.ai_node_switch.writing = None;
+                if result.is_ok() {
+                    self.settings.ai_selected_node = Some(name);
+                    self.save_settings_quiet();
+                }
+                if let Some(next) = self.ai_node_switch.queued.take()
+                    && self.settings.ai_selected_node.as_ref() != Some(&next)
+                {
+                    return self.update(Message::SelectAiNode(next));
+                }
+                if let Err(err) = result {
+                    self.banner_msg = Some((true, err));
+                }
+            }
+            Message::StartAiDelayTest => {
+                if self.testing_ai_delays() || self.ai_nodes.is_empty() {
+                    return;
+                }
+                let Some(ai_raw) = self.ai_raw_yaml.clone() else {
+                    return;
+                };
+                let Some((generation, cancelled)) = self.ai_batch_probe.start() else {
+                    return;
+                };
+                let engine = self.engine.clone();
+                let settings = self.settings.clone();
+                let nodes = self.ai_nodes.clone();
+                let live = self.is_connected();
+                let tx = self.tx.clone();
+                self.perform(
+                    async move {
+                        tokio::select! {
+                            biased;
+                            _ = cancelled => None,
+                            res = engine.test_ai_nodes_delay(&ai_raw, &settings, &nodes, live, move |chunk| {
+                                let _ = tx.send(Message::AiDelayProgress(generation, chunk));
+                            }) => Some(res),
+                        }
+                    },
+                    move |result| {
+                        result.map_or(Message::Noop, |res| Message::AiDelaysDone(generation, res))
+                    },
+                );
+            }
+            Message::CancelAiDelayTest(generation) => {
+                self.ai_batch_probe.finish(generation);
+            }
+            Message::AiDelayProgress(generation, chunk) => {
+                if !self.ai_batch_probe.accept(generation, chunk.len()) {
+                    return;
+                }
+                let nodes = Arc::make_mut(&mut self.ai_nodes);
+                for (index, delay) in chunk {
+                    if let Some(node) = nodes.get_mut(index) {
+                        node.set_delay(delay);
+                    }
+                }
+            }
+            Message::AiDelaysDone(generation, result) => {
+                if self.ai_batch_probe.finish(generation)
+                    && let Err(err) = result
+                {
+                    self.banner_msg = Some((true, err));
+                }
             }
             Message::RefreshDiagnostics => {
                 self.refresh_diagnostics();
@@ -1693,6 +1999,18 @@ impl OrbsiApp {
                     if self.pending_profile.as_ref() == Some(&id) {
                         self.next_selection();
                     }
+                    let mut reload_for_ai_delete = false;
+                    if self.settings.ai_profile_id.as_ref() == Some(&id) {
+                        self.ai_load_gen = self.ai_load_gen.wrapping_add(1);
+                        self.ai_batch_probe.invalidate();
+                        self.ai_node_switch = NodeSwitch::default();
+                        self.ai_nodes = Arc::default();
+                        self.ai_raw_yaml = None;
+                        self.settings.ai_profile_id = None;
+                        self.settings.ai_selected_node = None;
+                        self.save_settings_quiet();
+                        reload_for_ai_delete = self.is_connected() || self.is_connecting();
+                    }
                     if self.settings.active_profile_id.as_ref() == Some(&id) {
                         self.batch_probe.invalidate();
                         self.loading_initial = false;
@@ -1706,6 +2024,10 @@ impl OrbsiApp {
                             if let Some(next) = self.profiles.first() { self.activate_profile(next.id.clone()); }
                             else if self.is_connected() || self.is_connecting() { self.start_disconnect(); }
                         }
+                    } else if reload_for_ai_delete
+                        && let Some(raw) = self.active_raw_yaml.clone()
+                    {
+                        self.start_connect(raw);
                     }
                 }
                 Err(e) => {
@@ -1824,7 +2146,19 @@ impl OrbsiApp {
                         }
                     }
                 }
-                #[cfg(not(windows))]
+                #[cfg(target_os = "macos")]
+                {
+                    match orbsi_core::macos::set_autostart_enabled(next) {
+                        Ok(()) => {
+                            self.settings.launch_on_startup = next;
+                            self.save_settings_quiet();
+                        }
+                        Err(e) => {
+                            self.banner_msg = Some((true, e));
+                        }
+                    }
+                }
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
                     self.settings.launch_on_startup = next;
                     self.save_settings_quiet();
@@ -2060,8 +2394,56 @@ impl OrbsiApp {
                 self.update(Message::Refit)
             }
 
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             Message::InstallHelper | Message::UninstallHelper => {}
+            #[cfg(target_os = "macos")]
+            Message::InstallHelper => {
+                if self.helper_busy {
+                    return;
+                }
+                let Ok(core) = locate_and_verify_core(&self.paths) else {
+                    self.banner_msg = Some((true, "未找到已校验的 Mihomo 内核".to_string()));
+                    return;
+                };
+                let Some(helper_exe) = locate_helper_exe() else {
+                    self.banner_msg = Some((true, "未找到应用内嵌的 orbsi-helper 服务程序".to_string()));
+                    return;
+                };
+                self.helper_busy = true;
+                self.perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            orbsi_core::macos::install_helper_via_prompt(&helper_exe, &core.path)
+                                .map(|()| "Orbsi TUN 服务已安装并启动，后续开关免输密码".to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("安装线程失败: {e}")))
+                    },
+                    Message::HelperOpDone,
+                )
+            }
+            #[cfg(target_os = "macos")]
+            Message::UninstallHelper => {
+                if self.helper_busy {
+                    return;
+                }
+                if self.is_connected() {
+                    self.start_disconnect()
+                }
+                let helper_exe = locate_helper_exe();
+                self.helper_busy = true;
+                self.perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            orbsi_core::macos::uninstall_helper_via_prompt(helper_exe.as_deref())
+                                .map(|()| "已卸载 Orbsi TUN 权限服务".to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("卸载线程失败: {e}")))
+                    },
+                    Message::HelperOpDone,
+                );
+            }
             #[cfg(windows)]
             Message::InstallHelper => {
                 if self.helper_busy {
@@ -2129,7 +2511,33 @@ impl OrbsiApp {
                     self.banner_msg = Some((false, "系统已断开 VPN 连接".into()));
                     return;
                 }
-                if !self.is_connected() || self.traffic_pending {
+                if !self.is_connected() {
+                    return;
+                }
+                let now_mono = Instant::now();
+                let now_wall = SystemTime::now();
+                let woke = match (self.last_poll_mono, self.last_poll_wall) {
+                    (Some(pm), Some(pw)) => {
+                        let mono_dt = now_mono.saturating_duration_since(pm);
+                        let wall_dt = now_wall.duration_since(pw).unwrap_or(mono_dt);
+                        detect_sleep_wake_jump(mono_dt, wall_dt)
+                    }
+                    _ => false,
+                };
+                self.last_poll_mono = Some(now_mono);
+                self.last_poll_wall = Some(now_wall);
+                if woke && !self.wake_recovering {
+                    self.wake_recovering = true;
+                    self.traffic_miss_count = 0;
+                    self.traffic_pending = false;
+                    let generation = self.connect_gen;
+                    let engine = self.engine.clone();
+                    return self.perform(
+                        async move { engine.recover_after_wake().await },
+                        move |recovered| Message::WakeRecoveryDone(generation, recovered),
+                    );
+                }
+                if self.wake_recovering || self.traffic_pending {
                     return;
                 }
                 if self.pane == ActivePane::Diagnostics && !self.diag_loading {
@@ -2153,6 +2561,21 @@ impl OrbsiApp {
                     },
                     move |(sample, alive)| Message::TrafficSampleReady(generation, sample, alive),
                 )
+            }
+            Message::WakeRecoveryDone(generation, recovered) => {
+                self.wake_recovering = false;
+                if generation != self.connect_gen || !self.is_connected() || self.quitting {
+                    return;
+                }
+                self.last_poll_mono = Some(Instant::now());
+                self.last_poll_wall = Some(SystemTime::now());
+                self.traffic_miss_count = 0;
+                if recovered {
+                    self.probe_active_node();
+                } else if let Some(raw_yaml) = self.active_raw_yaml.clone() {
+                    self.start_connect_internal(raw_yaml, false);
+                    self.banner_msg = Some((false, "系统唤醒后正在自动恢复 TUN 连接…".to_string()));
+                }
             }
             Message::TrafficSampleReady(generation, maybe_sample, alive) => {
                 if generation != self.connect_gen {
@@ -2205,8 +2628,26 @@ impl OrbsiApp {
     fn new_connection_generation(&mut self) {
         self.applying_providers = false;
         self.batch_probe.invalidate();
+        self.ai_batch_probe.invalidate();
         self.node_switch = NodeSwitch::default();
+        self.ai_node_switch = NodeSwitch::default();
         self.connect_gen = self.connect_gen.wrapping_add(1);
+    }
+
+    fn load_ai_profile(&mut self, id: String, reload_if_connected: bool) {
+        self.ai_load_gen = self.ai_load_gen.wrapping_add(1);
+        let gen_id = self.ai_load_gen;
+        let paths = self.paths.clone();
+        let saved = self.settings.ai_selected_node.clone();
+        let target = id.clone();
+        self.perform(
+            async move {
+                tokio::task::spawn_blocking(move || LoadedProfile::restore(&paths, &target, saved))
+                    .await
+                    .unwrap_or_else(|_| Err("AI 专线配置加载未完成".into()))
+            },
+            move |result| Message::AiProfileLoaded(gen_id, id, reload_if_connected, result),
+        );
     }
 
     fn probe_active_node(&mut self) {
@@ -2238,6 +2679,9 @@ impl OrbsiApp {
     fn start_connect_internal(&mut self, raw_yaml: Arc<String>, allow_uac: bool) {
         self.settle_mode_preference();
         self.traffic_pending = false;
+        self.wake_recovering = false;
+        self.last_poll_mono = None;
+        self.last_poll_wall = None;
         #[cfg(target_os = "android")]
         {
             self.app_proxy_dirty = false;
@@ -2269,6 +2713,9 @@ impl OrbsiApp {
     fn start_disconnect(&mut self) {
         self.settle_mode_preference();
         self.traffic_pending = false;
+        self.wake_recovering = false;
+        self.last_poll_mono = None;
+        self.last_poll_wall = None;
         #[cfg(target_os = "android")]
         {
             self.app_proxy_dirty = false;
@@ -2315,8 +2762,9 @@ impl OrbsiApp {
 
     fn refresh_busy(&self) -> bool {
         self.quitting || self.loading_initial || self.importing_busy || self.pending_profile.is_some()
-            || self.is_connecting() || self.testing_delays() || self.applying_providers
-            || self.node_switch.writing.is_some() || self.mode_request.is_some()
+            || self.is_connecting() || self.testing_delays() || self.testing_ai_delays()
+            || self.applying_providers || self.node_switch.writing.is_some()
+            || self.ai_node_switch.writing.is_some() || self.mode_request.is_some()
     }
 
     pub(super) fn next_refresh(&self) -> Option<Refresh> {
@@ -2347,7 +2795,9 @@ impl OrbsiApp {
 
     fn publish_scheduled(&mut self, task: Refresh, import: PreparedImport) {
         let active = self.settings.active_profile_id.as_ref() == Some(&task.id);
+        let is_ai = self.settings.ai_profile_id.as_ref() == Some(&task.id);
         let changed = active && self.active_raw_yaml.as_ref() != Some(&import.profile.raw);
+        let ai_changed = is_ai && self.ai_raw_yaml.as_ref() != Some(&import.profile.raw);
         if import.staged.publish().is_err() {
             self.defer_refresh(&task);
             self.banner_msg = Some((true, "订阅更新未能保存，稍后重试".into()));
@@ -2356,11 +2806,45 @@ impl OrbsiApp {
             if active { self.providers_due = import.profile.next_refresh; }
             if task.kind == RefreshKind::Subscription { self.subscription_retry.remove(&task.id); }
             // The quota can change independently of the actual node list.
-            if let Some(slot) = self.profiles.iter_mut().find(|p| p.id == task.id) && *slot != import.meta {
-                *slot = import.meta;
-                if self.paths.save_profiles_index(&self.profiles).is_err() {
-                    self.banner_msg = Some((true, "订阅信息保存失败".into()));
+            if let Some(slot) = self.profiles.iter_mut().find(|p| p.id == task.id) {
+                let keep_custom = slot.custom_name;
+                let prev_name = slot.name.clone();
+                let keep_auto_hours = slot.auto_update_hours;
+                let mut next_meta = import.meta;
+                if keep_custom {
+                    next_meta.name = prev_name;
+                    next_meta.custom_name = true;
                 }
+                next_meta.auto_update_hours = keep_auto_hours;
+                if *slot != next_meta {
+                    *slot = next_meta;
+                    if self.paths.save_profiles_index(&self.profiles).is_err() {
+                        self.banner_msg = Some((true, "订阅信息保存失败".into()));
+                    }
+                }
+            }
+        }
+        if ai_changed {
+            self.ai_batch_probe.invalidate();
+            self.ai_nodes = import.profile.nodes.clone();
+            self.ai_raw_yaml = Some(import.profile.raw.clone());
+            let kept = self
+                .settings
+                .ai_selected_node
+                .as_ref()
+                .filter(|sel| import.profile.nodes.iter().any(|n| &n.name == *sel))
+                .cloned()
+                .or_else(|| import.profile.selected.clone());
+            self.settings.ai_selected_node = kept;
+            self.save_settings_quiet();
+            if !changed && self.is_connected() && let Some(raw) = self.active_raw_yaml.clone() {
+                let engine = self.engine.clone();
+                let settings = self.settings.clone();
+                let operation = engine.current_operation();
+                self.perform(
+                    async move { engine.reload_providers(operation, &raw, &settings).await },
+                    |_| Message::Noop,
+                );
             }
         }
         if !changed { return; }
@@ -2425,11 +2909,13 @@ impl OrbsiApp {
         let title = if let Some(slot) = self.profiles.iter_mut().find(|p| p.id == id) {
             let keep_custom = slot.custom_name;
             let prev_name = slot.name.clone();
+            let keep_auto_hours = slot.auto_update_hours;
             *slot = import.meta;
             if keep_custom {
                 slot.name = prev_name;
                 slot.custom_name = true;
             }
+            slot.auto_update_hours = keep_auto_hours;
             slot.name.clone()
         } else {
             let t = import.meta.name.clone();
@@ -2437,6 +2923,22 @@ impl OrbsiApp {
             t
         };
         if let Err(e) = self.paths.save_profiles_index(&self.profiles) { return self.import_error(e); }
+        let is_ai_profile = self.settings.ai_profile_id.as_ref() == Some(&id);
+        let ai_yaml_changed = is_ai_profile && self.ai_raw_yaml.as_ref() != Some(&import.profile.raw);
+        if is_ai_profile {
+            self.ai_batch_probe.invalidate();
+            self.ai_nodes = import.profile.nodes.clone();
+            self.ai_raw_yaml = Some(import.profile.raw.clone());
+            let kept = self
+                .settings
+                .ai_selected_node
+                .as_ref()
+                .filter(|sel| import.profile.nodes.iter().any(|n| &n.name == *sel))
+                .cloned()
+                .or_else(|| import.profile.selected.clone());
+            self.settings.ai_selected_node = kept;
+            self.save_settings_quiet();
+        }
         let current = self.profile_epoch.load(Ordering::Relaxed) == epoch;
         let activating_same = self.pending_profile.as_ref() == Some(&id);
         if !current && !activating_same &&
@@ -2446,6 +2948,16 @@ impl OrbsiApp {
             let active = self.settings.active_profile_id.as_ref() == Some(&id);
             if !active || self.active_raw_yaml.as_ref() == Some(&import.profile.raw) {
                 if active { self.providers_due = import.profile.next_refresh; }
+                if ai_yaml_changed && (self.is_connected() || self.is_connecting())
+                    && let Some(raw) = self.active_raw_yaml.clone()
+                {
+                    self.start_connect(raw);
+                    self.banner_msg = Some((
+                        false,
+                        format!("已更新 AI 专线「{title}」（{count} 个节点），正在重载连接…"),
+                    ));
+                    return;
+                }
                 self.banner_msg = Some((false, if import.unavailable > 0 {
                     format!("已保留可用缓存，{} 个来源暂不可用", import.unavailable)
                 } else { format!("已更新「{title}」，共 {count} 个节点") }));
@@ -2549,7 +3061,16 @@ fn mac_monitor(display: &nsh_core::desktop::Display) -> crate::window_plan::Moni
 
 #[cfg(test)]
 mod batch_tests {
-    use super::{BatchProbe, NodeSwitch, missed_health_check};
+    use super::{BatchProbe, NodeSwitch, detect_sleep_wake_jump, missed_health_check};
+    use std::time::Duration;
+
+    #[test]
+    fn sleep_wake_detector_distinguishes_normal_ticks_from_system_sleep() {
+        assert!(!detect_sleep_wake_jump(Duration::from_secs(1), Duration::from_secs(1)));
+        assert!(!detect_sleep_wake_jump(Duration::from_secs(1), Duration::from_secs(3)));
+        assert!(detect_sleep_wake_jump(Duration::from_secs(1), Duration::from_secs(30)));
+        assert!(detect_sleep_wake_jump(Duration::from_secs(30), Duration::from_secs(30)));
+    }
 
     #[test]
     fn switching_keeps_only_latest_click_including_return_to_original() {

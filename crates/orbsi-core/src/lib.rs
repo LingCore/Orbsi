@@ -10,7 +10,7 @@ pub mod updater;
 pub mod win_net;
 
 #[cfg(target_os = "macos")]
-mod macos;
+pub mod macos;
 #[cfg(target_os = "android")]
 pub mod android;
 #[cfg(target_os = "android")]

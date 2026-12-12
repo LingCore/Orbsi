@@ -40,7 +40,12 @@ pub fn is_process_elevated() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn is_process_elevated() -> bool {
+    crate::macos::is_process_elevated()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn is_process_elevated() -> bool {
     false
 }
@@ -111,7 +116,12 @@ pub fn query_helper_state() -> HelperServiceState {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn query_helper_state() -> HelperServiceState {
+    crate::macos::query_helper_state()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn query_helper_state() -> HelperServiceState {
     HelperServiceState::NotInstalled
 }
@@ -292,7 +302,12 @@ pub fn detect_system_proxy_warning() -> Option<String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn detect_system_proxy_warning() -> Option<String> {
+    crate::macos::detect_system_proxy_warning()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn detect_system_proxy_warning() -> Option<String> {
     None
 }
@@ -318,7 +333,12 @@ pub fn flush_windows_dns_cache() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn flush_windows_dns_cache() {
+    crate::macos::flush_dns_cache();
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn flush_windows_dns_cache() {}
 
 /// Checks whether the named Windows TUN network interface (e.g. `"Orbsi"`) is currently
@@ -358,7 +378,12 @@ pub fn is_tun_adapter_up(alias: &str) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn is_tun_adapter_up(_alias: &str) -> bool {
+    crate::macos::is_tun_adapter_up()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn is_tun_adapter_up(_alias: &str) -> bool {
     true
 }
@@ -410,7 +435,12 @@ pub fn has_operational_physical_nic() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn has_operational_physical_nic() -> bool {
+    crate::macos::has_operational_physical_nic()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn has_operational_physical_nic() -> bool {
     true
 }

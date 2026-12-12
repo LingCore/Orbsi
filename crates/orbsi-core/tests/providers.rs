@@ -309,6 +309,7 @@ fn runtime_and_delay_probes_use_one_node_list() {
                 override_dns: false,
                 selected_node: Some("JP".into()),
                 global_rules_yaml: Some(DEFAULT_GLOBAL_RULES_YAML.into()),
+                ai_outlet: None,
             },
         )
         .unwrap();

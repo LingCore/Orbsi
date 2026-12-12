@@ -92,14 +92,36 @@ pub fn locate_and_verify_core(paths: &AppPaths) -> Result<LocatedCore, String> {
     Err("未找到 Mihomo 内核 (core/mihomo.exe)，请确认安装包完整".to_string())
 }
 
-/// Locates `orbsi-helper.exe` next to the running `orbsi.exe` or in workspace target.
+/// Pinned SHA-256 of the official Mihomo v1.19.34 darwin-arm64 core binary.
+pub const MACOS_MIHOMO_SHA256: &str =
+    "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34";
+
+/// Locates the bundled privileged helper next to the running binary.
 pub fn locate_helper_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    let sibling = dir.join("orbsi-helper.exe");
-    if sibling.is_file() {
-        return Some(sibling);
+    #[cfg(windows)]
+    {
+        let sibling = dir.join("orbsi-helper.exe");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
     }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(contents) = dir.parent() {
+            let bundled = contents.join("Resources").join("core").join("orbsi-helper");
+            if bundled.is_file() {
+                return Some(bundled);
+            }
+        }
+        let sibling = dir.join("orbsi-helper");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = dir;
     None
 }
 
@@ -109,7 +131,7 @@ pub fn locate_and_verify_core(_: &AppPaths) -> Result<LocatedCore, String> {
     let (path, checksum) = {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let contents = exe.parent().and_then(Path::parent).ok_or("无法定位应用资源")?;
-        (contents.join("Resources/core/mihomo"), "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34")
+        (contents.join("Resources/core/mihomo"), MACOS_MIHOMO_SHA256)
     };
     #[cfg(target_os = "android")]
     let (path, checksum) = (crate::android::native_library_dir()?.join("libmihomo.so"),

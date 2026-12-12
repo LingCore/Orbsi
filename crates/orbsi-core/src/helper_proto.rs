@@ -8,6 +8,12 @@ pub const HELPER_RUNTIME_REG_SUBKEY: &str =
 pub const HELPER_PORT_REG_VALUE: &str = "Port";
 pub const HELPER_INSTALL_DIR_REL: &str = r"Orbsi\Helper";
 
+pub const MACOS_HELPER_LABEL: &str = "dev.lingcore.orbsi.helper";
+pub const MACOS_HELPER_PLIST_PATH: &str = "/Library/LaunchDaemons/dev.lingcore.orbsi.helper.plist";
+pub const MACOS_HELPER_INSTALL_DIR: &str = "/Library/Application Support/Orbsi";
+pub const MACOS_HELPER_SOCKET_PATH: &str = "/var/run/orbsi-helper.sock";
+pub const MACOS_LAUNCH_AGENT_LABEL: &str = "dev.lingcore.orbsi.agent";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelperPingResponse {
     pub version: u32,

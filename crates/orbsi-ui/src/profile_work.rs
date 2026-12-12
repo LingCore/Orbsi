@@ -149,6 +149,7 @@ pub fn prepare(
         updated_at_secs: now_epoch_secs(),
         subscription,
         custom_name: false,
+        auto_update_hours: None,
     };
     let staged = Arc::new(paths.stage_profile_yaml(&meta.id, &snapshot.saved)?);
     Ok(PreparedImport {
@@ -236,6 +237,7 @@ pub async fn refresh(
         RefreshKind::Providers => (ImportInput::Due, meta.name),
     };
     let keep_custom_name = meta.custom_name;
+    let keep_auto_update_hours = meta.auto_update_hours;
     tokio::task::spawn_blocking(move || {
         let mut import = prepare(
             paths,
@@ -247,6 +249,7 @@ pub async fn refresh(
             default_user_agent,
         )?;
         import.meta.custom_name = keep_custom_name;
+        import.meta.auto_update_hours = keep_auto_update_hours;
         if kind == RefreshKind::Providers {
             // Child refreshes must not postpone the parent or erase its usage.
             import.meta.updated_at_secs = meta.updated_at_secs;
@@ -291,6 +294,7 @@ mod tests {
                 ..Default::default()
             }),
             custom_name: false,
+            auto_update_hours: None,
         };
         let profiles = [make("main", 2), make("other", 1), make("manual", 0)];
         let mut retry = HashMap::new();

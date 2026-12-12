@@ -1,125 +1,610 @@
 use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    io::Read,
-    os::unix::net::{UnixListener, UnixStream},
-    path::Path,
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
+use std::ffi::CStr;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
-const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/orbsi-tunnel"));
-pub struct Session {
-    socket: Option<UnixStream>,
-    authorization: Option<Child>,
-}
-impl Session {
-    pub fn shutdown(mut self) {
-        self.socket.take();
-        if let Some(mut child) = self.authorization.take() {
-            let _ = child.wait();
-        }
-    }
-}
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.socket.take();
-        if let Some(mut child) = self.authorization.take() {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-    }
-}
-fn quote(s: &str) -> String {
+use crate::core_binary::{sha256_file, MACOS_MIHOMO_SHA256};
+use crate::helper_proto::{
+    HelperPingResponse, HelperStartRequest, HelperStartResponse, HelperStopResponse,
+    HELPER_PROTOCOL_VERSION, MACOS_HELPER_INSTALL_DIR, MACOS_HELPER_LABEL,
+    MACOS_HELPER_PLIST_PATH, MACOS_HELPER_SOCKET_PATH, MACOS_LAUNCH_AGENT_LABEL,
+};
+use crate::win_net::HelperServiceState;
+
+fn quote_sh(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-pub fn start(
-    core: &Path,
-    home: &Path,
-    config: &Path,
-    log: &Path,
-    ipv6: bool,
-) -> Result<Session, String> {
-    start_inner(core, home, config, log, ipv6).map_err(|e| format!("无法建立 macOS TUN 连接：{e}"))
-}
-fn start_inner(
-    core: &Path,
-    home: &Path,
-    config: &Path,
-    log: &Path,
-    ipv6: bool,
-) -> std::io::Result<Session> {
-    let tmp = tempfile::Builder::new()
-        .prefix("orbsi-")
-        .tempdir_in("/tmp")?;
-    let helper = tmp.path().join("helper");
-    fs::write(&helper, HELPER)?;
-    let socket = tmp.path().join("control");
-    let listener = UnixListener::bind(&socket)?;
-    listener.set_nonblocking(true)?;
-    let args = [socket.as_path(), core, home, config, log].map(|p| quote(&p.to_string_lossy()));
-    let [socket, core, home, config, log] = args;
-    // Authorize the embedded helper only. Stage it privately and verify its bytes before exec.
-    let command = format!(
-        r#"set -eu
-d=$(/usr/bin/mktemp -d /private/tmp/orbsi-root.XXXXXXXX)
-trap '/bin/rm -rf "$d"' EXIT
-/usr/bin/install -m 0500 {} "$d/helper"
-cd "$d"
-echo '{}  helper' | /usr/bin/shasum -a 256 -c - >/dev/null
-./helper {socket} {} {core} {home} {config} {log} {}"#,
-        quote(&helper.to_string_lossy()),
-        format_args!("{:x}", Sha256::digest(HELPER)),
-        std::process::id(),
-        if ipv6 { "6" } else { "4" }
-    );
-    let child = Command::new("/usr/bin/osascript")
-        .args(["-e", "on run argv", "-e", "do shell script (item 1 of argv) with administrator privileges with prompt \"Orbsi 需要创建虚拟网卡并设置路由。\"", "-e", "end run", "--"])
-        .arg(command).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-    let mut session = Session {
-        socket: None,
-        authorization: Some(child),
+fn send_unix_http(
+    socket_path: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), String> {
+    let mut stream = UnixStream::connect(socket_path)
+        .map_err(|e| format!("连接 macOS TUN 服务失败: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let payload = body.unwrap_or(&[]);
+    let header = if payload.is_empty() {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+    } else {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
     };
-    let deadline = Instant::now() + Duration::from_secs(90);
+    stream
+        .write_all(header.as_bytes())
+        .map_err(|e| format!("发送 TUN 服务请求头失败: {e}"))?;
+    if !payload.is_empty() {
+        stream
+            .write_all(payload)
+            .map_err(|e| format!("发送 TUN 服务请求体失败: {e}"))?;
+    }
+    let _ = stream.flush();
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("读取 TUN 服务响应状态失败: {e}"))?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| "TUN 服务返回无效 HTTP 响应".to_string())?;
+
+    let mut content_len: Option<usize> = None;
     loop {
-        match listener.accept() {
-            Ok((mut socket, _)) => {
-                use std::os::fd::AsRawFd;
-                let (mut uid, mut gid) = (0, 0);
-                if unsafe { libc::getpeereid(socket.as_raw_fd(), &mut uid, &mut gid) } != 0
-                    || uid != 0
-                {
-                    continue;
-                }
-                socket.set_read_timeout(Some(Duration::from_secs(10)))?;
-                let mut ready = [0];
-                socket.read_exact(&mut ready)?;
-                if ready != *b"R" {
-                    return Err(std::io::Error::other("虚拟网卡未就绪"));
-                }
-                session.socket = Some(socket);
-                return Ok(session);
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("读取 TUN 服务响应头失败: {e}"))?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse::<usize>().ok();
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
-            Err(e) => return Err(e),
         }
-        if session
-            .authorization
-            .as_mut()
-            .unwrap()
-            .try_wait()?
-            .is_some()
-        {
-            return Err(std::io::Error::other("系统授权被取消，或虚拟网卡创建失败"));
+    }
+
+    let mut resp_body = Vec::new();
+    if let Some(len) = content_len {
+        let capped = len.min(256 * 1024);
+        resp_body.resize(capped, 0);
+        reader
+            .read_exact(&mut resp_body)
+            .map_err(|e| format!("读取 TUN 服务响应体失败: {e}"))?;
+    } else {
+        reader
+            .take(256 * 1024)
+            .read_to_end(&mut resp_body)
+            .map_err(|e| format!("读取 TUN 服务响应失败: {e}"))?;
+    }
+
+    Ok((status, resp_body))
+}
+
+pub fn helper_ping_at(socket_path: &Path) -> Result<HelperPingResponse, String> {
+    let (status, body) = send_unix_http(socket_path, "GET", "/ping", None, Duration::from_secs(2))?;
+    if status != 200 {
+        return Err(format!("TUN 服务拒绝访问 (HTTP {status})"));
+    }
+    let parsed: HelperPingResponse =
+        serde_json::from_slice(&body).map_err(|e| format!("解析 TUN 服务状态失败: {e}"))?;
+    if parsed.version != HELPER_PROTOCOL_VERSION {
+        return Err("TUN 服务协议版本不匹配，需要重新安装".to_string());
+    }
+    Ok(parsed)
+}
+
+pub fn helper_ping() -> Result<HelperPingResponse, String> {
+    helper_ping_at(Path::new(MACOS_HELPER_SOCKET_PATH))
+}
+
+pub fn helper_start_at(socket_path: &Path, req: &HelperStartRequest) -> Result<u32, String> {
+    let payload =
+        serde_json::to_vec(req).map_err(|e| format!("序列化 TUN 服务启动请求失败: {e}"))?;
+    let (status, body) = send_unix_http(
+        socket_path,
+        "POST",
+        "/start",
+        Some(&payload),
+        Duration::from_secs(6),
+    )?;
+    if status != 200 {
+        return Err(format!("TUN 服务拒绝启动请求 (HTTP {status})"));
+    }
+    let parsed: HelperStartResponse =
+        serde_json::from_slice(&body).map_err(|e| format!("解析 TUN 服务响应失败: {e}"))?;
+    if parsed.ok {
+        Ok(parsed.core_pid.unwrap_or(0))
+    } else {
+        Err(parsed
+            .error
+            .unwrap_or_else(|| "TUN 服务启动内核失败".to_string()))
+    }
+}
+
+pub fn helper_start(home_dir: &Path, config_path: &Path) -> Result<u32, String> {
+    let req = HelperStartRequest {
+        home_dir: home_dir.to_string_lossy().into_owned(),
+        config_path: config_path.to_string_lossy().into_owned(),
+        client_pid: std::process::id(),
+    };
+    helper_start_at(Path::new(MACOS_HELPER_SOCKET_PATH), &req)
+}
+
+pub fn helper_stop_at(socket_path: &Path) -> Result<(), String> {
+    let (status, body) =
+        send_unix_http(socket_path, "POST", "/stop", None, Duration::from_secs(4))?;
+    if status != 200 {
+        return Err(format!("停止 TUN 服务失败 (HTTP {status})"));
+    }
+    let _ = serde_json::from_slice::<HelperStopResponse>(&body);
+    Ok(())
+}
+
+pub fn helper_stop() -> Result<(), String> {
+    helper_stop_at(Path::new(MACOS_HELPER_SOCKET_PATH))
+}
+
+pub fn helper_flush_dns() -> Result<(), String> {
+    let (status, _) = send_unix_http(
+        Path::new(MACOS_HELPER_SOCKET_PATH),
+        "POST",
+        "/flush-dns",
+        None,
+        Duration::from_secs(3),
+    )?;
+    if status == 200 {
+        Ok(())
+    } else {
+        Err(format!("刷新 DNS 失败 (HTTP {status})"))
+    }
+}
+
+pub fn query_helper_state() -> HelperServiceState {
+    if helper_ping().is_ok() {
+        return HelperServiceState::Running { port: 0 };
+    }
+    if Path::new(MACOS_HELPER_PLIST_PATH).is_file() {
+        HelperServiceState::InstalledStopped
+    } else {
+        HelperServiceState::NotInstalled
+    }
+}
+
+pub fn is_process_elevated() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Runs a one-time macOS administrator prompt to install `dev.lingcore.orbsi.helper` as a
+/// persistent LaunchDaemon. Subsequent TUN connects and autostart require zero password prompts.
+pub fn install_helper_via_prompt(helper_exe: &Path, core_exe: &Path) -> Result<(), String> {
+    let core_sha = sha256_file(core_exe)?;
+    if !core_sha.eq_ignore_ascii_case(MACOS_MIHOMO_SHA256) {
+        return Err("应用内的 Mihomo 内核 SHA-256 校验失败".to_string());
+    }
+    let helper_bytes =
+        fs::read(helper_exe).map_err(|e| format!("读取 macOS TUN 服务程序失败: {e}"))?;
+    let helper_sha = format!("{:x}", Sha256::digest(&helper_bytes));
+
+    let base = dirs::data_local_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
+    let allowed_root = base.join("Orbsi");
+    fs::create_dir_all(&allowed_root).map_err(|e| format!("创建应用数据目录失败: {e}"))?;
+
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+
+    let script = format!(
+        r#"set -eu
+d=$(/usr/bin/mktemp -d /private/tmp/orbsi-install.XXXXXXXX)
+trap '/bin/rm -rf "$d"' EXIT
+/usr/bin/install -m 0500 {helper_src} "$d/orbsi-helper"
+cd "$d"
+echo '{helper_sha}  orbsi-helper' | /usr/bin/shasum -a 256 -c - >/dev/null
+./orbsi-helper --install --owner-uid {uid} --owner-gid {gid} --allowed-root {allowed_root} --core {core_src}"#,
+        helper_src = quote_sh(&helper_exe.to_string_lossy()),
+        allowed_root = quote_sh(&allowed_root.to_string_lossy()),
+        core_src = quote_sh(&core_exe.to_string_lossy()),
+    );
+
+    run_osascript_admin(
+        &script,
+        "Orbsi 需要一次性安装本地 TUN 权限服务（安装后日常开关不再弹窗）。",
+    )
+}
+
+/// Uninstalls the persistent macOS LaunchDaemon and cleans up `/Library/Application Support/Orbsi`.
+pub fn uninstall_helper_via_prompt(helper_exe: Option<&Path>) -> Result<(), String> {
+    let installed_helper = Path::new(MACOS_HELPER_INSTALL_DIR).join("orbsi-helper");
+    let script = if installed_helper.is_file() {
+        format!(
+            "set -eu\n{} --uninstall",
+            quote_sh(&installed_helper.to_string_lossy())
+        )
+    } else if let Some(exe) = helper_exe.filter(|p| p.is_file()) {
+        let bytes = fs::read(exe).map_err(|e| format!("读取服务程序失败: {e}"))?;
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        format!(
+            r#"set -eu
+d=$(/usr/bin/mktemp -d /private/tmp/orbsi-uninstall.XXXXXXXX)
+trap '/bin/rm -rf "$d"' EXIT
+/usr/bin/install -m 0500 {exe} "$d/orbsi-helper"
+cd "$d"
+echo '{sha}  orbsi-helper' | /usr/bin/shasum -a 256 -c - >/dev/null
+./orbsi-helper --uninstall"#,
+            exe = quote_sh(&exe.to_string_lossy()),
+        )
+    } else {
+        format!(
+            "set -eu\n/bin/launchctl bootout system/{label} 2>/dev/null || true\n/bin/rm -f {plist} {sock}\n/bin/rm -rf {dir}\n/usr/bin/dscacheutil -flushcache 2>/dev/null || true\n/usr/bin/killall -HUP mDNSResponder 2>/dev/null || true",
+            label = MACOS_HELPER_LABEL,
+            plist = quote_sh(MACOS_HELPER_PLIST_PATH),
+            sock = quote_sh(MACOS_HELPER_SOCKET_PATH),
+            dir = quote_sh(MACOS_HELPER_INSTALL_DIR),
+        )
+    };
+
+    run_osascript_admin(
+        &script,
+        "Orbsi 需要管理员权限以卸载本地 TUN 权限服务。",
+    )
+}
+
+fn run_osascript_admin(script: &str, prompt: &str) -> Result<(), String> {
+    let prompt_escaped = prompt.replace('\\', "\\\\").replace('"', "\\\"");
+    let osascript_line = format!(
+        "do shell script (item 1 of argv) with administrator privileges with prompt \"{prompt_escaped}\""
+    );
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-e", "on run argv", "-e", &osascript_line, "-e", "end run", "--"])
+        .arg(script)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("调用 macOS 授权窗口失败: {e}"))?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("canceled") || lower.contains("cancelled") || stderr.contains("(-128)") {
+        return Err("已取消管理员授权，无法完成 Orbsi TUN 服务操作".to_string());
+    }
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        Err("管理员授权执行失败，请重试".to_string())
+    } else {
+        Err(format!("管理员授权执行失败: {detail}"))
+    }
+}
+
+/// Flushes macOS DNS cache via the privileged helper (both `dscacheutil` and `mDNSResponder`)
+/// or falls back to unprivileged `dscacheutil -flushcache`.
+pub fn flush_dns_cache() {
+    if helper_flush_dns().is_ok() {
+        return;
+    }
+    let _ = Command::new("/usr/bin/dscacheutil")
+        .arg("-flushcache")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// READ-ONLY check of macOS system proxy settings via `scutil --proxy`.
+/// Helps catch leftover HTTP/HTTPS/SOCKS/PAC proxies from FlClash or other proxy apps.
+pub fn detect_system_proxy_warning() -> Option<String> {
+    let out = Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_scutil_proxy_output(&text)
+}
+
+pub(crate) fn parse_scutil_proxy_output(raw: &str) -> Option<String> {
+    let mut http_en = false;
+    let mut http_host = String::new();
+    let mut http_port = String::new();
+    let mut https_en = false;
+    let mut https_host = String::new();
+    let mut https_port = String::new();
+    let mut socks_en = false;
+    let mut socks_host = String::new();
+    let mut socks_port = String::new();
+    let mut pac_en = false;
+
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "HTTPEnable" => http_en = val == "1",
+            "HTTPProxy" => http_host = val.to_string(),
+            "HTTPPort" => http_port = val.to_string(),
+            "HTTPSEnable" => https_en = val == "1",
+            "HTTPSProxy" => https_host = val.to_string(),
+            "HTTPSPort" => https_port = val.to_string(),
+            "SOCKSEnable" => socks_en = val == "1",
+            "SOCKSProxy" => socks_host = val.to_string(),
+            "SOCKSPort" => socks_port = val.to_string(),
+            "ProxyAutoConfigEnable" => pac_en = val == "1",
+            _ => {}
         }
-        if Instant::now() > deadline {
-            if let Some(child) = session.authorization.as_mut() {
-                let _ = child.kill();
+    }
+
+    let mut active = Vec::new();
+    if http_en {
+        if !http_host.is_empty() && !http_port.is_empty() {
+            active.push(format!("HTTP {http_host}:{http_port}"));
+        } else {
+            active.push("HTTP".to_string());
+        }
+    }
+    if https_en {
+        let ep = format!("{https_host}:{https_port}");
+        let same_as_http = http_en && https_host == http_host && https_port == http_port;
+        if !same_as_http {
+            if !https_host.is_empty() && !https_port.is_empty() {
+                active.push(format!("HTTPS {ep}"));
+            } else {
+                active.push("HTTPS".to_string());
             }
-            return Err(std::io::Error::other("等待系统授权超时"));
         }
-        std::thread::sleep(Duration::from_millis(80));
+    }
+    if socks_en {
+        if !socks_host.is_empty() && !socks_port.is_empty() {
+            active.push(format!("SOCKS {socks_host}:{socks_port}"));
+        } else {
+            active.push("SOCKS".to_string());
+        }
+    }
+    if pac_en {
+        active.push("PAC".to_string());
+    }
+
+    if active.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "检测到 macOS 系统代理已开启（{}），请关闭 FlClash 或其他代理软件的系统代理以免冲突",
+        active.join(" / ")
+    ))
+}
+
+/// Checks whether a live `utun*` interface with Orbsi's virtual TUN address (`198.18.0.1`)
+/// is UP and RUNNING.
+pub fn is_tun_adapter_up() -> bool {
+    let target_ip = Ipv4Addr::new(198, 18, 0, 1);
+    let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut addrs) } != 0 || addrs.is_null() {
+        return false;
+    }
+    let mut found = false;
+    let mut cur = addrs;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        let flags = ifa.ifa_flags as i32;
+        let up = (flags & libc::IFF_UP) != 0 && (flags & libc::IFF_RUNNING) != 0;
+        if up && !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+            let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
+            if name.starts_with("utun") {
+                let sa = unsafe { &*ifa.ifa_addr };
+                if sa.sa_family as i32 == libc::AF_INET {
+                    let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    if ip == target_ip {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(addrs) };
+    found
+}
+
+/// Checks whether at least one physical Ethernet / Wi-Fi interface (`en*`) is UP, RUNNING,
+/// and holds a usable non-link-local IP address.
+pub fn has_operational_physical_nic() -> bool {
+    let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut addrs) } != 0 || addrs.is_null() {
+        return true;
+    }
+    let mut found = false;
+    let mut cur = addrs;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        let flags = ifa.ifa_flags as i32;
+        let up = (flags & libc::IFF_UP) != 0
+            && (flags & libc::IFF_RUNNING) != 0
+            && (flags & libc::IFF_LOOPBACK) == 0;
+        if up && !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+            let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
+            if name.starts_with("en") {
+                let sa = unsafe { &*ifa.ifa_addr };
+                match sa.sa_family as i32 {
+                    libc::AF_INET => {
+                        let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
+                            found = true;
+                            break;
+                        }
+                    }
+                    libc::AF_INET6 => {
+                        let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+                        let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                        let seg0 = ip.segments()[0];
+                        let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                        if !ip.is_loopback() && !is_link_local && !ip.is_unspecified() {
+                            found = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(addrs) };
+    found
+}
+
+/// Sums received and transmitted bytes across operational physical interfaces (`en*`)
+/// so the floating speed bar can display live throughput even while disconnected.
+pub fn read_system_nic_totals() -> Option<(u64, u64)> {
+    let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut addrs) } != 0 || addrs.is_null() {
+        return None;
+    }
+    let mut rx: u64 = 0;
+    let mut tx: u64 = 0;
+    let mut saw_any = false;
+    let mut cur = addrs;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        let flags = ifa.ifa_flags as i32;
+        let up = (flags & libc::IFF_UP) != 0
+            && (flags & libc::IFF_RUNNING) != 0
+            && (flags & libc::IFF_LOOPBACK) == 0;
+        if up && !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() && !ifa.ifa_data.is_null() {
+            let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
+            let sa = unsafe { &*ifa.ifa_addr };
+            if name.starts_with("en") && sa.sa_family as i32 == libc::AF_LINK {
+                let data = unsafe { &*(ifa.ifa_data as *const libc::if_data) };
+                rx = rx.saturating_add(u64::from(data.ifi_ibytes));
+                tx = tx.saturating_add(u64::from(data.ifi_obytes));
+                saw_any = true;
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(addrs) };
+    saw_any.then_some((rx, tx))
+}
+
+fn launch_agent_plist_path() -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    Some(
+        home.join("Library")
+            .join("LaunchAgents")
+            .join(format!("{MACOS_LAUNCH_AGENT_LABEL}.plist")),
+    )
+}
+
+pub fn is_autostart_enabled() -> bool {
+    launch_agent_plist_path().is_some_and(|p| p.is_file())
+}
+
+pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
+    let path = launch_agent_plist_path()
+        .ok_or_else(|| "无法定位用户 LaunchAgents 目录".to_string())?;
+    if !enabled {
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| format!("关闭开机自启失败: {e}"))?;
+        }
+        return Ok(());
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 LaunchAgents 目录失败: {e}"))?;
+    }
+    let escaped_exe = exe
+        .to_string_lossy()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;");
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{MACOS_LAUNCH_AGENT_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{escaped_exe}</string>
+        <string>--autostart</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+</dict>
+</plist>
+"#
+    );
+    let tmp = path.with_extension("plist.tmp");
+    fs::write(&tmp, plist.as_bytes()).map_err(|e| format!("写入开机自启配置失败: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("保存开机自启配置失败: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_scutil_proxy_states_accurately() {
+        let off = r#"<dictionary> {
+  FTPPassive : 1
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  ProxyAutoConfigEnable : 0
+  SOCKSEnable : 0
+}"#;
+        assert_eq!(parse_scutil_proxy_output(off), None);
+
+        let flclash = r#"<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7890
+  SOCKSProxy : 127.0.0.1
+}"#;
+        let msg = parse_scutil_proxy_output(flclash).expect("should detect active proxy");
+        assert!(msg.contains("HTTP 127.0.0.1:7890"));
+        assert!(msg.contains("SOCKS 127.0.0.1:7890"));
+        assert!(!msg.contains("HTTPS 127.0.0.1:7890"), "deduplicates identical HTTPS endpoint");
+
+        let pac = r#"<dictionary> {
+  HTTPEnable : 0
+  ProxyAutoConfigEnable : 1
+  ProxyAutoConfigURLString : http://127.0.0.1:8080/proxy.pac
+}"#;
+        let pac_msg = parse_scutil_proxy_output(pac).expect("should detect PAC");
+        assert!(pac_msg.contains("PAC"));
     }
 }

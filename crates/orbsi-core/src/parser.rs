@@ -1,6 +1,6 @@
 use base64::Engine as _;
 use serde_yaml_ng::{Mapping, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use url::Url;
 
 use crate::config::{NodeItem, ProxyMode};
@@ -10,6 +10,18 @@ pub struct ParsedProfile {
     pub normalized_yaml: String,
     pub nodes: Vec<NodeItem>,
     pub primary_group: String,
+}
+
+/// Optional dedicated AI outlet merged into the runtime Mihomo config alongside the daily profile.
+#[derive(Debug, Clone)]
+pub struct AiOutletConfig {
+    /// Raw YAML of the AI subscription (may be the same or a different profile from daily).
+    pub raw_yaml: String,
+    /// Selected node display name inside the AI subscription.
+    pub selected_node: Option<String>,
+    /// True when the AI subscription is a different profile from the daily subscription.
+    /// When false, the AI `select` group references the daily subscription's nodes directly.
+    pub distinct_profile: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -22,8 +34,12 @@ pub struct RuntimeConfigOptions {
     pub tun_enable: bool,
     pub selected_node: Option<String>,
     /// Optional global rules YAML (`rule-providers` + `rules`) that overrides the subscription's
-    /// bundled rules when `tun_enable == true`. Target `PROXY` is rewritten to `primary_group`.
+    /// bundled rules when `tun_enable == true`. Target `PROXY` is rewritten to `primary_group`,
+    /// and target `AI` is rewritten to `ai_group` (or `primary_group` if no dedicated AI outlet).
     pub global_rules_yaml: Option<String>,
+    /// Optional dedicated AI outlet (can reference another subscription or a separate node in the
+    /// active subscription) used when `tun_enable == true`.
+    pub ai_outlet: Option<AiOutletConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +47,13 @@ pub struct RuntimeConfigResult {
     pub yaml: String,
     pub primary_group: String,
     pub nodes: Vec<NodeItem>,
+    /// Runtime Mihomo `select` group name for the dedicated AI outlet (if configured).
+    pub ai_group: Option<String>,
+    /// Maps each AI subscription display node name -> its actual proxy name inside Mihomo's
+    /// runtime `proxies:` list (handles any name collision with daily nodes).
+    pub ai_node_map: HashMap<String, String>,
+    /// Resolved runtime proxy name initially selected inside `ai_group`.
+    pub ai_initial_node: Option<String>,
     uses_rule_bundle: bool,
 }
 
@@ -227,6 +250,9 @@ pub fn build_runtime_config(
     }
 
     let mut uses_rule_bundle = false;
+    let mut ai_group: Option<String> = None;
+    let mut ai_node_map: HashMap<String, String> = HashMap::new();
+    let mut ai_initial_node: Option<String> = None;
     if !opts.tun_enable {
         // Temporary disconnected speed-test probe: strip remote rule-providers, sub-rules, and
         // imported `dns:` (which may trigger synchronous MMDB/GeoSite downloads via `fallback`)
@@ -243,14 +269,25 @@ pub fn build_runtime_config(
             Value::String("off".into()),
         );
     } else {
+        // Merge optional dedicated AI outlet (either a second subscription or a separate node
+        // inside the active subscription) into a dedicated `select` group before compiling rules.
+        if let Some(ref ai_cfg) = opts.ai_outlet {
+            let injected = inject_ai_outlet(&mut map, &nodes, ai_cfg)?;
+            ai_group = Some(injected.group_name);
+            ai_node_map = injected.node_map;
+            ai_initial_node = injected.initial_node;
+        }
+
         // When global rules are enabled, replace the subscription's rules & rule-providers with
-        // Orbsi's global rules YAML (rewriting target `PROXY` -> `primary_group`) before converting
-        // any remaining unbundled GeoDB rules, hardening rule-providers, and checking PROCESS-*.
+        // Orbsi's global rules YAML (rewriting target `PROXY` -> `primary_group` and `AI` ->
+        // `ai_group.unwrap_or(primary_group)`) before converting any remaining unbundled GeoDB
+        // rules, hardening rule-providers, and checking PROCESS-*.
         if let Some(ref global_yaml) = opts.global_rules_yaml {
-            crate::global_rules::apply_global_rules_to_mapping(
+            crate::global_rules::apply_global_rules_with_ai_to_mapping(
                 &mut map,
                 global_yaml,
                 &primary_group,
+                ai_group.as_deref(),
             )?;
             uses_rule_bundle = crate::rule_bundle::attach(&mut map);
         }
@@ -291,10 +328,10 @@ pub fn build_runtime_config(
         if opts.override_dns {
             map.insert(
                 Value::String("dns".into()),
-                build_stable_redir_dns(opts.ipv6, true, &primary_group),
+                build_stable_redir_dns(opts.ipv6, true, &primary_group, ai_group.as_deref()),
             );
         } else {
-            harden_imported_dns(&mut map, opts.ipv6, &primary_group);
+            harden_imported_dns(&mut map, opts.ipv6, &primary_group, ai_group.as_deref());
         }
     }
 
@@ -311,27 +348,208 @@ pub fn build_runtime_config(
         yaml,
         primary_group,
         nodes,
+        ai_group,
+        ai_node_map,
+        ai_initial_node,
         uses_rule_bundle,
     })
 }
 
-fn build_tun_value(enable: bool, _ipv6: bool) -> Value {
+struct InjectedAiOutlet {
+    group_name: String,
+    node_map: HashMap<String, String>,
+    initial_node: Option<String>,
+}
+
+/// Injects an independent `select` proxy group for the dedicated AI outlet, merging nodes from
+/// another subscription cleanly without clobbering daily proxy names.
+fn inject_ai_outlet(
+    map: &mut Mapping,
+    daily_nodes: &[NodeItem],
+    ai_cfg: &AiOutletConfig,
+) -> Result<InjectedAiOutlet, String> {
+    let mut used: HashSet<String> = [
+        "DIRECT",
+        "REJECT",
+        "REJECT-DROP",
+        "PASS",
+        "PASS-RULE",
+        "GLOBAL",
+        "COMPATIBLE",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    if let Some(proxies) = map.get("proxies").and_then(Value::as_sequence) {
+        for entry in proxies {
+            if let Some(name) = entry.get("name").and_then(Value::as_str) {
+                used.insert(name.trim().to_owned());
+            }
+        }
+    }
+    if let Some(groups) = map.get("proxy-groups").and_then(Value::as_sequence) {
+        for entry in groups {
+            if let Some(name) = entry.get("name").and_then(Value::as_str) {
+                used.insert(name.trim().to_owned());
+            }
+        }
+    }
+
+    let group_name = deduplicate_name("Orbsi-AI", &mut used);
+    let mut node_map: HashMap<String, String> = HashMap::new();
+    let mut group_members: Vec<String> = Vec::new();
+
+    let selected_display = if !ai_cfg.distinct_profile {
+        for n in daily_nodes {
+            node_map.insert(n.name.clone(), n.name.clone());
+            group_members.push(n.name.clone());
+        }
+        ai_cfg
+            .selected_node
+            .as_ref()
+            .filter(|s| node_map.contains_key(s.as_str()))
+            .cloned()
+            .or_else(|| pick_default_node(daily_nodes))
+    } else {
+        let (ai_map, ai_nodes, _) = normalized_mapping(&ai_cfg.raw_yaml)
+            .map_err(|e| format!("AI 专线订阅解析失败: {e}"))?;
+        let ai_raw_proxies = ai_map
+            .get("proxies")
+            .and_then(Value::as_sequence)
+            .cloned()
+            .unwrap_or_default();
+
+        // Pass 1: allocate conflict-free runtime names for every proxy in the AI subscription.
+        let mut renamed: Vec<(String, Mapping)> = Vec::with_capacity(ai_raw_proxies.len());
+        for entry in ai_raw_proxies {
+            let Some(pm) = entry.as_mapping() else { continue };
+            let orig = pm
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if orig.is_empty() {
+                continue;
+            }
+            let runtime_name = if used.contains(orig) {
+                deduplicate_name(&format!("{orig} [AI]"), &mut used)
+            } else {
+                used.insert(orig.to_owned());
+                orig.to_owned()
+            };
+            node_map.entry(orig.to_owned()).or_insert_with(|| runtime_name.clone());
+            renamed.push((runtime_name, pm.clone()));
+        }
+        if renamed.is_empty() {
+            return Err("AI 专线订阅中没有可用节点".to_string());
+        }
+
+        // Pass 2: rewrite `name` and any internal `dialer-proxy` chain references, then append.
+        let proxies_entry = map
+            .entry(Value::String("proxies".into()))
+            .or_insert_with(|| Value::Sequence(Vec::new()));
+        if !proxies_entry.is_sequence() {
+            *proxies_entry = Value::Sequence(Vec::new());
+        }
+        let target_proxies = proxies_entry
+            .as_sequence_mut()
+            .expect("proxies ensured as sequence");
+        for (runtime_name, mut pm) in renamed {
+            pm.insert(Value::String("name".into()), Value::String(runtime_name.clone()));
+            if let Some(dialer) = pm.get("dialer-proxy").and_then(Value::as_str)
+                && let Some(remapped) = node_map.get(dialer.trim())
+            {
+                pm.insert(
+                    Value::String("dialer-proxy".into()),
+                    Value::String(remapped.clone()),
+                );
+            }
+            target_proxies.push(Value::Mapping(pm));
+            group_members.push(runtime_name);
+        }
+
+        ai_cfg
+            .selected_node
+            .as_ref()
+            .filter(|s| node_map.contains_key(s.as_str()))
+            .cloned()
+            .or_else(|| pick_default_node(&ai_nodes))
+    };
+
+    let initial_node = selected_display
+        .as_deref()
+        .and_then(|d| node_map.get(d))
+        .cloned()
+        .or_else(|| group_members.first().cloned());
+
+    if let Some(ref target) = initial_node
+        && let Some(pos) = group_members.iter().position(|n| n == target)
+        && pos > 0
+    {
+        let chosen = group_members.remove(pos);
+        group_members.insert(0, chosen);
+    }
+
+    let mut ai_group_map = Mapping::new();
+    ai_group_map.insert(Value::String("name".into()), Value::String(group_name.clone()));
+    ai_group_map.insert(Value::String("type".into()), Value::String("select".into()));
+    ai_group_map.insert(
+        Value::String("proxies".into()),
+        Value::Sequence(group_members.into_iter().map(Value::String).collect()),
+    );
+
+    let groups_entry = map
+        .entry(Value::String("proxy-groups".into()))
+        .or_insert_with(|| Value::Sequence(Vec::new()));
+    if !groups_entry.is_sequence() {
+        *groups_entry = Value::Sequence(Vec::new());
+    }
+    groups_entry
+        .as_sequence_mut()
+        .expect("proxy-groups ensured as sequence")
+        .push(Value::Mapping(ai_group_map));
+
+    Ok(InjectedAiOutlet {
+        group_name,
+        node_map,
+        initial_node,
+    })
+}
+
+fn build_tun_value(enable: bool, ipv6: bool) -> Value {
     let mut tun = Mapping::new();
     tun.insert(Value::String("enable".into()), Value::Bool(enable));
     #[cfg(not(any(target_os = "macos", target_os = "android")))]
     tun.insert(Value::String("device".into()), Value::String("Orbsi".into()));
-    #[cfg(any(target_os = "macos", target_os = "android"))]
+    #[cfg(target_os = "android")]
     {
         tun.insert("file-descriptor".into(), Value::Number(3.into()));
         tun.insert("inet4-address".into(), Value::Sequence(vec!["198.18.0.1/30".into()]));
-        if _ipv6 { tun.insert("inet6-address".into(), Value::Sequence(vec!["fdfe:dcba:9876::1/126".into()])); }
+        if ipv6 {
+            tun.insert("inet6-address".into(), Value::Sequence(vec!["fdfe:dcba:9876::1/126".into()]));
+        }
     }
-    // `mixed` stack uses Windows native `system` stack for TCP (high throughput, low RAM) and
+    #[cfg(target_os = "macos")]
+    {
+        // Native Mihomo (sing-tun) utun managed by the privileged LaunchDaemon helper:
+        // `auto-route: true` applies `route-exclude-address` and tracks Wi-Fi/Ethernet switches;
+        // `dns-mode: native` registers ephemeral 198.18.0.2 DNS via SCDynamicStoreAddTemporaryValue
+        // so LAN gateway DNS (e.g. 192.168.1.1) never leaks and macOS auto-cleans on exit/crash.
+        tun.insert("inet4-address".into(), Value::Sequence(vec!["198.18.0.1/30".into()]));
+        if ipv6 {
+            tun.insert("inet6-address".into(), Value::Sequence(vec!["fdfe:dcba:9876::1/126".into()]));
+        }
+        tun.insert("dns-mode".into(), Value::String("native".into()));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
+    let _ = ipv6;
+    // `mixed` stack uses OS native `system` stack for TCP (high throughput, low RAM) and
     // gVisor for UDP (reliable NAT/broadcast/QUIC handling, matching Clash Meta / FlClash).
     tun.insert(Value::String("stack".into()), Value::String(if cfg!(target_os = "android") { "gvisor" } else { "mixed" }.into()));
     // Standard 1500 MTU prevents jumbo-frame PMTU blackholes on Wi-Fi, PPPoE, and Hyper-V NICs.
     tun.insert(Value::String("mtu".into()), Value::Number(1500.into()));
-    tun.insert(Value::String("auto-route".into()), Value::Bool(!cfg!(any(target_os = "macos", target_os = "android"))));
+    tun.insert(Value::String("auto-route".into()), Value::Bool(!cfg!(target_os = "android")));
     tun.insert(
         Value::String("auto-detect-interface".into()),
         Value::Bool(!cfg!(target_os = "android")),
@@ -349,8 +567,8 @@ fn build_tun_value(enable: bool, _ipv6: bool) -> Value {
         ]),
     );
     // Complete RFC local / LAN / CGNAT / multicast / broadcast exclusion set so LAN discovery
-    // protocols (KDE Connect UDP 1716 -> 255.255.255.255, LocalSend, mDNS, SSDP, SMB, Tailscale)
-    // bypass TUN cleanly instead of being swallowed by a `240.0.0.0/4` complement route.
+    // protocols (KDE Connect UDP 1716 -> 255.255.255.255, LocalSend, AirDrop, mDNS, SSDP, SMB,
+    // Tailscale) bypass TUN cleanly instead of being swallowed by a `240.0.0.0/4` complement route.
     let excludes = [
         "0.0.0.0/8",
         "10.0.0.0/8",
@@ -405,6 +623,18 @@ fn value_contains_geo_dat_ref(val: &Value) -> bool {
     }
 }
 
+fn value_contains_system_dns(val: &Value) -> bool {
+    match val {
+        Value::String(s) => {
+            let base = s.trim().split('#').next().unwrap_or("").trim().to_ascii_lowercase();
+            matches!(base.as_str(), "system" | "dhcp://system")
+        }
+        Value::Sequence(seq) => seq.iter().any(value_contains_system_dns),
+        Value::Mapping(map) => map.values().any(value_contains_system_dns),
+        _ => false,
+    }
+}
+
 fn value_contains_missing_rule_set(val: &Value, active_providers: &HashSet<String>) -> bool {
     match val {
         Value::String(s) => {
@@ -441,7 +671,12 @@ fn value_contains_missing_rule_set(val: &Value, active_providers: &HashSet<Strin
 ///   milliseconds without stalling on `MMDB invalid, remove and download`.
 /// - Valid self-contained custom `dns:` blocks are preserved with `ipv6` aligned and
 ///   `default-nameserver` / `proxy-server-nameserver` (`#DIRECT`) ensured.
-fn harden_imported_dns(map: &mut Mapping, ipv6: bool, primary_group: &str) {
+fn harden_imported_dns(
+    map: &mut Mapping,
+    ipv6: bool,
+    primary_group: &str,
+    ai_group: Option<&str>,
+) {
     let active_providers: HashSet<String> = map
         .get(Value::String("rule-providers".into()))
         .and_then(|v| v.as_mapping())
@@ -498,13 +733,26 @@ fn harden_imported_dns(map: &mut Mapping, ipv6: bool, primary_group: &str) {
                 || dns_map
                     .get(Value::String("fake-ip-filter".into()))
                     .is_some_and(|v| value_contains_missing_rule_set(v, &active_providers));
-            disabled || missing_nameserver || uses_unbundled_geo || uses_missing_ruleset
+            let uses_system_dns = [
+                "nameserver",
+                "default-nameserver",
+                "direct-nameserver",
+                "proxy-server-nameserver",
+                "nameserver-policy",
+            ]
+            .iter()
+            .any(|k| {
+                dns_map
+                    .get(Value::String((*k).into()))
+                    .is_some_and(value_contains_system_dns)
+            });
+            disabled || missing_nameserver || uses_unbundled_geo || uses_missing_ruleset || uses_system_dns
         }
         _ => true,
     };
 
     if needs_replacement {
-        map.insert(key, build_stable_redir_dns(ipv6, false, primary_group));
+        map.insert(key, build_stable_redir_dns(ipv6, false, primary_group, ai_group));
         return;
     }
 
@@ -526,11 +774,23 @@ fn harden_imported_dns(map: &mut Mapping, ipv6: bool, primary_group: &str) {
             );
         }
         let proxy_ns_key = Value::String("proxy-server-nameserver".into());
-        let missing_proxy_ns = dns_map
+        let current_proxy_ns = dns_map
             .get(&proxy_ns_key)
             .and_then(|v| v.as_sequence())
-            .is_none_or(|s| s.is_empty());
-        if missing_proxy_ns {
+            .cloned()
+            .unwrap_or_default();
+        let has_domestic_proxy_ns = current_proxy_ns.iter().any(|v| {
+            v.as_str().is_some_and(|s| {
+                let l = s.to_ascii_lowercase();
+                l.contains("223.5.5.5")
+                    || l.contains("223.6.6.6")
+                    || l.contains("119.29.29.29")
+                    || l.contains("1.12.12.12")
+                    || l.contains("alidns.com")
+                    || l.contains("doh.pub")
+            })
+        });
+        if current_proxy_ns.is_empty() {
             dns_map.insert(
                 proxy_ns_key,
                 Value::Sequence(vec![
@@ -538,7 +798,108 @@ fn harden_imported_dns(map: &mut Mapping, ipv6: bool, primary_group: &str) {
                     Value::String("119.29.29.29#DIRECT".into()),
                 ]),
             );
+        } else if !has_domestic_proxy_ns {
+            // Overseas-only proxy-server-nameserver (e.g. https://1.1.1.1/dns-query) can stall
+            // cold-start bootstrap in Mainland China; add fast domestic #DIRECT resolvers alongside.
+            let mut merged = vec![
+                Value::String("223.5.5.5#DIRECT".into()),
+                Value::String("119.29.29.29#DIRECT".into()),
+            ];
+            merged.extend(current_proxy_ns);
+            dns_map.insert(proxy_ns_key, Value::Sequence(merged));
         }
+
+        // When imported DNS enables `respect-rules: true` without `direct-nameserver`, domestic
+        // `DIRECT` domains would otherwise fall back to proxied overseas `nameserver` (routing CN
+        // sites to overseas CDNs). Ensure fast domestic `#DIRECT` resolvers are present.
+        let respects_rules = dns_map
+            .get(Value::String("respect-rules".into()))
+            .and_then(|v| v.as_bool())
+            == Some(true);
+        let direct_ns_key = Value::String("direct-nameserver".into());
+        let missing_direct_ns = dns_map
+            .get(&direct_ns_key)
+            .and_then(|v| v.as_sequence())
+            .is_none_or(|s| s.is_empty());
+        if respects_rules && missing_direct_ns {
+            dns_map.insert(
+                direct_ns_key,
+                Value::Sequence(vec![
+                    Value::String("223.5.5.5#DIRECT".into()),
+                    Value::String("119.29.29.29#DIRECT".into()),
+                ]),
+            );
+        }
+
+        // When preserving an imported `fake-ip` DNS config, ensure macOS captive portal, NTP,
+        // Apple Push, and RFC local domains are excluded from synthetic 198.18.x.x Fake-IPs.
+        let is_fake_ip = dns_map
+            .get(Value::String("enhanced-mode".into()))
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| m.eq_ignore_ascii_case("fake-ip"));
+        if is_fake_ip {
+            let filter_key = Value::String("fake-ip-filter".into());
+            let entry = dns_map
+                .entry(filter_key)
+                .or_insert_with(|| Value::Sequence(Vec::new()));
+            if let Some(seq) = entry.as_sequence_mut() {
+                let existing: HashSet<String> = seq
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                    .collect();
+                for domain in [
+                    "*.lan",
+                    "*.local",
+                    "+.home.arpa",
+                    "captive.apple.com",
+                    "+.captive.apple.com",
+                    "time.apple.com",
+                    "+.time.apple.com",
+                    "+.push.apple.com",
+                ] {
+                    if !existing.contains(domain) {
+                        seq.push(Value::String(domain.into()));
+                    }
+                }
+            }
+        }
+
+        // When a dedicated AI outlet is active, resolve core AI domains through the AI group
+        // so DNS geo-locality matches the AI node's egress IP and never depends on the daily node.
+        if let Some(ai_grp) = ai_group {
+            let policy_key = Value::String("nameserver-policy".into());
+            let entry = dns_map
+                .entry(policy_key)
+                .or_insert_with(|| Value::Mapping(Mapping::new()));
+            if !entry.is_mapping() {
+                *entry = Value::Mapping(Mapping::new());
+            }
+            if let Some(policy) = entry.as_mapping_mut() {
+                insert_ai_dns_policies(policy, ai_grp);
+            }
+        }
+    }
+}
+
+fn insert_ai_dns_policies(policy: &mut Mapping, ai_group: &str) {
+    let ai_tag = encode_dns_proxy_tag(ai_group);
+    let ai_dns = vec![
+        Value::String(format!("tcp://8.8.8.8#{ai_tag}")),
+        Value::String(format!("tcp://1.1.1.1#{ai_tag}")),
+    ];
+    for domain in [
+        "+.anthropic.com",
+        "+.claude.ai",
+        "+.claude.com",
+        "+.claude.app",
+        "+.claude.dev",
+        "+.openai.com",
+        "+.chatgpt.com",
+        "+.gemini.google.com",
+        "+.aistudio.google.com",
+        "+.generativelanguage.googleapis.com",
+    ] {
+        policy.insert(Value::String(domain.into()), Value::Sequence(ai_dns.clone()));
     }
 }
 
@@ -552,6 +913,7 @@ fn build_stable_redir_dns(
     ipv6: bool,
     encrypted_domestic_doh: bool,
     primary_group: &str,
+    ai_group: Option<&str>,
 ) -> Value {
     let domestic_dns: Vec<Value> = if encrypted_domestic_doh {
         vec![
@@ -584,6 +946,8 @@ fn build_stable_redir_dns(
         "+.163.com",
         "+.weibo.com",
         "+.alipay.com",
+        "captive.apple.com",
+        "+.captive.apple.com",
         "+.msftconnecttest.com",
         "+.msftncsi.com",
     ] {
@@ -591,6 +955,10 @@ fn build_stable_redir_dns(
             Value::String(domain.into()),
             Value::Sequence(domestic_dns.clone()),
         );
+    }
+
+    if let Some(ai_grp) = ai_group {
+        insert_ai_dns_policies(&mut policy, ai_grp);
     }
 
     let proxy_tag = encode_dns_proxy_tag(primary_group);
@@ -643,8 +1011,14 @@ fn build_stable_redir_dns(
 
 fn ensure_sniffer(map: &mut Mapping) {
     let key = Value::String("sniffer".into());
-    if map.contains_key(&key) {
-        return;
+    if let Some(Value::Mapping(existing)) = map.get(&key) {
+        let enabled = existing
+            .get(Value::String("enable".into()))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if enabled {
+            return;
+        }
     }
     let mut http_cfg = Mapping::new();
     http_cfg.insert(
@@ -2067,6 +2441,7 @@ rules:
             tun_enable: false,
             selected_node: None,
             global_rules_yaml: None,
+            ai_outlet: None,
         };
         for source in [
             "trojan://example@127.0.0.1:443#Local",
@@ -2130,6 +2505,7 @@ dns: {enable: true, listen: 0.0.0.0:5053, nameserver: [127.0.0.1]}
             tun_enable: true,
             selected_node: Some("removed".into()),
             global_rules_yaml: None,
+            ai_outlet: None,
         };
         let built = build_runtime_config(source, &options).unwrap();
         let doc: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
@@ -2156,6 +2532,7 @@ dns: {enable: true, listen: 0.0.0.0:5053, nameserver: [127.0.0.1]}
                 tun_enable: true,
                 selected_node: Some("美国 · 硅谷 02".into()),
                 global_rules_yaml: None,
+                ai_outlet: None,
             },
         )
         .expect("build runtime");
@@ -2172,8 +2549,16 @@ dns: {enable: true, listen: 0.0.0.0:5053, nameserver: [127.0.0.1]}
         assert_eq!(parsed["tun"]["enable"].as_bool(), Some(true));
         #[cfg(not(any(target_os = "macos", target_os = "android")))]
         assert_eq!(parsed["tun"]["device"].as_str(), Some("Orbsi"));
-        #[cfg(any(target_os = "macos", target_os = "android"))]
+        #[cfg(target_os = "android")]
         assert_eq!(parsed["tun"]["file-descriptor"].as_i64(), Some(3));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(parsed["tun"]["file-descriptor"].is_null());
+            assert_eq!(parsed["tun"]["auto-route"].as_bool(), Some(true));
+            assert_eq!(parsed["tun"]["auto-detect-interface"].as_bool(), Some(true));
+            assert_eq!(parsed["tun"]["dns-mode"].as_str(), Some("native"));
+            assert_eq!(parsed["tun"]["inet4-address"][0].as_str(), Some("198.18.0.1/30"));
+        }
         // DNS preserved from user YAML (8.8.8.8 still present, NOT overwritten with alidns)
         let ns = parsed["dns"]["nameserver"][0].as_str();
         assert_eq!(ns, Some("8.8.8.8"));
@@ -2197,6 +2582,7 @@ dns: {enable: true, listen: 0.0.0.0:5053, nameserver: [127.0.0.1]}
                 tun_enable: true,
                 selected_node: None,
                 global_rules_yaml: None,
+                ai_outlet: None,
             },
         )
         .expect("build runtime");
@@ -2279,6 +2665,7 @@ rules:
                 tun_enable: true,
                 selected_node: Some("Node A".into()),
                 global_rules_yaml: None,
+                ai_outlet: None,
             },
         )
         .expect("build with geosite dns fallback");
@@ -2377,6 +2764,7 @@ rules:
                 tun_enable: true,
                 selected_node: Some("香港 01".into()),
                 global_rules_yaml: None,
+                ai_outlet: None,
             },
         )
         .expect("build airport nightmare tun config");
@@ -2429,6 +2817,7 @@ rules: [MATCH,Proxy]
                 tun_enable: true,
                 selected_node: Some("HK 1".into()),
                 global_rules_yaml: None,
+                ai_outlet: None,
             },
         )
         .unwrap();
@@ -2449,6 +2838,7 @@ rules: [MATCH,Proxy]
                 tun_enable: false,
                 selected_node: None,
                 global_rules_yaml: None,
+                ai_outlet: None,
             },
         )
         .unwrap();
@@ -2560,6 +2950,7 @@ rules:
                 tun_enable: true,
                 selected_node: Some("日本 01".into()),
                 global_rules_yaml: None,
+                ai_outlet: None,
             },
         )
         .expect("build airport runtime");
@@ -2611,6 +3002,7 @@ rules:
                 tun_enable: true,
                 selected_node: Some("US 01".into()),
                 global_rules_yaml: None,
+                ai_outlet: None,
             },
         )
         .unwrap();
@@ -2632,6 +3024,7 @@ rules:
                 tun_enable: false,
                 selected_node: None,
                 global_rules_yaml: None,
+                ai_outlet: None,
             },
         )
         .unwrap();
@@ -2670,6 +3063,7 @@ rules:
                     selected_node: Some("日本 · 东京 01".into()),
                     global_rules_yaml: use_global
                         .then(|| crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.to_string()),
+                    ai_outlet: None,
                 },
             )
             .expect("build runtime yaml");
@@ -2736,6 +3130,7 @@ rules:
                     selected_node: Some("日本 · 东京 01".into()),
                     global_rules_yaml: use_global
                         .then(|| crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.to_string()),
+                    ai_outlet: None,
                 },
             )
             .expect("build mmdb trap yaml");
@@ -2787,5 +3182,226 @@ rules:
         assert_eq!(node["congestion-controller"], "bbr");
         assert_eq!(node["udp-relay-mode"], "quic");
         assert_eq!(node["skip-cert-verify"], true);
+    }
+
+    #[test]
+    fn imported_system_dns_and_disabled_sniffer_are_hardened_against_tun_loops() {
+        let yaml = r#"
+dns:
+  enable: true
+  nameserver:
+    - system
+    - 223.5.5.5
+sniffer:
+  enable: false
+proxies:
+  - { name: "US 01", type: ss, server: us.example.com, port: 443, cipher: aes-128-gcm, password: pw }
+proxy-groups:
+  - { name: "Proxy", type: select, proxies: ["US 01"] }
+rules:
+  - MATCH,Proxy
+"#;
+        let built = build_runtime_config(
+            yaml,
+            &RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "s".into(),
+                mode: ProxyMode::Rule,
+                override_dns: false,
+                ipv6: false,
+                tun_enable: true,
+                selected_node: Some("US 01".into()),
+                global_rules_yaml: None,
+                ai_outlet: None,
+            },
+        )
+        .expect("build hardened config");
+        let doc: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
+        assert_eq!(doc["dns"]["enhanced-mode"].as_str(), Some("redir-host"));
+        assert_eq!(doc["dns"]["nameserver"][0].as_str(), Some("tcp://8.8.8.8#Proxy"));
+        assert_eq!(doc["sniffer"]["enable"].as_bool(), Some(true));
+        assert_eq!(doc["sniffer"]["override-destination"].as_bool(), Some(true));
+
+        // Imported fake-ip DNS with respect-rules and overseas-only proxy-server-nameserver:
+        // must inject domestic direct-nameserver, domestic proxy-server-nameserver fallback,
+        // and macOS captive/NTP/APNs fake-ip-filter entries while preserving the subscription's DNS.
+        let sub_fakeip_yaml = r#"
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  respect-rules: true
+  nameserver:
+    - https://1.1.1.1/dns-query#Proxy
+  proxy-server-nameserver:
+    - https://1.1.1.1/dns-query
+  fake-ip-filter:
+    - "*.lan"
+proxies:
+  - { name: "US 01", type: ss, server: us.example.com, port: 443, cipher: aes-128-gcm, password: pw }
+proxy-groups:
+  - { name: "Proxy", type: select, proxies: ["US 01"] }
+rules:
+  - MATCH,Proxy
+"#;
+        let built_fi = build_runtime_config(
+            sub_fakeip_yaml,
+            &RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "s".into(),
+                mode: ProxyMode::Rule,
+                override_dns: false,
+                ipv6: false,
+                tun_enable: true,
+                selected_node: Some("US 01".into()),
+                global_rules_yaml: None,
+                ai_outlet: None,
+            },
+        )
+        .expect("build hardened fake-ip config");
+        let doc_fi: Value = serde_yaml_ng::from_str(&built_fi.yaml).unwrap();
+        assert_eq!(doc_fi["dns"]["enhanced-mode"].as_str(), Some("fake-ip"));
+        assert_eq!(
+            doc_fi["dns"]["direct-nameserver"][0].as_str(),
+            Some("223.5.5.5#DIRECT")
+        );
+        assert_eq!(
+            doc_fi["dns"]["proxy-server-nameserver"][0].as_str(),
+            Some("223.5.5.5#DIRECT")
+        );
+        let filters: Vec<&str> = doc_fi["dns"]["fake-ip-filter"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(filters.contains(&"captive.apple.com"));
+        assert!(filters.contains(&"+.push.apple.com"));
+        assert!(filters.contains(&"time.apple.com"));
+    }
+
+    #[test]
+    fn dedicated_ai_outlet_merges_distinct_subscription_and_resolves_name_collisions() {
+        let daily_yaml = r#"
+proxies:
+  - { name: "SharedNode", type: ss, server: daily.example.com, port: 443, cipher: aes-128-gcm, password: d1 }
+  - { name: "HK Daily", type: ss, server: hk.example.com, port: 443, cipher: aes-128-gcm, password: d2 }
+proxy-groups:
+  - { name: "Daily", type: select, proxies: ["SharedNode", "HK Daily"] }
+rules:
+  - MATCH,Daily
+"#;
+        let ai_yaml = r#"
+proxies:
+  - { name: "SharedNode", type: ss, server: ai-relay.example.com, port: 443, cipher: aes-128-gcm, password: a1 }
+  - { name: "US Claude", type: ss, server: ai-exit.example.com, port: 443, cipher: aes-128-gcm, password: a2, dialer-proxy: "SharedNode" }
+"#;
+        let built = build_runtime_config(
+            daily_yaml,
+            &RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "s".into(),
+                mode: ProxyMode::Rule,
+                override_dns: false,
+                ipv6: false,
+                tun_enable: true,
+                selected_node: Some("HK Daily".into()),
+                global_rules_yaml: Some(crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.into()),
+                ai_outlet: Some(AiOutletConfig {
+                    raw_yaml: ai_yaml.into(),
+                    selected_node: Some("US Claude".into()),
+                    distinct_profile: true,
+                }),
+            },
+        )
+        .expect("build dual-subscription runtime config");
+
+        assert_eq!(built.primary_group, "Daily");
+        assert_eq!(built.ai_group.as_deref(), Some("Orbsi-AI"));
+        assert_eq!(built.ai_initial_node.as_deref(), Some("US Claude"));
+        assert_eq!(
+            built.ai_node_map.get("SharedNode").map(String::as_str),
+            Some("SharedNode [AI]")
+        );
+        assert_eq!(
+            built.ai_node_map.get("US Claude").map(String::as_str),
+            Some("US Claude")
+        );
+
+        let doc: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
+        let proxies = doc["proxies"].as_sequence().unwrap();
+        assert_eq!(proxies.len(), 4);
+        let us_claude = proxies
+            .iter()
+            .find(|p| p["name"].as_str() == Some("US Claude"))
+            .expect("US Claude merged into proxies");
+        assert_eq!(
+            us_claude["dialer-proxy"].as_str(),
+            Some("SharedNode [AI]"),
+            "dialer-proxy inside AI subscription must remap collided node names"
+        );
+
+        let groups = doc["proxy-groups"].as_sequence().unwrap();
+        let daily_grp = groups
+            .iter()
+            .find(|g| g["name"].as_str() == Some("Daily"))
+            .unwrap();
+        assert_eq!(daily_grp["proxies"][0].as_str(), Some("HK Daily"));
+
+        let ai_grp = groups
+            .iter()
+            .find(|g| g["name"].as_str() == Some("Orbsi-AI"))
+            .unwrap();
+        assert_eq!(ai_grp["type"].as_str(), Some("select"));
+        assert_eq!(ai_grp["proxies"][0].as_str(), Some("US Claude"));
+        assert_eq!(ai_grp["proxies"][1].as_str(), Some("SharedNode [AI]"));
+
+        let rules = doc["rules"].as_sequence().unwrap();
+        assert!(rules.iter().any(|r| r.as_str() == Some("DOMAIN-SUFFIX,claude.ai,Orbsi-AI")));
+        assert!(rules.iter().any(|r| r.as_str() == Some("DOMAIN-SUFFIX,stripe.com,Orbsi-AI")));
+        assert!(rules.iter().any(|r| r.as_str() == Some("RULE-SET,google,Daily")));
+        assert!(rules.iter().any(|r| r.as_str() == Some("MATCH,Daily")));
+
+        assert_eq!(
+            doc["dns"]["nameserver-policy"]["+.claude.ai"][0].as_str(),
+            Some("tcp://8.8.8.8#Orbsi-AI")
+        );
+    }
+
+    #[test]
+    fn dedicated_ai_outlet_reuses_same_subscription_without_duplicating_proxies() {
+        let yaml = r#"
+proxies:
+  - { name: "HK Daily", type: ss, server: hk.example.com, port: 443, cipher: aes-128-gcm, password: p1 }
+  - { name: "US AI", type: ss, server: us.example.com, port: 443, cipher: aes-128-gcm, password: p2 }
+"#;
+        let built = build_runtime_config(
+            yaml,
+            &RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "s".into(),
+                mode: ProxyMode::Rule,
+                override_dns: true,
+                ipv6: false,
+                tun_enable: true,
+                selected_node: Some("HK Daily".into()),
+                global_rules_yaml: Some(crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.into()),
+                ai_outlet: Some(AiOutletConfig {
+                    raw_yaml: yaml.into(),
+                    selected_node: Some("US AI".into()),
+                    distinct_profile: false,
+                }),
+            },
+        )
+        .expect("build same-subscription AI outlet config");
+
+        let doc: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
+        assert_eq!(doc["proxies"].as_sequence().unwrap().len(), 2);
+        let ai_grp = doc["proxy-groups"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|g| g["name"].as_str() == Some("Orbsi-AI"))
+            .unwrap();
+        assert_eq!(ai_grp["proxies"][0].as_str(), Some("US AI"));
     }
 }

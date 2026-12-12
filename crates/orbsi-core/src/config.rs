@@ -172,6 +172,26 @@ pub fn normalize_profile_name(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Validates and trims a remote subscription URL (`http://` or `https://`).
+pub fn normalize_subscription_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("订阅链接不能为空".to_string());
+    }
+    if trimmed.len() > 4096 {
+        return Err("订阅链接过长（不能超过 4096 字符）".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("订阅链接不能包含换行或控制字符".to_string());
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| "订阅链接格式无效，请输入完整的 http:// 或 https:// 地址".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("订阅链接必须以 http:// 或 https:// 开头并包含有效主机名".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -216,6 +236,13 @@ pub struct AppSettings {
     pub active_profile_id: Option<String>,
     #[serde(default)]
     pub selected_node: Option<String>,
+    /// Optional dedicated profile ID for AI traffic (Claude / OpenAI / Gemini & anti-fraud).
+    /// When `None`, AI traffic shares `active_profile_id` + `selected_node`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_profile_id: Option<String>,
+    /// Selected node inside `ai_profile_id` for the dedicated AI outlet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_selected_node: Option<String>,
     /// Optional global default User-Agent for fetching subscription URLs and proxy-providers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_user_agent: Option<String>,
@@ -255,6 +282,8 @@ impl Default for AppSettings {
             auto_check_updates: true,
             active_profile_id: None,
             selected_node: None,
+            ai_profile_id: None,
+            ai_selected_node: None,
             subscription_user_agent: None,
             favorite_nodes: Vec::new(),
             android_app_proxy_mode: AppProxyMode::All,
@@ -304,6 +333,10 @@ pub struct ProfileMeta {
     /// True when the user explicitly renamed this profile; refreshes must preserve `name`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub custom_name: bool,
+    /// Optional user override for automatic subscription refresh interval (in hours).
+    /// `None` follows server `profile-update-interval` (default 24h); `Some(0)` disables auto-update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update_hours: Option<u64>,
 }
 
 /// Optional server metadata. Only numeric values are persisted, never raw response headers.
@@ -322,8 +355,11 @@ impl ProfileMeta {
         if !matches!(self.source, ProfileSource::Url { .. }) {
             return None;
         }
-        let hours = self.subscription.as_ref().and_then(|s| s.interval_hours)
-            .filter(|&hours| hours <= 365 * 24).unwrap_or(24);
+        let hours = self
+            .auto_update_hours
+            .or_else(|| self.subscription.as_ref().and_then(|s| s.interval_hours))
+            .filter(|&hours| hours <= 365 * 24)
+            .unwrap_or(24);
         (hours > 0).then(|| self.updated_at_secs.saturating_add(hours * 3600))
     }
 }
@@ -675,5 +711,41 @@ mod tests {
         assert_eq!(normalize_profile_name("  主力机场  ").unwrap(), "主力机场");
         assert!(normalize_profile_name("   ").is_err());
         assert!(normalize_profile_name("a\nb").is_err());
+
+        assert_eq!(
+            normalize_subscription_url("  https://example.org/sub?token=abc  ").unwrap(),
+            "https://example.org/sub?token=abc"
+        );
+        assert!(normalize_subscription_url("").is_err());
+        assert!(normalize_subscription_url("ftp://example.org/sub").is_err());
+        assert!(normalize_subscription_url("https://example.org/\nbad").is_err());
+
+        // Dedicated AI outlet settings default to None on legacy settings.json
+        assert_eq!(legacy.ai_profile_id, None);
+        assert_eq!(legacy.ai_selected_node, None);
+
+        // ProfileMeta auto_update_hours overrides server interval_hours and supports 0 = off
+        let mut meta = ProfileMeta {
+            id: "p-1".into(),
+            name: "test".into(),
+            source: ProfileSource::Url {
+                url: "https://example.org/sub".into(),
+                user_agent: None,
+            },
+            node_count: 1,
+            primary_group: "G".into(),
+            updated_at_secs: 1000,
+            subscription: Some(SubscriptionInfo {
+                interval_hours: Some(24),
+                ..Default::default()
+            }),
+            custom_name: false,
+            auto_update_hours: None,
+        };
+        assert_eq!(meta.subscription_due(), Some(1000 + 24 * 3600));
+        meta.auto_update_hours = Some(6);
+        assert_eq!(meta.subscription_due(), Some(1000 + 6 * 3600));
+        meta.auto_update_hours = Some(0);
+        assert_eq!(meta.subscription_due(), None);
     }
 }

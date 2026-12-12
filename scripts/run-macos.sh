@@ -21,10 +21,20 @@ if ! test -f "$core" || ! verify "$core"; then
     fi
 fi
 profile=quick-release
-if [[ "${1:-}" == "--release" ]]; then profile=release; fi
-cargo build -p orbsi-ui --bin orbsi --profile "$profile" --locked
-install -m 0755 "${CARGO_TARGET_DIR:-$PWD/target}/$profile/orbsi" "$app/Contents/MacOS/Orbsi"
+no_open=0
+for arg in "$@"; do
+    case "$arg" in
+        --release) profile=release ;;
+        --no-open) no_open=1 ;;
+    esac
+done
+cargo build -p orbsi-ui --bin orbsi -p orbsi-helper --bin orbsi-helper --profile "$profile" --locked
+target_dir="${CARGO_TARGET_DIR:-$PWD/target}/$profile"
+install -m 0755 "$target_dir/orbsi" "$app/Contents/MacOS/Orbsi"
 strip -x "$app/Contents/MacOS/Orbsi"
+helper="$app/Contents/Resources/core/orbsi-helper"
+install -m 0755 "$target_dir/orbsi-helper" "$helper"
+strip -x "$helper"
 iconset=$(mktemp -d)/Orbsi.iconset
 mkdir "$iconset"
 for size in 16 32 128 256; do
@@ -46,6 +56,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleVersion</key><string>6</string>
 </dict></plist>
 PLIST
+codesign --force --sign - "$helper"
 codesign --force --sign - "$app/Contents/MacOS/Orbsi"
 codesign --force --sign - "$app"
-if [[ "$profile" != release ]]; then open "$app"; fi
+if [[ "$profile" != release && "$no_open" -eq 0 ]]; then open "$app"; fi

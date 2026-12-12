@@ -863,7 +863,834 @@ mod win_service {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod mac_service {
+    use orbsi_core::core_binary::{sha256_file, MACOS_MIHOMO_SHA256};
+    use orbsi_core::helper_proto::{
+        HelperPingResponse, HelperStartRequest, HelperStartResponse, HelperStopResponse,
+        HELPER_PROTOCOL_VERSION, MACOS_HELPER_INSTALL_DIR, MACOS_HELPER_LABEL,
+        MACOS_HELPER_PLIST_PATH, MACOS_HELPER_SOCKET_PATH,
+    };
+    use std::ffi::CString;
+    use std::fs::{self, OpenOptions};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    }
+
+    struct ManagedCore {
+        child: Child,
+        generation: u64,
+        home_dir: PathBuf,
+    }
+
+    struct ServiceState {
+        owner_uid: u32,
+        owner_gid: u32,
+        allowed_root: PathBuf,
+        core_exe: PathBuf,
+        managed: Mutex<Option<ManagedCore>>,
+        generation: AtomicU64,
+        is_root: bool,
+    }
+
+    impl ServiceState {
+        fn current_generation(&self) -> u64 {
+            self.generation.load(Ordering::Acquire)
+        }
+
+        fn stop_core(&self) {
+            let taken = {
+                let mut guard = self.managed.lock().unwrap_or_else(|e| e.into_inner());
+                guard.take()
+            };
+            if let Some(mc) = taken {
+                terminate_child_gracefully(mc.child);
+                if self.is_root {
+                    flush_macos_dns_cache();
+                    restore_runtime_ownership(&mc.home_dir, self.owner_uid, self.owner_gid);
+                }
+            }
+        }
+
+        fn stop_core_if_generation(&self, gen_id: u64) {
+            let taken = {
+                let mut guard = self.managed.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|mc| mc.generation == gen_id) {
+                    guard.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(mc) = taken {
+                terminate_child_gracefully(mc.child);
+                if self.is_root {
+                    flush_macos_dns_cache();
+                    restore_runtime_ownership(&mc.home_dir, self.owner_uid, self.owner_gid);
+                }
+            }
+        }
+
+        fn start_core(
+            self: &Arc<Self>,
+            req: &HelperStartRequest,
+            peer_pid: u32,
+        ) -> Result<u32, String> {
+            if req.client_pid == 0 || req.client_pid != peer_pid {
+                return Err("调用方进程身份校验失败".to_string());
+            }
+
+            let allowed_canon = fs::canonicalize(&self.allowed_root)
+                .map_err(|e| format!("无法解析允许的数据目录: {e}"))?;
+            let home_raw = PathBuf::from(&req.home_dir);
+            let cfg_raw = PathBuf::from(&req.config_path);
+
+            let cfg_meta = fs::symlink_metadata(&cfg_raw)
+                .map_err(|_| format!("运行配置文件不存在: {}", cfg_raw.display()))?;
+            if cfg_meta.file_type().is_symlink() || !cfg_meta.is_file() {
+                return Err("运行配置文件必须是普通文件".to_string());
+            }
+            let home_meta = fs::symlink_metadata(&home_raw)
+                .map_err(|_| format!("运行目录不存在: {}", home_raw.display()))?;
+            if home_meta.file_type().is_symlink() || !home_meta.is_dir() {
+                return Err("运行目录必须是普通目录".to_string());
+            }
+
+            let home_canon = fs::canonicalize(&home_raw)
+                .map_err(|e| format!("无法解析运行目录: {e}"))?;
+            let cfg_canon = fs::canonicalize(&cfg_raw)
+                .map_err(|e| format!("无法解析运行配置路径: {e}"))?;
+
+            if !home_canon.starts_with(&allowed_canon) || !cfg_canon.starts_with(&allowed_canon) {
+                return Err("配置路径不在允许的 Orbsi 用户数据目录内".to_string());
+            }
+            if !self.core_exe.is_file() {
+                return Err(format!("内核文件缺失: {}", self.core_exe.display()));
+            }
+            let actual_sha = sha256_file(&self.core_exe)?;
+            if !actual_sha.eq_ignore_ascii_case(MACOS_MIHOMO_SHA256) {
+                return Err("Mihomo 内核 SHA-256 校验不匹配，拒绝启动".to_string());
+            }
+
+            self.stop_core();
+
+            let log_path = home_canon.join("mihomo.log");
+            let log_file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&log_path)
+                .map_err(|e| format!("无法打开内核日志文件: {e}"))?;
+            let log_err = log_file
+                .try_clone()
+                .map_err(|e| format!("复制内核日志句柄失败: {e}"))?;
+
+            let mut cmd = Command::new(&self.core_exe);
+            cmd.arg("-d")
+                .arg(&home_canon)
+                .arg("-f")
+                .arg(&cfg_canon)
+                .env("GOMEMLIMIT", "96MiB")
+                .env("GOGC", "40")
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log_file))
+                .stderr(Stdio::from(log_err));
+
+            unsafe {
+                cmd.pre_exec(|| {
+                    raise_nofile_limit(65536);
+                    Ok(())
+                });
+            }
+
+            let child = cmd
+                .spawn()
+                .map_err(|e| format!("启动 Mihomo 失败: {e}"))?;
+            let pid = child.id();
+            let gen_id = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+
+            {
+                let mut guard = self.managed.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(ManagedCore {
+                    child,
+                    generation: gen_id,
+                    home_dir: home_canon,
+                });
+            }
+
+            // Watch caller PID via kqueue EVFILT_PROC NOTE_EXIT (0% idle CPU, instant teardown on GUI crash).
+            let st = Arc::clone(self);
+            thread::spawn(move || watch_client_exit(st, peer_pid, gen_id));
+
+            Ok(pid)
+        }
+    }
+
+    pub fn entry() -> i32 {
+        let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == "--install") {
+            let owner_uid = flag_value(&args, "--owner-uid")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            let owner_gid = flag_value(&args, "--owner-gid")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            let allowed_root = flag_value(&args, "--allowed-root").unwrap_or_default();
+            let core = flag_value(&args, "--core").unwrap_or_default();
+            if owner_uid == 0 || allowed_root.is_empty() || core.is_empty() {
+                eprintln!(
+                    "Usage: orbsi-helper --install --owner-uid <UID> --owner-gid <GID> --allowed-root <DIR> --core <mihomo>"
+                );
+                return 2;
+            }
+            match install_service(owner_uid, owner_gid, Path::new(&allowed_root), Path::new(&core)) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("Install failed: {e}");
+                    1
+                }
+            }
+        } else if args.iter().any(|a| a == "--uninstall") {
+            match uninstall_service() {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("Uninstall failed: {e}");
+                    1
+                }
+            }
+        } else if args.iter().any(|a| a == "--service" || a == "--console") {
+            let owner_uid = flag_value(&args, "--owner-uid")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or_else(|| unsafe { libc::getuid() });
+            let owner_gid = flag_value(&args, "--owner-gid")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or_else(|| unsafe { libc::getgid() });
+            let allowed_root = flag_value(&args, "--allowed-root")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp"));
+            let core = flag_value(&args, "--core")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| Path::new(MACOS_HELPER_INSTALL_DIR).join("mihomo"));
+            let socket = flag_value(&args, "--socket")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(MACOS_HELPER_SOCKET_PATH));
+            match run_server_loop(owner_uid, owner_gid, allowed_root, core, socket) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("Service exited with error: {e}");
+                    1
+                }
+            }
+        } else {
+            eprintln!("Orbsi macOS TUN Helper Service");
+            0
+        }
+    }
+
+    fn run_server_loop(
+        owner_uid: u32,
+        owner_gid: u32,
+        allowed_root: PathBuf,
+        core_exe: PathBuf,
+        socket_path: PathBuf,
+    ) -> Result<(), String> {
+        raise_nofile_limit(65536);
+        unsafe {
+            libc::signal(libc::SIGTERM, handle_shutdown_signal as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGINT, handle_shutdown_signal as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        }
+
+        if let Some(parent) = socket_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建 socket 目录失败: {e}"))?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&socket_path) {
+            if !meta.is_dir() {
+                let _ = fs::remove_file(&socket_path);
+            }
+        }
+
+        let listener =
+            UnixListener::bind(&socket_path).map_err(|e| format!("绑定 Unix socket 失败: {e}"))?;
+        let is_root = unsafe { libc::geteuid() == 0 };
+        if is_root {
+            let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o660));
+            lchown_path(&socket_path, 0, owner_gid);
+        } else {
+            let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
+        }
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("设置 socket 非阻塞模式失败: {e}"))?;
+
+        let state = Arc::new(ServiceState {
+            owner_uid,
+            owner_gid,
+            allowed_root,
+            core_exe,
+            managed: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            is_root,
+        });
+
+        let mut pfd = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+
+        while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
+            if rc <= 0 {
+                continue;
+            }
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let st = Arc::clone(&state);
+                        thread::spawn(move || handle_client(st, stream));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+
+        state.stop_core();
+        let _ = fs::remove_file(&socket_path);
+        Ok(())
+    }
+
+    fn handle_client(state: Arc<ServiceState>, mut stream: UnixStream) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+        let Some((peer_uid, peer_pid)) = verify_peer(&stream) else {
+            write_json_response(
+                &mut stream,
+                "403 Forbidden",
+                r#"{"ok":false,"error":"forbidden: unable to verify peer credentials"}"#,
+            );
+            return;
+        };
+        if peer_uid != state.owner_uid && peer_uid != 0 {
+            write_json_response(
+                &mut stream,
+                "403 Forbidden",
+                r#"{"ok":false,"error":"forbidden: peer UID mismatch"}"#,
+            );
+            return;
+        }
+
+        let mut reader = BufReader::new(match stream.try_clone() {
+            Ok(s) => s,
+            Err(_) => return,
+        });
+
+        let mut req_line = String::new();
+        if reader.read_line(&mut req_line).is_err() {
+            return;
+        }
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("");
+
+        let mut content_len: usize = 0;
+        loop {
+            let mut h = String::new();
+            match reader.read_line(&mut h) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0).min(128 * 1024);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 && reader.read_exact(&mut body).is_err() {
+            write_json_response(&mut stream, "400 Bad Request", r#"{"ok":false}"#);
+            return;
+        }
+
+        match (method, path) {
+            ("GET", "/ping") => {
+                let (running, pid) = {
+                    let mut guard = state.managed.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(mc) = guard.as_mut() {
+                        if mc.child.try_wait().ok().flatten().is_none() {
+                            (true, Some(mc.child.id()))
+                        } else {
+                            *guard = None;
+                            (false, None)
+                        }
+                    } else {
+                        (false, None)
+                    }
+                };
+                let resp = HelperPingResponse {
+                    version: HELPER_PROTOCOL_VERSION,
+                    service: MACOS_HELPER_LABEL.to_string(),
+                    core_running: running,
+                    core_pid: pid,
+                };
+                let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
+                write_json_response(&mut stream, "200 OK", &json);
+            }
+            ("POST", "/start") => {
+                let parsed: Result<HelperStartRequest, _> = serde_json::from_slice(&body);
+                match parsed {
+                    Ok(req) => match state.start_core(&req, peer_pid) {
+                        Ok(pid) => {
+                            let resp = HelperStartResponse {
+                                ok: true,
+                                core_pid: Some(pid),
+                                error: None,
+                            };
+                            let json = serde_json::to_string(&resp).unwrap_or_default();
+                            write_json_response(&mut stream, "200 OK", &json);
+                        }
+                        Err(err) => {
+                            let resp = HelperStartResponse {
+                                ok: false,
+                                core_pid: None,
+                                error: Some(err),
+                            };
+                            let json = serde_json::to_string(&resp).unwrap_or_default();
+                            write_json_response(&mut stream, "200 OK", &json);
+                        }
+                    },
+                    Err(e) => {
+                        let resp = HelperStartResponse {
+                            ok: false,
+                            core_pid: None,
+                            error: Some(format!("无效请求体: {e}")),
+                        };
+                        let json = serde_json::to_string(&resp).unwrap_or_default();
+                        write_json_response(&mut stream, "400 Bad Request", &json);
+                    }
+                }
+            }
+            ("POST", "/stop") => {
+                state.stop_core();
+                let resp = HelperStopResponse {
+                    ok: true,
+                    error: None,
+                };
+                let json = serde_json::to_string(&resp).unwrap_or_default();
+                write_json_response(&mut stream, "200 OK", &json);
+            }
+            ("POST", "/flush-dns") => {
+                if state.is_root {
+                    flush_macos_dns_cache();
+                }
+                let resp = HelperStopResponse {
+                    ok: true,
+                    error: None,
+                };
+                let json = serde_json::to_string(&resp).unwrap_or_default();
+                write_json_response(&mut stream, "200 OK", &json);
+            }
+            _ => {
+                write_json_response(&mut stream, "404 Not Found", r#"{"ok":false}"#);
+            }
+        }
+    }
+
+    fn verify_peer(stream: &UnixStream) -> Option<(u32, u32)> {
+        let fd = stream.as_raw_fd();
+        let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
+        if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
+            return None;
+        }
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                &mut pid as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        } != 0
+            || pid <= 0
+        {
+            return None;
+        }
+        Some((uid, pid as u32))
+    }
+
+    fn watch_client_exit(state: Arc<ServiceState>, client_pid: u32, gen_id: u64) {
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            // Fallback polling if kqueue fails
+            while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+                && state.current_generation() == gen_id
+            {
+                if unsafe { libc::kill(client_pid as libc::pid_t, 0) } != 0 {
+                    state.stop_core_if_generation(gen_id);
+                    return;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+            return;
+        }
+
+        let change = libc::kevent {
+            ident: client_pid as usize,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let reg = unsafe {
+            libc::kevent(
+                kq,
+                &change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if reg < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            unsafe { libc::close(kq) };
+            if err == Some(libc::ESRCH) {
+                state.stop_core_if_generation(gen_id);
+            }
+            return;
+        }
+
+        let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+        let timeout = libc::timespec {
+            tv_sec: 2,
+            tv_nsec: 0,
+        };
+        loop {
+            if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) || state.current_generation() != gen_id {
+                break;
+            }
+            let n = unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut event, 1, &timeout) };
+            if n > 0 {
+                state.stop_core_if_generation(gen_id);
+                break;
+            }
+            if n < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error();
+                if err == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+        }
+        unsafe { libc::close(kq) };
+    }
+
+    fn terminate_child_gracefully(mut child: Child) {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(1600);
+        while Instant::now() < deadline {
+            if child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn flush_macos_dns_cache() {
+        let _ = Command::new("/usr/bin/dscacheutil")
+            .arg("-flushcache")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("/usr/bin/killall")
+            .args(["-HUP", "mDNSResponder"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    fn restore_runtime_ownership(home_dir: &Path, uid: u32, gid: u32) {
+        let ruleset = home_dir.join("ruleset");
+        if let Ok(meta) = fs::symlink_metadata(&ruleset) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                lchown_path(&ruleset, uid, gid);
+                if let Ok(entries) = fs::read_dir(&ruleset) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if let Ok(em) = fs::symlink_metadata(&p) {
+                            if !em.file_type().is_symlink() {
+                                lchown_path(&p, uid, gid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for name in ["mihomo.log", "cache.db"] {
+            let p = home_dir.join(name);
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if !meta.file_type().is_symlink() {
+                    lchown_path(&p, uid, gid);
+                }
+            }
+        }
+    }
+
+    fn lchown_path(path: &Path, uid: u32, gid: u32) {
+        if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
+            unsafe {
+                libc::lchown(cpath.as_ptr(), uid, gid);
+            }
+        }
+    }
+
+    fn raise_nofile_limit(desired: u64) {
+        unsafe {
+            let mut rl: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
+                let target = if rl.rlim_max == libc::RLIM_INFINITY {
+                    desired
+                } else {
+                    desired.min(rl.rlim_max)
+                };
+                if rl.rlim_cur < target {
+                    rl.rlim_cur = target;
+                    libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
+                }
+            }
+        }
+    }
+
+    fn install_service(
+        owner_uid: u32,
+        owner_gid: u32,
+        allowed_root: &Path,
+        core_src: &Path,
+    ) -> Result<(), String> {
+        if unsafe { libc::geteuid() } != 0 {
+            return Err("安装 macOS TUN 服务需要 root 权限".to_string());
+        }
+        if !allowed_root.is_absolute() {
+            return Err("允许的数据目录必须是绝对路径".to_string());
+        }
+        let allowed_canon = fs::canonicalize(allowed_root)
+            .map_err(|e| format!("无法解析用户数据目录: {e}"))?;
+        let actual_sha = sha256_file(core_src)?;
+        if !actual_sha.eq_ignore_ascii_case(MACOS_MIHOMO_SHA256) {
+            return Err("Mihomo 内核 SHA-256 校验失败，拒绝安装".to_string());
+        }
+
+        let install_dir = Path::new(MACOS_HELPER_INSTALL_DIR);
+        fs::create_dir_all(install_dir).map_err(|e| format!("创建服务目录失败: {e}"))?;
+        let _ = fs::set_permissions(install_dir, fs::Permissions::from_mode(0o755));
+        lchown_path(install_dir, 0, 0);
+
+        let dst_helper = install_dir.join("orbsi-helper");
+        let dst_core = install_dir.join("mihomo");
+
+        // Stop any existing daemon cleanly before replacing binaries
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &format!("system/{MACOS_HELPER_LABEL}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        let self_exe = std::env::current_exe().map_err(|e| format!("定位服务程序失败: {e}"))?;
+        atomic_install_binary(&self_exe, &dst_helper)?;
+        atomic_install_binary(core_src, &dst_core)?;
+
+        let plist = render_launchd_plist(
+            &dst_helper,
+            owner_uid,
+            owner_gid,
+            &allowed_canon,
+            &dst_core,
+        );
+        let plist_path = Path::new(MACOS_HELPER_PLIST_PATH);
+        let plist_tmp = plist_path.with_extension("plist.tmp");
+        fs::write(&plist_tmp, plist.as_bytes()).map_err(|e| format!("写入 LaunchDaemon 配置失败: {e}"))?;
+        let _ = fs::set_permissions(&plist_tmp, fs::Permissions::from_mode(0o644));
+        lchown_path(&plist_tmp, 0, 0);
+        fs::rename(&plist_tmp, plist_path).map_err(|e| format!("部署 LaunchDaemon 配置失败: {e}"))?;
+
+        let _ = Command::new("/bin/launchctl")
+            .args(["enable", &format!("system/{MACOS_HELPER_LABEL}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let boot = Command::new("/bin/launchctl")
+            .args(["bootstrap", "system", MACOS_HELPER_PLIST_PATH])
+            .output()
+            .map_err(|e| format!("调用 launchctl bootstrap 失败: {e}"))?;
+        if !boot.status.success() {
+            let err = String::from_utf8_lossy(&boot.stderr);
+            return Err(format!("启动 Orbsi TUN 服务失败: {}", err.trim()));
+        }
+        let _ = Command::new("/bin/launchctl")
+            .args(["kickstart", "-k", &format!("system/{MACOS_HELPER_LABEL}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        Ok(())
+    }
+
+    fn uninstall_service() -> Result<(), String> {
+        if unsafe { libc::geteuid() } != 0 {
+            return Err("卸载 macOS TUN 服务需要 root 权限".to_string());
+        }
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &format!("system/{MACOS_HELPER_LABEL}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = fs::remove_file(MACOS_HELPER_PLIST_PATH);
+        let _ = fs::remove_file(MACOS_HELPER_SOCKET_PATH);
+        let _ = fs::remove_dir_all(MACOS_HELPER_INSTALL_DIR);
+        flush_macos_dns_cache();
+        Ok(())
+    }
+
+    fn atomic_install_binary(src: &Path, dst: &Path) -> Result<(), String> {
+        if fs::canonicalize(src).ok() == fs::canonicalize(dst).ok() {
+            let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o755));
+            lchown_path(dst, 0, 0);
+            return Ok(());
+        }
+        let tmp = dst.with_extension("next");
+        fs::copy(src, &tmp).map_err(|e| format!("复制 {} 失败: {e}", dst.display()))?;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+        lchown_path(&tmp, 0, 0);
+        fs::rename(&tmp, dst).map_err(|e| format!("安装 {} 失败: {e}", dst.display()))?;
+        Ok(())
+    }
+
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    fn render_launchd_plist(
+        helper: &Path,
+        owner_uid: u32,
+        owner_gid: u32,
+        allowed_root: &Path,
+        core: &Path,
+    ) -> String {
+        let log_path = Path::new(MACOS_HELPER_INSTALL_DIR).join("helper.log");
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{label}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{helper}</string>
+        <string>--service</string>
+        <string>--owner-uid</string>
+        <string>{owner_uid}</string>
+        <string>--owner-gid</string>
+        <string>{owner_gid}</string>
+        <string>--allowed-root</string>
+        <string>{allowed}</string>
+        <string>--core</string>
+        <string>{core}</string>
+        <string>--socket</string>
+        <string>{socket}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
+    <key>HardResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
+</dict>
+</plist>
+"#,
+            label = xml_escape(MACOS_HELPER_LABEL),
+            helper = xml_escape(&helper.to_string_lossy()),
+            allowed = xml_escape(&allowed_root.to_string_lossy()),
+            core = xml_escape(&core.to_string_lossy()),
+            socket = xml_escape(MACOS_HELPER_SOCKET_PATH),
+            log = xml_escape(&log_path.to_string_lossy()),
+        )
+    }
+
+    fn write_json_response(stream: &mut UnixStream, status: &str, json: &str) {
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            json.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    }
+
+    fn flag_value(args: &[String], flag: &str) -> Option<String> {
+        args.windows(2)
+            .find(|w| w[0] == flag)
+            .map(|w| w[1].clone())
+    }
+}
+
 fn main() {
     #[cfg(windows)]
     std::process::exit(win_service::entry());
+    #[cfg(target_os = "macos")]
+    std::process::exit(mac_service::entry());
 }

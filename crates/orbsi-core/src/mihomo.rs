@@ -1,5 +1,6 @@
 use futures_util::{stream, StreamExt};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::net::TcpListener;
 use std::path::Path;
@@ -16,15 +17,16 @@ use crate::config::{
     ProxyMode, SubscriptionInfo, normalize_user_agent,
 };
 use crate::core_binary::locate_and_verify_core;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::core_binary::locate_helper_exe;
+use crate::helper_proto::HelperPingResponse;
+#[cfg(not(target_os = "macos"))]
 use crate::helper_proto::{
-    HelperPingResponse, HelperStartRequest, HelperStartResponse, HelperStopResponse,
-    HELPER_PROTOCOL_VERSION,
+    HelperStartRequest, HelperStartResponse, HelperStopResponse, HELPER_PROTOCOL_VERSION,
 };
 use crate::parser::{
-    build_runtime_config, decode_base64_utf8, decode_percent_utf8, pick_default_node,
-    RuntimeConfigOptions,
+    AiOutletConfig, build_runtime_config, decode_base64_utf8, decode_percent_utf8,
+    pick_default_node, RuntimeConfigOptions,
 };
 use crate::win_net::{
     flush_windows_dns_cache, has_operational_physical_nic,
@@ -49,6 +51,8 @@ pub struct ActiveSession {
     pub controller_addr: String,
     pub controller_secret: String,
     pub primary_group: String,
+    pub ai_group: Option<String>,
+    pub ai_node_map: HashMap<String, String>,
     pub core_version: String,
     pub using_helper: bool,
     pub helper_port: Option<u16>,
@@ -203,8 +207,6 @@ impl TrafficStreamShared {
 struct EngineInner {
     session: Option<ActiveSession>,
     direct_child: Option<Child>,
-    #[cfg(target_os = "macos")]
-    mac_session: Option<crate::macos::Session>,
     #[cfg(target_os = "android")]
     vpn: Option<crate::android::Lease>,
     #[cfg(windows)]
@@ -267,8 +269,6 @@ impl ProxyEngine {
             inner: Arc::new(Mutex::new(EngineInner {
                 session: None,
                 direct_child: None,
-                #[cfg(target_os = "macos")]
-                mac_session: None,
                 #[cfg(target_os = "android")]
                 vpn: None,
                 #[cfg(windows)]
@@ -437,6 +437,27 @@ impl ProxyEngine {
         result
     }
 
+    fn resolve_ai_outlet(
+        &self,
+        raw_profile_yaml: &str,
+        settings: &AppSettings,
+    ) -> Option<AiOutletConfig> {
+        let ai_id = settings.ai_profile_id.as_deref()?;
+        if settings.active_profile_id.as_deref() == Some(ai_id) {
+            return Some(AiOutletConfig {
+                raw_yaml: raw_profile_yaml.to_string(),
+                selected_node: settings.ai_selected_node.clone(),
+                distinct_profile: false,
+            });
+        }
+        let ai_raw = self.paths.load_profile_yaml(ai_id).ok()?;
+        Some(AiOutletConfig {
+            raw_yaml: ai_raw,
+            selected_node: settings.ai_selected_node.clone(),
+            distinct_profile: true,
+        })
+    }
+
     async fn start_reserved_tun_locked(
         &self,
         operation: u64,
@@ -455,6 +476,7 @@ impl ProxyEngine {
         } else {
             None
         };
+        let ai_outlet = self.resolve_ai_outlet(raw_profile_yaml, settings);
         let built = build_runtime_config(
             raw_profile_yaml,
             &RuntimeConfigOptions {
@@ -466,13 +488,14 @@ impl ProxyEngine {
                 tun_enable: true,
                 selected_node: settings.selected_node.clone(),
                 global_rules_yaml,
+                ai_outlet,
             },
         )?;
 
-        // Decide launch strategy: Helper Service (preferred) -> Direct if already Admin -> One-time UAC helper install
-        #[cfg(not(windows))]
+        // Decide launch strategy: Helper Service (preferred) -> Direct if already Admin -> One-time prompt helper install
+        #[cfg(not(any(windows, target_os = "macos")))]
         let helper_port = { let _ = allow_uac; None::<u16> };
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let helper_port = self.ensure_helper_if_needed(&core.path, allow_uac).await?;
 
         // When using the LocalSystem helper service from Portable mode OR a custom ORBSI_DATA_DIR
@@ -525,59 +548,51 @@ impl ProxyEngine {
                 .await?;
             true
         } else {
-            // Current process is elevated (or helper unavailable while elevated) -> direct child in Job Object
-            #[cfg(target_os = "macos")]
+            // Current process is elevated (or Android VpnService) -> direct child
+            #[cfg(target_os = "android")]
+            let vpn = crate::android::Lease::acquire(
+                settings.ipv6,
+                settings.android_app_proxy_mode,
+                &settings.android_app_proxy_packages,
+            )?;
+            let (child, job) = spawn_mihomo_direct(&core.path, &launch_home_dir, &launch_cfg_path, &launch_log_path,
+                #[cfg(target_os = "android")] Some(&vpn.fd))?;
+            let mut guard = self.inner.lock().await;
+            guard.direct_child = Some(child);
+            #[cfg(windows)]
+            { guard.direct_job = job; }
+            #[cfg(not(windows))]
+            let _ = job;
+            #[cfg(target_os = "android")]
             {
-                let session = crate::macos::start(&core.path, &launch_home_dir, &launch_cfg_path, &launch_log_path, settings.ipv6)?;
-                self.inner.lock().await.mac_session = Some(session);
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                #[cfg(target_os = "android")]
-                let vpn = crate::android::Lease::acquire(
-                    settings.ipv6,
-                    settings.android_app_proxy_mode,
-                    &settings.android_app_proxy_packages,
-                )?;
-                let (child, job) = spawn_mihomo_direct(&core.path, &launch_home_dir, &launch_cfg_path, &launch_log_path,
-                    #[cfg(target_os = "android")] Some(&vpn.fd))?;
-                let mut guard = self.inner.lock().await;
-                guard.direct_child = Some(child);
-                #[cfg(windows)]
-                { guard.direct_job = job; }
-                #[cfg(not(windows))]
-                let _ = job;
-                #[cfg(target_os = "android")]
-                {
-                    let id = vpn.id;
-                    let revoked = self.revoked_operation.clone();
-                    let android_state = self.android_state.clone();
-                    let paths = self.paths.clone();
-                    guard.vpn = Some(vpn);
-                    let inner = self.inner.clone();
-                    tokio::spawn(async move {
-                        let _ = tokio::task::spawn_blocking(move || crate::android::Lease::await_revocation(id)).await;
-                        let mut state = inner.lock().await;
-                        if state.vpn.as_ref().map(|v| v.id) == Some(id) {
-                            revoked.store(operation, Ordering::Release);
-                            if let Some(mut child) = state.direct_child.take() {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                            }
-                            state.vpn.take();
-                            state.session.take();
-                            drop(state);
-                            let idle_node = paths.load_settings().selected_node;
-                            let subtitle = idle_node.clone().unwrap_or_default();
-                            android_state.send_replace(AndroidVpnSnapshot {
-                                state: ANDROID_STATE_DISCONNECTED,
-                                core_version: None,
-                                node_name: idle_node,
-                            });
-                            crate::android::sync_tile_state(ANDROID_STATE_DISCONNECTED, &subtitle);
+                let id = vpn.id;
+                let revoked = self.revoked_operation.clone();
+                let android_state = self.android_state.clone();
+                let paths = self.paths.clone();
+                guard.vpn = Some(vpn);
+                let inner = self.inner.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || crate::android::Lease::await_revocation(id)).await;
+                    let mut state = inner.lock().await;
+                    if state.vpn.as_ref().map(|v| v.id) == Some(id) {
+                        revoked.store(operation, Ordering::Release);
+                        if let Some(mut child) = state.direct_child.take() {
+                            let _ = child.kill();
+                            let _ = child.wait();
                         }
-                    });
-                }
+                        state.vpn.take();
+                        state.session.take();
+                        drop(state);
+                        let idle_node = paths.load_settings().selected_node;
+                        let subtitle = idle_node.clone().unwrap_or_default();
+                        android_state.send_replace(AndroidVpnSnapshot {
+                            state: ANDROID_STATE_DISCONNECTED,
+                            core_version: None,
+                            node_name: idle_node,
+                        });
+                        crate::android::sync_tile_state(ANDROID_STATE_DISCONNECTED, &subtitle);
+                    }
+                });
             }
             false
         };
@@ -617,6 +632,8 @@ impl ProxyEngine {
             controller_addr: controller_addr.clone(),
             controller_secret: controller_secret.clone(),
             primary_group: built.primary_group.clone(),
+            ai_group: built.ai_group.clone(),
+            ai_node_map: built.ai_node_map.clone(),
             core_version,
             using_helper,
             helper_port,
@@ -744,13 +761,7 @@ impl ProxyEngine {
         }
         #[cfg(target_os = "android")]
         guard.vpn.take();
-        #[cfg(target_os = "macos")]
-        let mac_session = guard.mac_session.take();
         drop(guard);
-        #[cfg(target_os = "macos")]
-        if let Some(session) = mac_session {
-            let _ = tokio::task::spawn_blocking(move || session.shutdown()).await;
-        }
 
         if session.is_some() {
             // Flush Windows DNS cache after TUN teardown so browsers immediately resume direct DNS
@@ -838,6 +849,7 @@ impl ProxyEngine {
             selected_node: settings.selected_node.clone(),
             global_rules_yaml: settings.use_global_rules
                 .then(|| self.paths.load_global_rules_yaml()).transpose()?,
+            ai_outlet: self.resolve_ai_outlet(raw, settings),
         })?;
         let url = format!("http://{}/configs?force=false", session.controller_addr);
         if !self.operation_is_current(operation) { return Err("连接已更换".into()); }
@@ -848,11 +860,18 @@ impl ProxyEngine {
             .map_err(|_| "内核未能更新节点集合".to_string())?;
         if !self.operation_is_current(operation) { return Err("连接已更换".into()); }
         session.primary_group = built.primary_group;
+        session.ai_group = built.ai_group;
+        session.ai_node_map = built.ai_node_map;
         if let Some(node) = settings.selected_node.as_deref() {
             self.sync_initial_node(&session, node).await?;
         }
+        if let Some(ai_node) = built.ai_initial_node.as_deref() {
+            self.sync_initial_ai_node(&session, ai_node).await;
+        }
         if let Some(active) = self.inner.lock().await.session.as_mut() {
             active.primary_group = session.primary_group;
+            active.ai_group = session.ai_group;
+            active.ai_node_map = session.ai_node_map;
         }
         Ok(())
     }
@@ -912,6 +931,86 @@ impl ProxyEngine {
             .timeout(Duration::from_millis(1200))
             .send()
             .await;
+        Ok(())
+    }
+
+    async fn sync_initial_ai_node(&self, sess: &ActiveSession, runtime_node: &str) {
+        let Some(ref ai_group) = sess.ai_group else {
+            return;
+        };
+        let encoded_group = urlencoding_path_segment(ai_group);
+        let url = format!("http://{}/proxies/{encoded_group}", sess.controller_addr);
+        let _ = self
+            .http
+            .put(&url)
+            .bearer_auth(&sess.controller_secret)
+            .json(&serde_json::json!({ "name": runtime_node }))
+            .timeout(Duration::from_millis(1200))
+            .send()
+            .await;
+    }
+
+    /// Live-switches the dedicated AI outlet group (`Orbsi-AI`) without touching daily
+    /// `primary_group`, `GLOBAL`, or in-flight daily connections.
+    pub async fn select_ai_node(
+        &self,
+        operation: u64,
+        previous: &str,
+        node_name: &str,
+    ) -> Result<(), String> {
+        if previous == node_name {
+            return Ok(());
+        }
+        let sess = self.active_session().await.ok_or("连接已结束")?;
+        if !self.operation_is_current(operation) {
+            return Err("连接已更换".into());
+        }
+        let ai_group = sess
+            .ai_group
+            .as_deref()
+            .ok_or_else(|| "当前连接未启用独立 AI 专线组，请重新连接".to_string())?;
+        let runtime_prev = sess
+            .ai_node_map
+            .get(previous)
+            .map(String::as_str)
+            .unwrap_or(previous);
+        let runtime_next = sess
+            .ai_node_map
+            .get(node_name)
+            .map(String::as_str)
+            .ok_or_else(|| "目标 AI 节点未加载到当前连接，请重新连接".to_string())?;
+
+        let prior = connection_snapshot(&self.http, &sess, Some(runtime_prev)).await;
+        if !self.operation_is_current(operation) {
+            return Err("连接已更换".into());
+        }
+        let url = format!(
+            "http://{}/proxies/{}",
+            sess.controller_addr,
+            urlencoding_path_segment(ai_group)
+        );
+        let put = |target: &str| {
+            self.http
+                .put(&url)
+                .bearer_auth(&sess.controller_secret)
+                .json(&serde_json::json!({ "name": target }))
+                .timeout(Duration::from_millis(1200))
+                .send()
+        };
+        match put(runtime_next).await {
+            Ok(resp) if resp.status().is_success() => {}
+            Ok(_) => return Err("内核拒绝切换 AI 节点，请重试".into()),
+            Err(_) => {
+                if !put(runtime_prev).await.is_ok_and(|r| r.status().is_success()) {
+                    return Err("AI 节点状态未能同步，请重新连接".into());
+                }
+                return Err("切换 AI 节点失败，已恢复原 AI 节点".into());
+            }
+        }
+        let http = self.http.clone();
+        tokio::spawn(async move {
+            close_connections(&http, &sess.controller_addr, &sess.controller_secret, prior).await;
+        });
         Ok(())
     }
 
@@ -1013,6 +1112,7 @@ impl ProxyEngine {
                 tun_enable: false,
                 selected_node: None,
                 global_rules_yaml: None,
+                ai_outlet: None,
             },
         )?;
         fs::write(&cfg_path, built.yaml.as_bytes()).map_err(|e| format!("写入测速配置失败: {e}"))?;
@@ -1026,6 +1126,54 @@ impl ProxyEngine {
             _ = self.measure_delays_against(&addr, &secret, nodes, first, progress) => Ok(()),
             _ = maintain_log(&log_guard) => unreachable!(),
         }
+    }
+
+    /// Tests latency for nodes belonging to the dedicated AI subscription.
+    /// Reuses the live Mihomo session via `ai_node_map` when loaded; otherwise runs an isolated
+    /// non-TUN localhost probe on `ai_raw_yaml`.
+    pub async fn test_ai_nodes_delay(
+        &self,
+        ai_raw_yaml: &str,
+        settings: &AppSettings,
+        nodes: &[NodeItem],
+        use_live_session: bool,
+        progress: impl FnMut(Vec<(usize, DelayResult)>) + Send,
+    ) -> Result<(), String> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let first = settings
+            .ai_selected_node
+            .as_deref()
+            .and_then(|sel| nodes.iter().position(|n| n.name == sel))
+            .unwrap_or(0);
+        if use_live_session
+            && let Some(sess) = self.active_session().await
+            && sess.ai_group.is_some()
+            && nodes.iter().all(|n| sess.ai_node_map.contains_key(&n.name))
+        {
+            let mapped: Vec<NodeItem> = nodes
+                .iter()
+                .map(|n| {
+                    let mut c = n.clone();
+                    if let Some(rt) = sess.ai_node_map.get(&n.name) {
+                        c.name = rt.clone();
+                    }
+                    c
+                })
+                .collect();
+            self.measure_delays_against(
+                &sess.controller_addr,
+                &sess.controller_secret,
+                &mapped,
+                first,
+                progress,
+            )
+            .await;
+            return Ok(());
+        }
+        self.test_nodes_delay(ai_raw_yaml, settings, nodes, false, progress)
+            .await
     }
 
     async fn measure_delays_against(
@@ -1117,6 +1265,28 @@ impl ProxyEngine {
             .is_ok_and(|r| r.status().is_success())
     }
 
+    /// Recovers DNS and stale proxied connections after macOS/Windows system sleep-wake.
+    /// Returns `Ok(true)` if the existing session recovered cleanly in place, or `Ok(false)` if
+    /// the core/TUN went down and the caller should perform a silent reconnect.
+    pub async fn recover_after_wake(&self) -> bool {
+        let started = tokio::time::Instant::now();
+        while !has_operational_physical_nic() && started.elapsed() < Duration::from_secs(6) {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let Some(sess) = self.active_session().await else {
+            return false;
+        };
+        if !self.is_core_alive().await || !is_tun_adapter_up("Orbsi") {
+            return false;
+        }
+        let stale = connection_snapshot(&self.http, &sess, None).await;
+        close_connections(&self.http, &sess.controller_addr, &sess.controller_secret, stale).await;
+        flush_windows_dns_cache();
+        true
+    }
+
     async fn wait_controller_ready(
         &self,
         addr: &str,
@@ -1184,6 +1354,43 @@ impl ProxyEngine {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    async fn ensure_helper_if_needed(
+        &self,
+        core_exe: &Path,
+        allow_uac: bool,
+    ) -> Result<Option<u16>, String> {
+        if self.helper_ping(0).await.is_ok() {
+            return Ok(Some(0));
+        }
+        if is_process_elevated() {
+            return Ok(None);
+        }
+        if !allow_uac {
+            return Err("TUN 权限服务未就绪，请打开 Orbsi 手动连接".to_string());
+        }
+        let helper_exe = locate_helper_exe().ok_or_else(|| {
+            "开启 TUN 虚拟网卡需要管理员权限，未找到应用内嵌的 orbsi-helper 服务程序".to_string()
+        })?;
+        let core_owned = core_exe.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            crate::macos::install_helper_via_prompt(&helper_exe, &core_owned)
+        })
+        .await
+        .map_err(|e| format!("等待权限服务安装失败: {e}"))??;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            if self.helper_ping(0).await.is_ok() {
+                return Ok(Some(0));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("Orbsi TUN 服务安装完成但未能就绪，请重试".to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
     #[cfg(windows)]
     async fn ensure_helper_if_needed(
         &self,
@@ -1231,6 +1438,14 @@ impl ProxyEngine {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    async fn helper_ping(&self, _port: u16) -> Result<HelperPingResponse, String> {
+        tokio::task::spawn_blocking(crate::macos::helper_ping)
+            .await
+            .map_err(|e| format!("检测 TUN 服务线程异常: {e}"))?
+    }
+
+    #[cfg(not(target_os = "macos"))]
     async fn helper_ping(&self, port: u16) -> Result<HelperPingResponse, String> {
         let resp = self
             .http
@@ -1252,6 +1467,21 @@ impl ProxyEngine {
         Ok(body)
     }
 
+    #[cfg(target_os = "macos")]
+    async fn helper_start(
+        &self,
+        _port: u16,
+        home_dir: &Path,
+        config_path: &Path,
+    ) -> Result<u32, String> {
+        let home = home_dir.to_path_buf();
+        let cfg = config_path.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::macos::helper_start(&home, &cfg))
+            .await
+            .map_err(|e| format!("请求 TUN 服务启动线程异常: {e}"))?
+    }
+
+    #[cfg(not(target_os = "macos"))]
     async fn helper_start(
         &self,
         port: u16,
@@ -1325,6 +1555,14 @@ impl ProxyEngine {
         format_diagnostic_summary_inner(settings, active_node, core_version, connections, &log_summary)
     }
 
+    #[cfg(target_os = "macos")]
+    async fn helper_stop(&self, _port: u16) -> Result<(), String> {
+        tokio::task::spawn_blocking(crate::macos::helper_stop)
+            .await
+            .map_err(|e| format!("停止 TUN 服务线程异常: {e}"))?
+    }
+
+    #[cfg(not(target_os = "macos"))]
     async fn helper_stop(&self, port: u16) -> Result<(), String> {
         let resp = self
             .http
@@ -1790,7 +2028,7 @@ pub fn validate_provider_nodes(paths: &AppPaths, raw: &str) -> Result<(), String
     let built = build_runtime_config(raw, &RuntimeConfigOptions {
         controller_addr: "127.0.0.1:0".into(), controller_secret: String::new(),
         mode: ProxyMode::Rule, override_dns: false, ipv6: false, tun_enable: false,
-        selected_node: None, global_rules_yaml: None,
+        selected_node: None, global_rules_yaml: None, ai_outlet: None,
     })?;
     let mut doc: serde_yaml_ng::Mapping = serde_yaml_ng::from_str(&built.yaml)
         .map_err(|_| "无法解析节点集合")?;
@@ -2110,6 +2348,7 @@ mod tests {
         engine.inner.lock().await.session = Some(ActiveSession {
             controller_addr: listener.local_addr().unwrap().to_string(),
             controller_secret: "test".into(), primary_group: "PROXY".into(),
+            ai_group: None, ai_node_map: HashMap::new(),
             core_version: "test".into(), using_helper: false, helper_port: None,
         });
         (engine, dir, listener)
@@ -2155,6 +2394,26 @@ mod tests {
         assert!(result.unwrap_err().contains("已恢复"));
         engine.reserve_tun_operation();
         assert!(engine.select_node(0, "a", "c").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn select_ai_node_switches_only_ai_group_with_remapped_runtime_name() {
+        let (engine, _dir, listener) = mock_engine().await;
+        {
+            let mut guard = engine.inner.lock().await;
+            let sess = guard.session.as_mut().unwrap();
+            sess.ai_group = Some("Orbsi-AI".into());
+            sess.ai_node_map.insert("Shared".into(), "Shared [AI]".into());
+            sess.ai_node_map.insert("Claude US".into(), "Claude US".into());
+        }
+        let mock = async {
+            assert!(answer(&listener, 200, r#"{"connections":[]}"#).await.starts_with("GET /connections "));
+            let req = answer(&listener, 204, "").await;
+            assert!(req.starts_with("PUT /proxies/Orbsi-AI "));
+            assert!(req.ends_with(r#"{"name":"Shared [AI]"}"#));
+        };
+        let (_, res) = tokio::join!(mock, engine.select_ai_node(0, "Claude US", "Shared"));
+        res.unwrap();
     }
 
     #[tokio::test]
@@ -2276,6 +2535,8 @@ mod tests {
             controller_addr: "127.0.0.1:9".into(),
             controller_secret: "test".into(),
             primary_group: "test".into(),
+            ai_group: None,
+            ai_node_map: HashMap::new(),
             core_version: "test".into(),
             using_helper: false,
             helper_port: None,

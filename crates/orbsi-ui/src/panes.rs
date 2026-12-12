@@ -16,7 +16,7 @@ use orbsi_core::{
 #[cfg(target_os = "android")]
 use orbsi_core::config::AppProxyMode;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use orbsi_core::win_net::{HelperServiceState, is_process_elevated};
 
 pub fn delay_color(ms: Option<u32>, p: OrbsiPalette) -> Rgba {
@@ -332,6 +332,7 @@ pub fn nodes(s: Style) -> AnyElement {
         .flex_1()
         .min_h(px(0.))
         .child(mode_row)
+        .child(ai_outlet_bar(s))
         .child(sub)
         .child(banner(s, true))
         .child(when(
@@ -370,6 +371,244 @@ pub fn nodes(s: Style) -> AnyElement {
         ))
         .child(when(move || has.get(), move || node_list(s, count)))
         .into_element()
+}
+fn ai_outlet_bar(s: Style) -> AnyElement {
+    let ui = Ui::get();
+    let p = s.pal;
+    let state = ui.observe(|a| {
+        (
+            a.profiles.clone(),
+            a.settings.ai_profile_id.clone(),
+            a.active_ai_node().cloned(),
+            a.ai_nodes.clone(),
+            a.ai_picker_open,
+            a.ai_delay_progress(),
+            a.settings.use_global_rules,
+        )
+    });
+    dynamic(move || {
+        let (profiles, ai_profile_id, ai_node, ai_nodes, open, progress, use_global_rules) =
+            state.get();
+        if profiles.is_empty() {
+            return view();
+        }
+        let active_ai = ai_profile_id.is_some();
+        let ai_prof_name = ai_profile_id
+            .as_deref()
+            .and_then(|id| profiles.iter().find(|p| p.id == id))
+            .map(|p| p.name.as_str());
+        let summary = match (ai_prof_name, ai_node.as_ref()) {
+            (Some(pname), Some(node)) => {
+                let delay = node
+                    .delay_ms
+                    .map(|ms| format!(" · {ms}ms"))
+                    .unwrap_or_default();
+                format!("{pname} · {}{delay}", node.name)
+            }
+            (Some(pname), None) => format!("{pname} · 加载中…"),
+            _ => "跟随日常节点（可指定独立 AI 订阅）".to_string(),
+        };
+        let badge = view()
+            .px(s.p(5.))
+            .py(s.p(1.))
+            .rounded(s.p(4.))
+            .bg(if active_ai { p.geo_active_bg } else { p.pill_bg })
+            .child(s.text(
+                "AI 专线",
+                10.5,
+                if active_ai { p.geo_active_text } else { p.text_muted },
+                true,
+            ));
+        let summary_btn = button()
+            .flex_1()
+            .min_w(px(0.))
+            .flex_row()
+            .items_center()
+            .gap(s.p(5.))
+            .rounded(s.p(4.))
+            .accessibility_label(if open { "收起 AI 专线设置" } else { "展开 AI 专线设置" })
+            .on_press(Ui::get().action(Message::ToggleAiPicker))
+            .child(badge)
+            .child(
+                s.text(
+                    summary.clone(),
+                    11.5,
+                    if active_ai { p.text_primary } else { p.text_muted },
+                    active_ai,
+                )
+                .flex_1()
+                .number_of_lines(1),
+            );
+        let top = s
+            .row(5.)
+            .px(s.p(12.))
+            .py(s.p(5.))
+            .child(summary_btn)
+            .child(active_ai.then(|| {
+                chip(
+                    s,
+                    "关闭",
+                    None,
+                    Message::SetAiProfile(None),
+                    false,
+                    true,
+                )
+            }))
+            .child(chip(
+                s,
+                if open {
+                    "收起"
+                } else if active_ai {
+                    "展开"
+                } else {
+                    "设置"
+                },
+                None,
+                Message::ToggleAiPicker,
+                open,
+                true,
+            ));
+        let mut wrap = view()
+            .flex_none()
+            .border_b(s.p(1.))
+            .border_b_color(p.border_subtle)
+            .bg(if active_ai || open {
+                p.surface_card
+            } else {
+                p.window_bg
+            })
+            .child(top);
+        if open {
+            let mut prof_row = s.row(4.).flex_wrap().child(chip(
+                s,
+                "跟随日常",
+                None,
+                Message::SetAiProfile(None),
+                ai_profile_id.is_none(),
+                true,
+            ));
+            for prof in &profiles {
+                let selected = ai_profile_id.as_deref() == Some(prof.id.as_str());
+                prof_row = prof_row.child(chip(
+                    s,
+                    &truncate_visual(&prof.name, 14),
+                    None,
+                    Message::SetAiProfile(Some(prof.id.clone())),
+                    selected,
+                    true,
+                ));
+            }
+            let mut drawer = view()
+                .px(s.p(12.))
+                .pb(s.p(7.))
+                .pt(s.p(2.))
+                .gap(s.p(5.))
+                .child(s.text(
+                    "选择专门处理 Claude / OpenAI / Gemini 的订阅（日常流量仍走下方主节点）",
+                    11.,
+                    p.text_muted,
+                    false,
+                ))
+                .child(prof_row);
+            if active_ai && !use_global_rules {
+                drawer = drawer.child(s.text(
+                    "提示：当前已关闭「全局分流规则」，请先到设置中开启以启用内置 AI 分流。",
+                    11.,
+                    p.warning,
+                    false,
+                ));
+            }
+            if active_ai {
+                let busy = progress.is_some();
+                let n = ai_nodes.len();
+                let header_label = match progress {
+                    Some((_, done)) => format!("AI 出口节点 · 测速中 {done}/{n}"),
+                    None => format!("AI 出口节点 ({n})"),
+                };
+                drawer = drawer.child(
+                    s.row(5.)
+                        .child(s.text(header_label, 11.5, p.text_secondary, true).flex_1())
+                        .child(chip(
+                            s,
+                            if busy { "取消" } else { "测速" },
+                            (!busy).then_some(I::LightningFill),
+                            progress.map_or(Message::StartAiDelayTest, |(id, _)| {
+                                Message::CancelAiDelayTest(id)
+                            }),
+                            false,
+                            n > 0,
+                        )),
+                );
+                let sel_name = ai_node.as_ref().map(|n| n.name.as_str());
+                let mut list_col = view().gap(s.p(3.));
+                for node in ai_nodes.iter() {
+                    let is_sel = sel_name == Some(node.name.as_str());
+                    let geo = if node.region_code == "GLOBAL" {
+                        "GL"
+                    } else {
+                        &node.region_code
+                    };
+                    let delay = format_delay(node.delay_ms, node.delay_error);
+                    let node_name = node.name.clone();
+                    list_col = list_col.child(
+                        button()
+                            .h(s.p(28.))
+                            .px(s.p(7.))
+                            .rounded(s.p(5.))
+                            .border(s.p(1.))
+                            .border_color(if is_sel { p.accent } else { p.border_subtle })
+                            .bg(if is_sel { p.row_selected_bg } else { p.window_bg })
+                            .flex_row()
+                            .items_center()
+                            .gap(s.p(5.))
+                            .hover(move |v| v.bg(p.surface_hover))
+                            .accessibility_label(format!("AI 节点 {}", node.name))
+                            .on_press(Ui::get().action(Message::SelectAiNode(node_name)))
+                            .child(
+                                view()
+                                    .w(s.p(24.))
+                                    .h(s.p(16.))
+                                    .rounded(s.p(3.))
+                                    .bg(if is_sel { p.geo_active_bg } else { p.geo_bg })
+                                    .items_center()
+                                    .justify_center()
+                                    .child(s.text(
+                                        geo,
+                                        10.,
+                                        if is_sel { p.geo_active_text } else { p.geo_text },
+                                        true,
+                                    )),
+                            )
+                            .child(
+                                s.text(
+                                    truncate_visual(&node.name, 24),
+                                    11.5,
+                                    if is_sel { p.text_primary } else { p.text_secondary },
+                                    is_sel,
+                                )
+                                .flex_1()
+                                .number_of_lines(1),
+                            )
+                            .child(s.text(&node.protocol, 10., p.text_muted, false))
+                            .child(view().w(s.p(38.)).items_end().child(s.text(
+                                delay,
+                                11.,
+                                delay_color(node.delay_ms, p),
+                                node.delay_ms.is_some(),
+                            ))),
+                    );
+                }
+                if n > 5 {
+                    drawer = drawer.child(scroll().max_h(s.p(156.)).child(list_col));
+                } else {
+                    drawer = drawer.child(list_col);
+                }
+            }
+            wrap = wrap.child(drawer);
+        }
+        wrap
+    })
+    .into_element()
 }
 fn node_list(s: Style, count: Memo<usize>) -> View {
     let ui = Ui::get();
@@ -636,6 +875,14 @@ const UA_PRESETS: [(&str, Option<&str>); 5] = [
     ("Shadowrocket", Some("Shadowrocket/2122")),
 ];
 
+const AUTO_UPDATE_PRESETS: [(&str, Option<u64>); 5] = [
+    ("跟随订阅", None),
+    ("6 小时", Some(6)),
+    ("12 小时", Some(12)),
+    ("24 小时", Some(24)),
+    ("关闭", Some(0)),
+];
+
 pub fn subscriptions(s: Style) -> AnyElement {
     let ui = Ui::get();
     let p = s.pal;
@@ -644,9 +891,17 @@ pub fn subscriptions(s: Style) -> AnyElement {
     let ua_draft = ui.observe(|a| a.import_ua_draft.clone());
     let global_ua = ui.observe(|a| a.settings.subscription_user_agent.clone());
     let busy = ui.observe(|a| a.importing_busy);
-    let profiles = ui.observe(|a| (a.profiles.clone(), a.settings.active_profile_id.clone()));
+    let profiles = ui.observe(|a| {
+        (
+            a.profiles.clone(),
+            a.settings.active_profile_id.clone(),
+            a.settings.ai_profile_id.clone(),
+        )
+    });
     let editing_id = ui.observe(|a| a.editing_profile_id.clone());
     let edit_name = ui.observe(|a| a.edit_profile_name.clone());
+    let edit_url = ui.observe(|a| a.edit_profile_url.clone());
+    let edit_auto = ui.observe(|a| a.edit_profile_auto_hours);
     let edit_ua = ui.observe(|a| a.edit_profile_ua.clone());
     let ua_section = view()
         .gap(s.p(5.))
@@ -785,7 +1040,7 @@ pub fn subscriptions(s: Style) -> AnyElement {
             )
         }));
     let saved = dynamic(move || {
-        let (items, active) = profiles.get();
+        let (items, active, ai_active) = profiles.get();
         if items.is_empty() {
             return view();
         }
@@ -797,11 +1052,13 @@ pub fn subscriptions(s: Style) -> AnyElement {
         ));
         for prof in items {
             let selected = active.as_ref() == Some(&prof.id);
+            let is_ai = ai_active.as_ref() == Some(&prof.id);
             let is_editing = editing_id.get().as_deref() == Some(prof.id.as_str());
             let is_url = matches!(prof.source, ProfileSource::Url { .. });
-            let (kind, custom_ua, refresh) = match prof.source {
-                ProfileSource::Url { user_agent, .. } => (
+            let (kind, orig_url, custom_ua, refresh) = match prof.source {
+                ProfileSource::Url { url, user_agent } => (
                     "订阅",
+                    Some(url),
                     user_agent,
                     Some(chip(
                         s,
@@ -812,10 +1069,22 @@ pub fn subscriptions(s: Style) -> AnyElement {
                         !busy.get(),
                     )),
                 ),
-                ProfileSource::LocalFile { .. } => ("本地", None, None),
+                ProfileSource::LocalFile { .. } => ("本地", None, None, None),
             };
             let name = truncate_visual(&prof.name, if refresh.is_some() { 14 } else { 18 });
-            let meta_line = format!("{kind} · {} 个节点", prof.node_count);
+            let role_prefix = match (selected, is_ai) {
+                (true, true) => "日常 + AI · ",
+                (true, false) => "日常主用 · ",
+                (false, true) => "AI 专线 · ",
+                (false, false) => "",
+            };
+            let auto_label = match prof.auto_update_hours {
+                Some(0) => " · 自动更新关".to_string(),
+                Some(h) => format!(" · 每 {h}h 更新"),
+                None => String::new(),
+            };
+            let meta_line = format!("{role_prefix}{kind} · {} 个节点{auto_label}", prof.node_count);
+            let prof_id_for_ai = prof.id.clone();
             let activate = button()
                 .flex_1()
                 .py(s.p(2.))
@@ -826,8 +1095,13 @@ pub fn subscriptions(s: Style) -> AnyElement {
                 .on_press(Ui::get().action(Message::ActivateProfile(prof.id.clone())))
                 .child(s.text(name, 14., p.text_primary, true).number_of_lines(1))
                 .child(
-                    s.text(meta_line, 12., p.text_muted, false)
-                        .number_of_lines(1),
+                    s.text(
+                        meta_line,
+                        12.,
+                        if is_ai && !selected { p.accent } else { p.text_muted },
+                        false,
+                    )
+                    .number_of_lines(1),
                 );
             let actions = s.row(4.)
                 .child(activate)
@@ -848,13 +1122,30 @@ pub fn subscriptions(s: Style) -> AnyElement {
                     false,
                     true,
                 ));
+            let role_bar = s
+                .row(5.)
+                .flex_wrap()
+                .px(s.p(4.))
+                .child(chip(
+                    s,
+                    if is_ai { "AI 专线 ✓（点击取消）" } else { "设为 AI 专线" },
+                    None,
+                    if is_ai {
+                        Message::SetAiProfile(None)
+                    } else {
+                        Message::SetAiProfile(Some(prof_id_for_ai))
+                    },
+                    is_ai,
+                    !busy.get(),
+                ));
             let mut card = s.card()
                 .px(s.p(9.))
                 .py(s.p(6.))
                 .gap(s.p(5.))
                 .bg(if selected { p.row_selected_bg } else { p.surface_card })
-                .border_color(if selected || is_editing { p.accent } else { p.border })
-                .child(actions);
+                .border_color(if selected || is_editing || is_ai { p.accent } else { p.border })
+                .child(actions)
+                .child(role_bar);
             if is_editing {
                 let mut editor = view()
                     .pt(s.p(5.))
@@ -870,6 +1161,29 @@ pub fn subscriptions(s: Style) -> AnyElement {
                     ));
                 if is_url {
                     editor = editor
+                        .child(s.text("订阅链接 (URL)", 11.5, p.text_muted, false))
+                        .child(s.field(
+                            "https://…（修改后保存将立即更新该订阅）",
+                            edit_url,
+                            Message::EditProfileUrlChanged,
+                            Some(Message::SaveEditProfile),
+                        ))
+                        .child(s.text("自动更新间隔", 11.5, p.text_muted, false))
+                        .child(dynamic(move || {
+                            let cur = edit_auto.get();
+                            let mut row = s.row(4.).flex_wrap();
+                            for (label, value) in AUTO_UPDATE_PRESETS {
+                                row = row.child(chip(
+                                    s,
+                                    label,
+                                    None,
+                                    Message::SetEditProfileAutoHours(value),
+                                    cur == value,
+                                    true,
+                                ));
+                            }
+                            row
+                        }))
                         .child(s.text("单条订阅 User-Agent（留空沿用全局默认）", 11.5, p.text_muted, false))
                         .child(s.field(
                             "留空使用全局默认 UA…",
@@ -898,26 +1212,34 @@ pub fn subscriptions(s: Style) -> AnyElement {
                             row
                         }));
                 }
+                let saved_url = orig_url.clone().unwrap_or_default();
+                let saved_ua = custom_ua.clone().unwrap_or_default();
                 editor = editor.child(
                     s.row(6.)
                         .child(spacer())
-                        .child(chip(
-                            s,
+                        .child(s.action(
                             "取消",
                             None,
                             Message::CancelEditProfile,
+                            26.,
+                            10.,
                             false,
                             true,
                         ))
-                        .child(s.action(
-                            "保存更改",
-                            None,
-                            Message::SaveEditProfile,
-                            26.,
-                            12.,
-                            true,
-                            true,
-                        )),
+                        .child(dynamic(move || {
+                            let will_refresh = is_url
+                                && (edit_url.get().trim() != saved_url.as_str()
+                                    || edit_ua.get().trim() != saved_ua.as_str());
+                            s.action(
+                                if will_refresh { "保存并更新" } else { "保存更改" },
+                                None,
+                                Message::SaveEditProfile,
+                                26.,
+                                12.,
+                                true,
+                                true,
+                            )
+                        })),
                 );
                 card = card.child(editor);
             }
@@ -1072,9 +1394,9 @@ pub fn settings(s: Style) -> AnyElement {
             format!("{}×{} 像素 · 界面缩放 {:.0}%", plan.monitor.phys_w, plan.monitor.phys_h, plan.app_scale_factor * 100.)
         } else { plan.summary_zh() }
     });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let helper = ui.observe(|a| (a.helper_state.clone(), a.helper_busy));
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let warn = ui.observe(|a| a.system_proxy_warning.clone());
     let rule_section = when(
         move || rules.get(),
@@ -1215,14 +1537,21 @@ pub fn settings(s: Style) -> AnyElement {
                 .text_size(s.p(12.))
                 .text_color(p.text_muted),
         );
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let service = dynamic(move || {
         let (state, busy) = helper.get();
         let status = match state {
+            HelperServiceState::Running { port: 0 } => "运行中 (LaunchDaemon)".into(),
             HelperServiceState::Running { port } => format!("运行中 (:{port})"),
             HelperServiceState::InstalledStopped => "已安装未启动".into(),
             HelperServiceState::NotInstalled if is_process_elevated() => "管理员模式".into(),
+            _ if cfg!(target_os = "macos") => "未安装（首次需授权）".into(),
             _ => "未安装（首次 UAC）".into(),
+        };
+        let subtitle = if cfg!(target_os = "macos") {
+            "LaunchDaemon 常驻权限服务 · 首次安装后开关免输密码 · 永不改系统代理"
+        } else {
+            "纯 TUN 虚拟网卡 · 永不写系统代理"
         };
         s.card()
             .py(s.p(6.))
@@ -1235,7 +1564,7 @@ pub fn settings(s: Style) -> AnyElement {
                     .child(spacer())
                     .child(s.text(status, 12., p.text_secondary, true)),
             )
-            .child(s.text("纯 TUN 虚拟网卡 · 永不写系统代理", 12., p.text_muted, false))
+            .child(s.text(subtitle, 12., p.text_muted, false))
             .child(
                 s.row(6.)
                     .child(chip(
@@ -1287,7 +1616,7 @@ pub fn settings(s: Style) -> AnyElement {
                         "保存",
                         None,
                         Message::SaveDefaultUa,
-                        27.,
+                        30.,
                         12.,
                         changed,
                         changed,
@@ -1414,10 +1743,14 @@ pub fn settings(s: Style) -> AnyElement {
     #[cfg(not(target_os = "android"))]
     let body = body.child(zoom);
     let body = body
-        .child(cfg!(windows).then(|| toggle(
+        .child(cfg!(any(windows, target_os = "macos")).then(|| toggle(
             s,
             "开机静默自启",
-            "随 Windows 登录静默驻留托盘，自动恢复上次连接状态",
+            if cfg!(target_os = "macos") {
+                "随 macOS 登录静默驻留菜单栏，自动恢复上次连接状态"
+            } else {
+                "随 Windows 登录静默驻留托盘，自动恢复上次连接状态"
+            },
             (I::PlugsConnectedDuotone, I::PlugsConnectedFill),
             |a| a.launch_on_startup,
             Message::ToggleLaunchOnStartup,
@@ -1430,7 +1763,7 @@ pub fn settings(s: Style) -> AnyElement {
             |a| a.auto_check_updates,
             Message::ToggleAutoCheckUpdates,
         ));
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let body = body.child(service)
         .child(dynamic(move || {
             warn.get().map(|txt| s.text(txt, 12., p.warning, false))
@@ -1732,7 +2065,13 @@ pub fn about(s: Style) -> AnyElement {
             I::FileCodeDuotone,
             "Rust + Native Shell",
             "原生渲染",
-            "Direct2D 矢量绘制与微软雅黑原生排版",
+            if cfg!(target_os = "macos") {
+                "AppKit 原生窗口与系统字体排版"
+            } else if cfg!(target_os = "android") {
+                "Android 原生视图与系统字体排版"
+            } else {
+                "Direct2D 矢量绘制与微软雅黑原生排版"
+            },
         ))
         .child(tech(
             I::SlidersHorizontalDuotone,
@@ -1744,7 +2083,11 @@ pub fn about(s: Style) -> AnyElement {
             I::ShieldCheckDuotone,
             "安全与隔离",
             "零残留退出",
-            "独立 Helper 按需提权，断开与退出自动回收虚拟网卡",
+            if cfg!(target_os = "macos") {
+                "LaunchDaemon 独立提权，断开与退出自动清理路由与 DNS"
+            } else {
+                "独立 Helper 按需提权，断开与退出自动回收虚拟网卡"
+            },
         ))
         .child(s.text(
             "仅供学习交流与科研用途 · 请遵守当地法律法规",

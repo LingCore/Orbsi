@@ -1885,6 +1885,7 @@ dependencies = [
 name = "orbsi-helper"
 version = "0.2.4"
 dependencies = [
+ "libc",
  "orbsi-core",
  "serde",
  "serde_json",
