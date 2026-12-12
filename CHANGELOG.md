@@ -1,3 +1,29 @@
+# Orbsi v0.2.5 · 2026-12-12
+
+Orbsi 0.2.5 新增原生「AI 专线出口」双订阅分流、已有订阅链接与自动更新间隔在线编辑，并全面升级 macOS 纯 TUN 架构（常驻 LaunchDaemon 权限服务、原生 `sing-tun` DNS 与休眠唤醒自愈）与 Claude / AI 防风控规则。应用不附带节点或订阅服务。
+
+## 主要变化
+
+- **原生「AI 专线出口」（支持双订阅自动分流）**：可在「订阅」页将任意订阅一键设为「AI 专线」，或在「节点」页顶部展开「AI 专线」独立选择 AI 订阅、节点与测速；连接时自动合并至同一 Mihomo 内核生成独立 `Orbsi-AI` 选择组，Claude / Anthropic / Claude Code / MCP / Stripe / Auth0 / WorkOS / Statsig / OpenAI / ChatGPT / Gemini / AI Studio / Cursor / Grok 等流量及对应 DNS 均自动走 AI 出口，日常海外流量走日常主节点，国内与局域网直连，且支持毫秒级在线热切换互不打断。
+- **在线修改订阅链接与自动更新间隔**：桌面端与 Android 端「订阅 → 编辑」新增「订阅链接 (URL)」与「自动更新间隔（跟随订阅 / 6h / 12h / 24h / 关闭）」；修改链接或 User-Agent 后保存会原地拉取新配置并保留原自定义名称与 AI 专线绑定，拉取失败自动保留旧缓存。
+- **macOS 纯 TUN 架构升级与桌面体验补齐**：
+  - 以常驻特权 LaunchDaemon（`dev.lingcore.orbsi.helper`，Unix Socket + `getpeereid` / `LOCAL_PEERPID` 校验 + `kqueue` 崩溃秒级清理）取代每次连接弹窗授权与临时 `tunnel.c`，首次安装后开关、重连与开机自启零密码弹窗；
+  - 切换为 Mihomo 原生 `sing-tun`（`auto-route: true`、`dns-mode: native` 经 `SCDynamicStoreAddTemporaryValue` 临时注册 DNS、`stack: mixed`），异常退出零 DNS 残留；
+  - 补齐 macOS 休眠唤醒自愈、LaunchAgent 开机静默自启、系统代理冲突检测、设置页「TUN 权限服务」安装/卸载与悬浮网速条真实网卡速率读取。
+- **Claude / AI 防风控与真实订阅 DNS 加固**：扩展 macOS/CLI 进程（`Claude Helper`、`claude`、`ChatGPT Helper`）及 Auth0 / WorkOS / Stripe / hCaptcha / ArkoseLabs 的 UDP/443 QUIC 拦截；自动加固含 `system` DNS、缺少 `direct-nameserver`、纯海外 `proxy-server-nameserver` 或缺失 macOS 系统域名的订阅 `fake-ip` 配置。
+- **界面细节修复**：统一表单输入框与右侧操作按钮高度（30pt），对齐编辑订阅底部操作按钮，优化「AI 专线」栏展开/收起交互与单行省略显示。
+
+## 选择下载文件
+
+| 平台 | 文件 | 说明 |
+| --- | --- | --- |
+| Windows x64 | `Orbsi-0.2.5-x64-setup.exe` | 安装版，可覆盖安装旧版 |
+| Windows x64 | `Orbsi-0.2.5-x64-portable.zip` | 便携版，手动升级时保留原有 `data` 目录 |
+| Android ARM64 | `Orbsi-0.2.5-android-arm64-v8a.apk` | 可覆盖安装 0.2.4 正式版，调试版用户请先备份配置 |
+| macOS Apple Silicon | `Orbsi-0.2.5-macOS-arm64-preview.zip` | 仅本地签名，未经 Apple 公证；首次开启 TUN 按提示安装 LaunchDaemon 服务 |
+
+下载后可用 `SHA256SUMS.txt` 校验文件。请勿在公开反馈中粘贴订阅地址、节点凭据或完整日志。
+
 # Orbsi v0.2.4 · 2026-12-11
 
 Orbsi 0.2.4 新增 Android 分应用代理、已有订阅在线编辑、节点收藏置顶以及实时连接命中与脱敏排障诊断。应用不附带节点或订阅服务。

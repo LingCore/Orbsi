@@ -28,13 +28,13 @@
 
 ## 下载与更新
 
-[下载 Orbsi v0.2.4](https://github.com/LingCore/Orbsi/releases/tag/v0.2.4) · [查看更新记录](CHANGELOG.md)
+[下载 Orbsi v0.2.5](https://github.com/LingCore/Orbsi/releases/tag/v0.2.5) · [查看更新记录](CHANGELOG.md)
 
 | 平台 | 版本 | 安装说明 |
 | --- | --- | --- |
 | Windows x64 | 正式版 | 安装版支持覆盖升级。便携版解压使用，升级时保留原有 `data` 目录。 |
 | Android ARM64 | 正式版 | 安装 APK，首次启用时允许系统 VPN 权限。调试版签名不同，迁移前请备份配置。 |
-| macOS Apple Silicon | 预览版 | 原生窗口，真实 TUN 验收待完成。仅本地签名，未经 Apple 公证，系统可能阻止打开。 |
+| macOS Apple Silicon | 预览版 | 原生窗口 + LaunchDaemon 纯 TUN 服务，仅本地签名、未经 Apple 公证，首次打开按系统提示允许。 |
 
 ## 免责声明
 
@@ -43,11 +43,11 @@
 
 ## 核心特性
 
-- **纯 TUN 虚拟网卡 · 零系统代理侵入**：Windows 采用独立 LocalSystem 权限助手服务（`orbsi-helper.exe`），首次开启 TUN 仅触发一次 UAC 安装，后续零弹窗；严格校验回环连接所属用户 SID 与数据目录边界；主程序退出或崩溃后由 Windows Job Object 自动销毁内核与虚拟网卡。
-- **内置全局分流规则（开箱即用 · 支持外部编辑）**：用户只需导入订阅节点即可生效；首次启动会在数据目录自动生成 `global-rules.yaml`（基于 MetaCubeX `.mrs` 规则集），内置国内直连、海外代理、去广告及 Claude / OpenAI 等 AI 服务防风控与防 QUIC 漏 IP 规则，高级用户可用任意外部编辑器修改并支持设置内一键恢复默认。
+- **纯 TUN 虚拟网卡 · 零系统代理侵入**：Windows 采用 LocalSystem 服务（`orbsi-helper.exe`），macOS 采用常驻 LaunchDaemon（`dev.lingcore.orbsi.helper`），首次开启 TUN 仅触发一次管理员授权安装，后续开关、重连与开机自启零弹窗；严格校验调用方身份（Windows SID / macOS `getpeereid` + `LOCAL_PEERPID`）与数据目录边界；主程序退出或崩溃后由 Job Object / `kqueue` 自动销毁内核与虚拟网卡，macOS 采用 `SCDynamicStoreAddTemporaryValue` 临时注册 DNS，异常退出零残留。
+- **内置全局分流与原生「AI 专线出口」**：用户只需导入订阅节点即可生效；首次启动自动生成 `global-rules.yaml`（基于 MetaCubeX `.mrs` 规则集），内置国内直连、海外代理、去广告及 Claude / OpenAI / Gemini 防风控与防 QUIC 漏 IP 规则；支持指定独立 AI 订阅/节点（双订阅自动分流 + 在线毫秒热切换），高级用户可用外部编辑器修改并支持设置内一键恢复默认。
 - **原生 Windows 界面**：节点列表按可见区域创建行，网速变化独立刷新，输入框支持系统输入法。界面可跟随显示器 DPI 和 Windows 文本缩放。
 - **昼夜双主题与悬浮网速条**：内置「瓷白 · 浅色」与「赤曜 · 暗色」双主题、交互式 3D 地球连接开关以及双形态悬浮网速条（紧凑单行 / 仪表卡，滚轮切换，自动回收工作集内存）。
-- **订阅导入与测速管理**：支持远程 URL 订阅、本地 `.yaml` / `.yml` 与常见节点 URI（VLESS REALITY / WS / gRPC、VMess、Trojan、Hysteria2、TUIC v5、AnyTLS、Shadowsocks）；支持全局与单订阅自定义 User-Agent、已有订阅改名与 UA 编辑、节点收藏置顶、一键测速、延迟色阶标示、按延迟排序与快速筛选。
+- **订阅导入与测速管理**：支持远程 URL 订阅、本地 `.yaml` / `.yml` 与常见节点 URI（VLESS REALITY / WS / gRPC、VMess、Trojan、Hysteria2、TUIC v5、AnyTLS、Shadowsocks）；支持全局与单订阅自定义 User-Agent、已有订阅在线改名 / 修改订阅链接 / 设置自动更新间隔与 UA、节点收藏置顶、一键测速、延迟色阶标示、按延迟排序与快速筛选。
 
 ## 目录结构
 
@@ -57,7 +57,7 @@ orbsi/
 ├── core/                 # core-manifest.json（构建时校验 Mihomo v1.19.34 SHA-256）
 ├── crates/
 │   ├── orbsi-core/       # 订阅解析、全局分流规则、纯 TUN 运行配置生成、Mihomo 生命周期与更新器
-│   ├── orbsi-helper/     # Windows LocalSystem TUN 权限助手服务
+│   ├── orbsi-helper/     # Windows LocalSystem / macOS LaunchDaemon TUN 权限助手服务
 │   ├── orbsi-updater/    # 安装版 / 便携版安全原子更新执行器
 │   └── orbsi-ui/         # Native Shell 原生 Rust 界面、悬浮窗与系统托盘
 ├── installer/            # Inno Setup 6 安装包脚本
@@ -97,7 +97,7 @@ Orbsi is proud to be part of the [LINUX DO community](https://linux.do).
 ## 订阅更新与节点导入
 
 - Orbsi 运行时，已保存的远程订阅按服务商返回的 `Profile-Update-Interval` 自动更新，单位为小时。未提供有效间隔时默认每 24 小时一次，明确设为 0 时仅手动更新。更新失败会保留上次可用的配置，自动更新会在 15 分钟后重试。
-- 支持在「偏好设置」中配置全局默认订阅 User-Agent，也支持在导入或编辑已有订阅时按单条订阅单独指定并记住名称与 User-Agent（手动更新、定时更新与未显式指定请求头的节点集合均会自动沿用）。
+- 支持在「偏好设置」中配置全局默认订阅 User-Agent，也支持在导入或编辑已有订阅时按单条订阅单独修改名称、订阅链接 (URL)、自动更新间隔与 User-Agent（修改链接或 UA 后保存会原地刷新配置，手动更新、定时更新与未显式指定请求头的节点集合均会自动沿用）。
 - Android 端支持系统下拉快捷设置磁贴（Quick Settings Tile）与分应用代理（全部应用 / 绕过所选 / 仅代理所选）；三端均支持节点收藏置顶与实时连接规则命中 / 脱敏诊断摘要复制。
 - 更新备用订阅不会切换当前配置。服务商通过 `Subscription-Userinfo` 提供流量或到期信息时，订阅卡片会显示相应数据。剩余流量扣除上传量和下载量，到期日期使用本地时间。
 - 可直接粘贴 `anytls://` 节点链接，也支持订阅返回的明文或 Base64 编码节点列表。

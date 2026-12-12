@@ -4,8 +4,8 @@
   "rust": ".",
   "root": "desktop::Orbsi",
   "icon": "../../assets/orbsi-256.png",
-  "version": "0.2.4",
-  "build": 6,
+  "version": "0.2.5",
+  "build": 7,
   "android": {
     "allowBackup": false,
     "libraries": [
