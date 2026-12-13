@@ -56,6 +56,7 @@ pub struct ActiveSession {
     pub core_version: String,
     pub using_helper: bool,
     pub helper_port: Option<u16>,
+    pub log_path: std::path::PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +84,7 @@ pub struct ConnectionTrace {
     pub outbound: String,
     pub is_direct: bool,
     pub is_reject: bool,
+    pub is_active: bool,
     pub upload: u64,
     pub download: u64,
 }
@@ -637,6 +639,7 @@ impl ProxyEngine {
             core_version,
             using_helper,
             helper_port,
+            log_path: launch_log_path.clone(),
         };
 
         // Start a single persistent `/traffic` stream for this session (zero per-second TCP
@@ -1517,7 +1520,10 @@ impl ProxyEngine {
         }
     }
 
-    /// Fetches live active connections and rule hits from the running Mihomo controller.
+    /// Fetches live active connections from the running Mihomo controller AND merges recent
+    /// short-lived / reset / rejected routing traces from the session log (`mihomo.log`), so
+    /// transient failures (e.g. a server ACL resetting `objects.githubusercontent.com:443` in
+    /// 170ms) and instant `REJECT` hits remain visible in Diagnostics instead of vanishing.
     pub async fn fetch_connections_snapshot(&self, limit: usize) -> Result<Vec<ConnectionTrace>, String> {
         let session = self
             .active_session()
@@ -1539,7 +1545,9 @@ impl ProxyEngine {
             .json::<MihomoConnectionsResp>()
             .await
             .map_err(|e| format!("解析连接列表失败: {e}"))?;
-        Ok(parse_connection_traces(body.connections.unwrap_or_default(), limit))
+        let active = parse_connection_traces(body.connections.unwrap_or_default(), limit);
+        let recent = read_recent_log_traces(&session.log_path, limit);
+        Ok(merge_active_and_recent_traces(active, recent, limit))
     }
 
     /// Produces a strictly sanitized troubleshooting summary safe to paste into GitHub issues.
@@ -1551,7 +1559,13 @@ impl ProxyEngine {
         core_version: Option<&str>,
         connections: &[ConnectionTrace],
     ) -> String {
-        let log_summary = format_mihomo_log_summary(&self.paths.runtime_log_path());
+        let log_path = self
+            .inner
+            .try_lock()
+            .ok()
+            .and_then(|g| g.session.as_ref().map(|s| s.log_path.clone()))
+            .unwrap_or_else(|| self.paths.runtime_log_path());
+        let log_summary = format_mihomo_log_summary(&log_path);
         format_diagnostic_summary_inner(settings, active_node, core_version, connections, &log_summary)
     }
 
@@ -1756,11 +1770,163 @@ fn parse_connection_traces(mut items: Vec<MihomoConnItem>, limit: usize) -> Vec<
                 outbound,
                 is_direct,
                 is_reject,
+                is_active: true,
                 upload: item.upload,
                 download: item.download,
             }
         })
         .collect()
+}
+
+fn read_recent_log_traces(path: &Path, limit: usize) -> Vec<ConnectionTrace> {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL_BYTES: u64 = 65536;
+    let Ok(mut log) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let start = log.metadata().map_or(0, |m| m.len().saturating_sub(TAIL_BYTES));
+    if log.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if log.take(TAIL_BYTES).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let raw = if start == 0 {
+        &*text
+    } else {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    };
+    parse_recent_log_traces(raw, limit)
+}
+
+fn parse_recent_log_traces(raw: &str, limit: usize) -> Vec<ConnectionTrace> {
+    let cap = limit.max(1);
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
+
+    for (idx, line) in raw.lines().rev().enumerate() {
+        if out.len() >= cap {
+            break;
+        }
+        let Some(trace) = parse_single_log_routing_line(line, idx) else {
+            continue;
+        };
+        let key = (
+            trace.network.clone(),
+            trace.target.clone(),
+            trace.outbound.clone(),
+        );
+        if seen.insert(key) {
+            out.push(trace);
+        }
+    }
+    out
+}
+
+fn parse_single_log_routing_line(line: &str, idx: usize) -> Option<ConnectionTrace> {
+    let msg = if let Some(pos) = line.find("msg=\"") {
+        let rest = &line[pos + 5..];
+        rest.strip_suffix('"').unwrap_or(rest).trim()
+    } else {
+        line.trim()
+    };
+
+    let (network, rest) = if let Some(r) = msg.strip_prefix("[TCP] ") {
+        ("TCP", r)
+    } else if let Some(r) = msg.strip_prefix("[UDP] ") {
+        ("UDP", r)
+    } else {
+        return None;
+    };
+
+    let (src, dst_and_decision) = rest.split_once(" --> ")?;
+    if src.trim().eq_ignore_ascii_case("mihomo") {
+        return None;
+    }
+
+    let (target_raw, rule, chain_raw) = if let Some((t, after_match)) = dst_and_decision.split_once(" match ") {
+        let (rule_raw, chain) = after_match.split_once(" using ")?;
+        (t.trim(), format_log_rule_display(rule_raw.trim()), chain.trim())
+    } else {
+        let (t, chain) = dst_and_decision.split_once(" using ")?;
+        (t.trim(), "GLOBAL".to_string(), chain.trim())
+    };
+
+    if target_raw.is_empty() || chain_raw.is_empty() {
+        return None;
+    }
+
+    let chain_clean = chain_raw.trim_end_matches('"').trim();
+    let upper = chain_clean.to_ascii_uppercase();
+    let is_direct = upper == "DIRECT" || upper.ends_with("[DIRECT]");
+    let is_reject = upper == "REJECT"
+        || upper == "REJECT-DROP"
+        || upper.ends_with("[REJECT]")
+        || upper.ends_with("[REJECT-DROP]");
+
+    let outbound = if let Some((_, inner)) = chain_clean.split_once('[')
+        && let Some(leaf) = inner.strip_suffix(']')
+        && !leaf.trim().is_empty()
+    {
+        leaf.trim().to_string()
+    } else {
+        chain_clean.to_string()
+    };
+
+    Some(ConnectionTrace {
+        id: format!("recent-{idx}-{network}-{target_raw}"),
+        target: target_raw.to_string(),
+        network: network.to_string(),
+        rule,
+        outbound,
+        is_direct,
+        is_reject,
+        is_active: false,
+        upload: 0,
+        download: 0,
+    })
+}
+
+fn format_log_rule_display(raw: &str) -> String {
+    if let Some((kind, inner)) = raw.split_once('(')
+        && let Some(payload) = inner.strip_suffix(')')
+    {
+        let k = kind.trim();
+        let p = payload.trim();
+        if !p.is_empty() {
+            return format!("{k} · {p}");
+        }
+        return k.to_string();
+    }
+    raw.to_string()
+}
+
+fn merge_active_and_recent_traces(
+    mut active: Vec<ConnectionTrace>,
+    recent: Vec<ConnectionTrace>,
+    limit: usize,
+) -> Vec<ConnectionTrace> {
+    let cap = limit.max(1);
+    if active.len() >= cap || recent.is_empty() {
+        active.truncate(cap);
+        return active;
+    }
+    let active_keys: std::collections::HashSet<(String, String)> = active
+        .iter()
+        .map(|c| (c.network.clone(), c.target.clone()))
+        .collect();
+    for item in recent {
+        if active.len() >= cap {
+            break;
+        }
+        if !active_keys.contains(&(item.network.clone(), item.target.clone())) {
+            active.push(item);
+        }
+    }
+    active
 }
 
 fn format_diagnostic_summary_inner(
@@ -2116,7 +2282,10 @@ fn summarize_mihomo_log_text(raw: &str) -> String {
             || lower.contains("error")
         {
             urgent.push(formatted);
-        } else {
+        } else if !cleaned.contains("\"[TCP] ")
+            && !cleaned.contains("\"[UDP] ")
+            && !cleaned.contains("\"[DNS] ")
+        {
             info.push(formatted);
         }
     }
@@ -2350,6 +2519,7 @@ mod tests {
             controller_secret: "test".into(), primary_group: "PROXY".into(),
             ai_group: None, ai_node_map: HashMap::new(),
             core_version: "test".into(), using_helper: false, helper_port: None,
+            log_path: dir.path().join("mihomo.log"),
         });
         (engine, dir, listener)
     }
@@ -2540,6 +2710,7 @@ mod tests {
             core_version: "test".into(),
             using_helper: false,
             helper_port: None,
+            log_path: dir.path().join("mihomo.log"),
         });
 
         engine.stop_reserved_tun(obsolete).await;
@@ -2680,5 +2851,28 @@ mod tests {
         assert!(!report.contains("SECRET123"));
         assert!(!report.contains("HK-Secret-Node-01"));
         assert!(!report.contains("my-secret-ua"));
+
+        // Verify transient closed/reset & rejected connections from mihomo.log merge cleanly
+        // without duplicating live sockets or exposing internal `mihomo -->` fetches.
+        let sample_log = concat!(
+            "time=\"2026-12-13T15:40:05+08:00\" level=info msg=\"[UDP] mihomo --> 223.5.5.5:53 using DIRECT\"\n",
+            "time=\"2026-12-13T15:40:06+08:00\" level=info msg=\"[TCP] 127.0.0.1:53609 --> objects.githubusercontent.com:443 match RuleSet(gfw) using PROXY[HK-Secret-Node-01]\"\n",
+            "time=\"2026-12-13T15:40:07+08:00\" level=info msg=\"[UDP] 198.18.0.1:53610 --> claude.ai:443 match DomainSuffix(claude.ai) using REJECT\"\n",
+            "time=\"2026-12-13T15:40:08+08:00\" level=info msg=\"[TCP] 198.18.0.1:53611 --> api.github.com:443 match RuleSet(proxy) using PROXY[HK-Secret-Node-01]\"\n",
+        );
+        let recent = parse_recent_log_traces(sample_log, 10);
+        assert_eq!(recent.len(), 3, "internal mihomo --> DNS line must be excluded");
+        assert_eq!(recent[0].target, "api.github.com:443");
+        assert_eq!(recent[1].target, "claude.ai:443");
+        assert!(recent[1].is_reject && !recent[1].is_active);
+        assert_eq!(recent[2].target, "objects.githubusercontent.com:443");
+        assert_eq!(recent[2].rule, "RuleSet · gfw");
+        assert_eq!(recent[2].outbound, "HK-Secret-Node-01");
+        assert!(!recent[2].is_active);
+
+        let merged = merge_active_and_recent_traces(traces, recent, 10);
+        assert_eq!(merged.len(), 5, "api.github.com:443 already in active must not duplicate");
+        assert!(merged.iter().any(|c| c.target == "objects.githubusercontent.com:443" && !c.is_active));
+        assert!(!summarize_mihomo_log_text(sample_log).contains("HK-Secret-Node-01"));
     }
 }

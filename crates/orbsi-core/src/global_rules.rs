@@ -13,6 +13,8 @@ const PREVIOUS_DEFAULT_SHA256S: &[&str] = &[
     "5a3faf57558cad11bc437f606380626508cb03ff9737b9813ca0799e44278297",
     // v0.2.5-dev, before dedicated AI outlet (`AI` target) split from daily `PROXY`.
     "1988d3649c23ea34e9aed7f45999c41d1cb7ae48212da42ea3820fa46992c986",
+    // v0.2.5–v0.2.6, before `no-resolve` on `RULE-SET,cn_ip,DIRECT`.
+    "f5f963cec8dc8ec53408a31cbd7059f4b4a3c719268cb7723f1623940f707616",
 ];
 
 /// Returns `true` if `existing` matches a previous unmodified built-in template (ignoring CRLF).
@@ -332,7 +334,7 @@ rules:
   # 10. 国内直连与兜底
   - DOMAIN-SUFFIX,cn,DIRECT
   - RULE-SET,cn_domain,DIRECT
-  - RULE-SET,cn_ip,DIRECT
+  - RULE-SET,cn_ip,DIRECT,no-resolve
   - MATCH,PROXY
 "#;
 
@@ -547,6 +549,9 @@ mod tests {
         assert!(rules.iter().any(|v| v.as_str() == Some("MATCH,节点选择")));
         assert!(rules.iter().any(|v| v.as_str() == Some("RULE-SET,ads,REJECT")));
         assert!(rules.iter().any(|v| v.as_str() == Some("RULE-SET,cn_domain,DIRECT")));
+        assert!(rules
+            .iter()
+            .any(|v| v.as_str() == Some("RULE-SET,cn_ip,DIRECT,no-resolve")));
         assert!(rules
             .iter()
             .any(|v| v.as_str() == Some("IP-CIDR,255.255.255.255/32,DIRECT,no-resolve")));

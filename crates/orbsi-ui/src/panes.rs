@@ -2152,10 +2152,14 @@ pub fn diagnostics(s: Style) -> AnyElement {
         let direct = all.iter().filter(|c| c.is_direct).count();
         let reject = all.iter().filter(|c| c.is_reject).count();
         let proxy = all.len().saturating_sub(direct + reject);
+        let active_n = all.iter().filter(|c| c.is_active).count();
         let stats = if connected {
-            format!("活动连接 {} · 代理 {proxy} · 直连 {direct} · 拦截 {reject}", all.len())
+            format!(
+                "记录 {} (活动 {active_n}) · 代理 {proxy} · 直连 {direct} · 拦截 {reject}",
+                all.len()
+            )
         } else {
-            "未连接 · 连接后自动展示实时规则命中".to_string()
+            "未连接 · 连接后自动展示实时与近期规则命中".to_string()
         };
         let mut filter_row = s.row(4.).flex_wrap();
         for f in [
@@ -2245,11 +2249,20 @@ pub fn diagnostics(s: Style) -> AnyElement {
                         (p.accent, p.accent_soft)
                     };
                     let outbound_label = truncate_visual(&c.outbound, 12);
-                    let traffic = format!(
-                        "↓{} ↑{}",
-                        format_bytes(c.download),
-                        format_bytes(c.upload)
-                    );
+                    let (traffic, traffic_ink) = if c.is_active {
+                        (
+                            format!(
+                                "↓{} ↑{}",
+                                format_bytes(c.download),
+                                format_bytes(c.upload)
+                            ),
+                            p.text_muted,
+                        )
+                    } else if c.is_reject {
+                        ("已拦截".to_string(), p.danger)
+                    } else {
+                        ("已结束".to_string(), p.text_muted)
+                    };
                     view()
                         .h(row_height)
                         .px(s.p(14.))
@@ -2288,7 +2301,7 @@ pub fn diagnostics(s: Style) -> AnyElement {
                                         .flex_1()
                                         .number_of_lines(1),
                                 )
-                                .child(s.text(traffic, 11., p.text_muted, false)),
+                                .child(s.text(traffic, 11., traffic_ink, !c.is_active && c.is_reject)),
                         )
                 })
             })
