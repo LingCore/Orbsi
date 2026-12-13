@@ -1,3 +1,26 @@
+# Orbsi v0.2.7 · 2026-12-13
+
+Orbsi 0.2.7 全面升级内置 TUN DNS 与域名嗅探自愈机制，根治冷域名解析高延迟、Windows 多宿主路由器 DNS 抢答污染与浏览器缓存失效 Fake-IP 导致的下载/网页超时问题，并补齐排障诊断面板对瞬时中断与被拦截短连接的追踪能力。应用不附带节点或订阅服务。
+
+## 主要变化
+
+- **内置 TUN DNS 升级为毫秒级防污染 `fake-ip` + 离线国内真 IP 分流**：内置默认与覆写 DNS 由远程串行 `redir-host` 升级为 `fake-ip (198.18.0.1/16)`，并自动挂载离线内置的 `private_domain`、`cn_domain`、`icloud`、`apple_cn` 规则集及 Captive / APNs / NTP / STUN / 本地 SSO 白名单。海外冷域名解析耗时由数百毫秒降至毫秒级，彻底杜绝 Windows 多宿主 DNS 向局域网路由器并发抢答引发的 `*.githubusercontent.com` 等域名污染直连失败，同时国内站点与苹果服务继续获取真实国内 IP。
+- **强制加固导入订阅的 `sniffer` 域名嗅探自愈**：不再因订阅自带 `sniffer.enable: true` 而跳过 `override-destination: true` 与 `parse-pure-ip: true` 加固，根治重连、休眠唤醒或从其他代理客户端切换后浏览器持旧 `198.18.x.x` Fake-IP 导致的连接卡死与下载超时。
+- **导入订阅 DNS 净化与「AI 专线」全域名 DNS 隔离**：自动剔除 `proxy-server-nameserver` 中未挂代理的 `1.1.1.1` / `8.8.8.8` / `dns.google` / `cloudflare-dns.com` 等国内直连必超时的地址；自动修复 `dns.nameserver` 与 `nameserver-policy` 中失效的 `#策略组` 引用；启用独立 AI 出口时将 Claude / OpenAI / Gemini 及其附属 CDN、认证与风控域名 DNS 统一对齐至 AI 专线。
+- **内置全局规则 `cn_ip` 免阻塞解析（`no-resolve`）**：`DEFAULT_GLOBAL_RULES_YAML` 中的 `RULE-SET,cn_ip,DIRECT` 升级为 `RULE-SET,cn_ip,DIRECT,no-resolve`（未手动修改过的旧版默认规则文件自动无感升级），消除未收录进 `gfw` / `geolocation-!cn` 的海外对象存储与长尾域名在命中兜底代理前的同步 DNS 阻塞。
+- **排障诊断保留瞬时中断与被拦截的近期连接**：在「连接与排障诊断」中融合实时活动连接与会话近期路由记录（区分活动流量、`已结束` 与 `已拦截`），即使下载握手被节点服务端瞬时重置或请求被规则毫秒级拦截，也能直接检索命中规则与实际出口节点（复制诊断摘要继续严格脱敏）。
+
+## 选择下载文件
+
+| 平台 | 文件 | 说明 |
+| --- | --- | --- |
+| Windows x64 | `Orbsi-0.2.7-x64-setup.exe` | 安装版，可覆盖安装旧版 |
+| Windows x64 | `Orbsi-0.2.7-x64-portable.zip` | 便携版，手动升级时保留原有 `data` 目录 |
+| Android ARM64 | `Orbsi-0.2.7-android-arm64-v8a.apk` | 可覆盖安装 0.2.6 正式版，调试版用户请先备份配置 |
+| macOS Apple Silicon | `Orbsi-0.2.7-macOS-arm64-preview.zip` | 仅本地签名，未经 Apple 公证；首次开启 TUN 按提示安装 LaunchDaemon 服务 |
+
+下载后可用 `SHA256SUMS.txt` 校验文件。请勿在公开反馈中粘贴订阅地址、节点凭据或完整日志。
+
 # Orbsi v0.2.6 · 2026-12-13
 
 Orbsi 0.2.6 全面重构桌面端高分屏界面缩放与布局密度，彻底修复 Windows 系统 DPI 叠加文本缩放导致的界面臃肿、拥挤与文字溢出问题，并新增 Windows 主窗口自由拖拽调窗能力。应用不附带节点或订阅服务。

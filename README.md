@@ -28,7 +28,7 @@
 
 ## 下载与更新
 
-[下载 Orbsi v0.2.6](https://github.com/LingCore/Orbsi/releases/tag/v0.2.6) · [查看更新记录](CHANGELOG.md)
+[下载 Orbsi v0.2.7](https://github.com/LingCore/Orbsi/releases/tag/v0.2.7) · [查看更新记录](CHANGELOG.md)
 
 | 平台 | 版本 | 安装说明 |
 | --- | --- | --- |
