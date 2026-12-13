@@ -350,6 +350,8 @@ pub struct OrbsiApp {
     pub mini: bool,
     #[cfg(windows)]
     pub mini_origin: Option<(i32, i32)>,
+    #[cfg(windows)]
+    last_main_phys_size: Option<(i32, i32)>,
     pub visible: bool,
     pub display_plan: crate::window_plan::DisplayPlan,
     quitting: bool,
@@ -496,6 +498,8 @@ impl OrbsiApp {
             mini: false,
             #[cfg(windows)]
             mini_origin: None,
+            #[cfg(windows)]
+            last_main_phys_size: None,
             visible: !silent_autostart,
             display_plan,
             quitting: false,
@@ -774,7 +778,7 @@ impl OrbsiApp {
                 MINI_WINDOW_TITLE
             };
             if let Some(hwnd) = window_win::named_hwnd(from)
-                && let Some((x, y, _, _)) = window_win::get_window_rect(hwnd)
+                && let Some((x, y, w, h)) = window_win::get_window_rect(hwnd)
             {
                 let monitor =
                     window_win::query_window_monitor_metrics(hwnd).unwrap_or(plan.monitor);
@@ -785,16 +789,22 @@ impl OrbsiApp {
                 );
                 let style = self.settings.mini_style;
                 if mini {
+                    self.last_main_phys_size = Some((w, h));
                     let (x, y, _, _) = crate::window_plan::place_mini_on_shrink_button(
                         (x, y),
+                        w,
                         style,
                         next.effective_scale(),
                         monitor,
                     );
                     self.mini_origin = Some((x, y));
                 } else if let Some(main) = window_win::orbsi_hwnd() {
+                    let main_size = self
+                        .last_main_phys_size
+                        .unwrap_or((next.target_phys_w as i32, next.target_phys_h as i32));
                     let (x, y) = crate::window_plan::place_main_on_expand_button(
                         (x, y),
+                        main_size,
                         style,
                         plan.effective_scale(),
                         next.effective_scale(),
@@ -2383,13 +2393,13 @@ impl OrbsiApp {
                 self.save_settings_quiet();
             }
             Message::CycleUiScale => {
-                let next = match self.settings.ui_scale_percent {
-                    None => Some(90),
-                    Some(90) => Some(100),
-                    Some(100) => Some(125),
-                    _ => None,
-                };
-                self.settings.ui_scale_percent = next;
+                let presets = crate::window_plan::SCALE_PRESETS;
+                let idx = presets
+                    .iter()
+                    .position(|(v, _)| *v == self.settings.ui_scale_percent)
+                    .map(|i| (i + 1) % presets.len())
+                    .unwrap_or(0);
+                self.settings.ui_scale_percent = presets[idx].0;
                 self.save_settings_quiet();
                 self.update(Message::Refit)
             }

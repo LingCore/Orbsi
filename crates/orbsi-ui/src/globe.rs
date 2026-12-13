@@ -307,7 +307,7 @@ const MAP_TOP: f32 = 9.;
 
 fn map_spacing(width: f32, height: f32) -> (f32, f32) {
     (
-        (width - MAP_LEFT - 114.).max(130.) / 55.,
+        (width - MAP_LEFT - 102.).max(130.) / 55.,
         (height - 2. * MAP_TOP).max(66.) / 19.,
     )
 }
@@ -1732,10 +1732,10 @@ impl ModeSliderCanvas {
                 );
             }
 
-            // Sliding active pill (3 slots x 42px width + 2px spacing inside 2px track padding)
+            // Sliding active pill (3 equal slots + 2px gaps inside 2px track padding)
             let pad = 2.0_f32;
-            let slot_w = 42.0_f32;
             let gap = 2.0_f32;
+            let slot_w = ((w - pad * 2.0 - gap * 2.0) / 3.0).max(1.0);
             let pos = self.pill_pos.clamp(0.0, 2.0);
             let pill_x = pad + pos * (slot_w + gap);
             let pill_h = (h - pad * 2.0).max(0.0);

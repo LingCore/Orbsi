@@ -6,7 +6,13 @@ use nsh_core::{
     prelude::*,
 };
 
-pub const UI_FONT: &str = if cfg!(windows) { "Microsoft YaHei UI" } else if cfg!(target_os = "android") { "sans-serif" } else { "PingFang SC" };
+pub const UI_FONT: &str = if cfg!(windows) {
+    "Microsoft YaHei UI"
+} else if cfg!(target_os = "android") {
+    "sans-serif"
+} else {
+    "PingFang SC"
+};
 
 #[derive(Clone, Copy)]
 pub struct Style {
@@ -17,11 +23,25 @@ impl Style {
     pub fn p(self, v: f32) -> Points {
         px(v * self.scale)
     }
+    /// Crisp 1-DIP hairline for borders and dividers so sub-100% scales never turn muddy
+    /// and >100% scales never grow chunky frames.
+    pub fn hairline(self) -> Points {
+        px(1.)
+    }
     pub fn row(self, gap: f32) -> View {
         view().flex_row().items_center().gap(self.p(gap))
     }
     pub fn text(self, value: impl Into<String>, size: f32, col: Rgba, bold: bool) -> Text {
-        text(value.into())
+        self.dyn_text(value.into(), size, col, bold)
+    }
+    pub fn dyn_text(
+        self,
+        value: impl IntoReactive<SharedString>,
+        size: f32,
+        col: Rgba,
+        bold: bool,
+    ) -> Text {
+        let t = text(value)
             .font_family(UI_FONT)
             .font_weight(if bold {
                 FontWeight::BOLD
@@ -29,8 +49,14 @@ impl Style {
                 FontWeight::NORMAL
             })
             .text_size(self.p(size))
-            .line_height(self.p(size * 1.3))
-            .text_color(col)
+            .line_height(self.p(size * 1.35))
+            .text_color(col);
+        // Desktop owns unified UI scaling through `Style.scale`; disable NSH's automatic
+        // Windows TextScaleFactor text-only multiplier so text never double-scales or
+        // overflows fixed-height controls. Android retains system font scaling.
+        #[cfg(not(target_os = "android"))]
+        let t = t.allow_font_scaling(false);
+        t
     }
     pub fn image(self, icon: PhosphorIcon, size: f32, col: Rgba) -> Svg {
         svg(icon.image_source())
@@ -42,14 +68,14 @@ impl Style {
     pub fn line(self) -> View {
         view()
             .w_full()
-            .h(self.p(1.))
+            .h(self.hairline())
             .flex_none()
             .bg(self.pal.border)
     }
     pub fn card(self) -> View {
         view()
             .bg(self.pal.surface_card)
-            .border(self.p(1.))
+            .border(self.hairline())
             .border_color(self.pal.border)
             .rounded(self.p(8.))
     }
@@ -70,18 +96,23 @@ impl Style {
         label: &'static str,
         callback: impl Fn() + 'static,
     ) -> AnyElement {
-        let side = if cfg!(target_os = "android") { px(44.) } else { self.p(32.) };
+        let side = if cfg!(target_os = "android") {
+            px(44.)
+        } else {
+            self.p(28.)
+        };
         let b = button()
             .w(side)
             .h(side)
-            .rounded(self.p(5.))
+            .rounded(self.p(6.))
             .items_center()
             .justify_center()
             .accessibility_label(label)
             .tooltip(
-                self.text(label, 12., self.pal.text_primary, false)
+                self.text(label, 11.5, self.pal.text_primary, false)
                     .bg(self.pal.surface_card)
-                    .px(self.p(5.)),
+                    .px(self.p(6.))
+                    .py(self.p(2.)),
             )
             .hover(move |v| v.bg(self.pal.surface_hover))
             .on_press(callback)
@@ -115,9 +146,9 @@ impl Style {
             .flex_row()
             .items_center()
             .justify_center()
-            .gap(self.p(4.))
-            .rounded(self.p(5.))
-            .border(self.p(1.))
+            .gap(self.p(5.))
+            .rounded(self.p(6.))
+            .border(self.hairline())
             .border_color(if primary {
                 self.pal.accent
             } else {
@@ -149,23 +180,32 @@ impl Style {
     ) -> AnyElement {
         let ui = Ui::get();
         let sender = ui.clone();
-        let mut f = input()
+        let f = input()
             .label(label)
             .placeholder(label)
             .value(move || value.get())
             .on_change(move |v: &str| sender.send(change(v.into())))
-            .font_family(UI_FONT)
-            .text_size(self.p(12.))
+            .font_family(UI_FONT);
+        // `Input` in nsh-core 0.8.1 always multiplies its font size by `font_scale()`;
+        // cancel that on desktop so Windows TextScaleFactor never blows out single-line inputs.
+        #[cfg(not(target_os = "android"))]
+        let f = f.text_size(move || {
+            let sys = nsh_core::prelude::font_scale().max(1.0);
+            px(12. * self.scale / sys)
+        });
+        #[cfg(target_os = "android")]
+        let f = f.text_size(self.p(12.));
+        let mut f = f
             .text_color(self.pal.text_primary)
             .placeholder_color(Hsla::from(self.pal.text_muted))
             .flex_1()
             .min_w(px(0.))
-            .h(self.p(if submit.is_some() { 30. } else { 23. }))
-            .px(self.p(8.))
+            .h(self.p(if submit.is_some() { 30. } else { 26. }))
+            .px(self.p(9.))
             .bg(self.pal.input_bg)
-            .border(self.p(1.))
+            .border(self.hairline())
             .border_color(self.pal.border)
-            .rounded(self.p(5.));
+            .rounded(self.p(6.));
         if let Some(msg) = submit {
             let send = ui.action(msg);
             f = f

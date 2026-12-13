@@ -29,8 +29,8 @@ pub fn delay_color(ms: Option<u32>, p: OrbsiPalette) -> Rgba {
 }
 fn heading(s: Style, icon: I, label: &str) -> View {
     s.row(6.)
-        .child(s.image(icon, 16., s.pal.accent))
-        .child(s.text(label, 14., s.pal.text_primary, true))
+        .child(s.image(icon, 15., s.pal.accent))
+        .child(s.text(label, 13., s.pal.text_primary, true))
 }
 fn header(s: Style, title: &str) -> View {
     sub_header(s, title, "返回节点", ActivePane::Nodes)
@@ -40,23 +40,23 @@ fn sub_header(s: Style, title: &str, back_label: &str, back_pane: ActivePane) ->
     let p = s.pal;
     view()
         .relative()
-        .h(s.p(36.))
+        .h(s.p(34.))
         .flex_none()
         .items_center()
         .justify_center()
-        .border_b(s.p(1.))
+        .border_b(s.hairline())
         .border_b_color(p.border_subtle)
-        .child(s.text(title, 14., p.text_primary, true))
+        .child(s.text(title, 13.5, p.text_primary, true))
         .child(
             view()
                 .absolute()
-                .left(s.p(8.))
+                .left(s.p(10.))
                 .h_full()
                 .justify_center()
                 .child(
                     button()
                         .accessibility_label(back_label.to_owned())
-                        .h(s.p(26.))
+                        .h(s.p(24.))
                         .px(s.p(6.))
                         .rounded(s.p(5.))
                         .items_center()
@@ -64,8 +64,8 @@ fn sub_header(s: Style, title: &str, back_label: &str, back_pane: ActivePane) ->
                         .gap(s.p(4.))
                         .hover(move |v| v.bg(p.surface_hover))
                         .on_press(Ui::get().action(Message::Navigate(back_pane)))
-                        .child(s.image(I::ArrowLeftDuotone, 14., p.accent))
-                        .child(s.text(back_label, 12., p.accent, true)),
+                        .child(s.image(I::ArrowLeftDuotone, 13., p.accent))
+                        .child(s.text(back_label, 11.5, p.accent, true)),
                 ),
         )
 }
@@ -136,10 +136,10 @@ fn chip(
     button()
         .accessibility_label(label.to_owned())
         .disabled(!enabled)
-        .h(s.p(24.))
-        .px(s.p(7.))
-        .rounded(s.p(5.))
-        .border(s.p(1.))
+        .h(s.p(23.))
+        .px(s.p(8.))
+        .rounded(s.p(6.))
+        .border(s.hairline())
         .border_color(if active { p.accent } else { p.border })
         .bg(if active {
             p.row_selected_bg
@@ -151,12 +151,11 @@ fn chip(
         .gap(s.p(4.))
         .items_center()
         .justify_center()
-        .accessibility_label(label.to_owned())
         .on_press(Ui::get().action(msg))
         .child(icon.map(|i| {
             s.image(
                 i,
-                12.,
+                11.5,
                 if matches!(i, I::LightningFill) && enabled {
                     p.warning
                 } else if matches!(i, I::TrashDuotone) {
@@ -168,7 +167,7 @@ fn chip(
         }))
         .child(s.text(
             label,
-            12.,
+            11.5,
             ink,
             active || label == "测速" || label == "取消",
         ))
@@ -186,7 +185,7 @@ pub fn nodes(s: Style) -> AnyElement {
             .count();
         (
             a.active_profile()
-                .map(|p| truncate_visual(&p.name, 14))
+                .map(|p| truncate_visual(&p.name, 20))
                 .unwrap_or_else(|| "未导入配置".into()),
             a.nodes.len(),
             a.delay_progress(),
@@ -222,24 +221,24 @@ pub fn nodes(s: Style) -> AnyElement {
     });
     let mode_row = s
         .row(0.)
-        .h(s.p(40.))
-        .px(s.p(12.))
+        .h(s.p(36.))
+        .px(s.p(14.))
         .flex_none()
         .bg(p.mode_bar_bg)
-        .border_b(s.p(1.))
+        .border_b(s.hairline())
         .border_b_color(p.border)
         .child(
             view()
                 .relative()
-                .w(s.p(134.))
-                .h(s.p(28.))
+                .w(s.p(140.))
+                .h(s.p(26.))
                 .child(
                     canvas(move || {
                         ModeSliderCanvas {
                             palette: p,
                             pill_pos: pill.get(),
                         }
-                        .paint(134., 28., s.scale)
+                        .paint(140., 26., s.scale)
                     })
                     .w_full()
                     .h_full(),
@@ -252,14 +251,14 @@ pub fn nodes(s: Style) -> AnyElement {
                         .child(modes.map(|m| {
                             let active = move || mode.get() == m;
                             button()
-                                .w(s.p(42.))
+                                .w(s.p(44.))
                                 .h_full()
                                 .selected(active)
                                 .items_center()
                                 .justify_center()
                                 .accessibility_label(m.label_zh())
                                 .on_press(Ui::get().action(Message::SelectMode(m)))
-                                .child(s.text(m.label_zh(), 12., p.text_secondary, false)
+                                .child(s.text(m.label_zh(), 11.5, p.text_secondary, false)
                                     .style_when(active, move |v| {
                                         v.text_color(p.seg_active_text).font_weight(FontWeight::BOLD)
                                     }))
@@ -267,12 +266,12 @@ pub fn nodes(s: Style) -> AnyElement {
                 ),
         )
         .child(spacer())
-        .child(
-            text(move || mode.get().hint_zh())
-                .font_family(crate::controls::UI_FONT)
-                .text_size(s.p(12.))
-                .text_color(p.text_muted),
-        );
+        .child(s.dyn_text(
+            move || mode.get().hint_zh().to_string(),
+            11.5,
+            p.text_muted,
+            false,
+        ));
     let sub = dynamic(move || {
         let (name, n, progress, loading, delays, sort, fav_count, fav_only) = subhead.get();
         let busy = progress.is_some();
@@ -281,11 +280,11 @@ pub fn nodes(s: Style) -> AnyElement {
             None if loading => "正在加载订阅…".into(),
             None => format!("{name} ({n})"),
         };
-        s.row(5.)
+        s.row(6.)
             .h(s.p(32.))
-            .px(s.p(12.))
+            .px(s.p(14.))
             .flex_none()
-            .border_b(s.p(1.))
+            .border_b(s.hairline())
             .border_b_color(p.border_subtle)
             .child(
                 s.text(title, 12., p.text_secondary, true)
@@ -440,9 +439,9 @@ fn ai_outlet_bar(s: Style) -> AnyElement {
                 .number_of_lines(1),
             );
         let top = s
-            .row(5.)
-            .px(s.p(12.))
-            .py(s.p(5.))
+            .row(6.)
+            .px(s.p(14.))
+            .py(s.p(4.))
             .child(summary_btn)
             .child(active_ai.then(|| {
                 chip(
@@ -470,7 +469,7 @@ fn ai_outlet_bar(s: Style) -> AnyElement {
             ));
         let mut wrap = view()
             .flex_none()
-            .border_b(s.p(1.))
+            .border_b(s.hairline())
             .border_b_color(p.border_subtle)
             .bg(if active_ai || open {
                 p.surface_card
@@ -614,8 +613,9 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
     let ui = Ui::get();
     let p = s.pal;
     // Fractional desktop row heights accumulate rounding error over thousands of rows.
+    // Desktop uses a sleek 38pt row height (showing ~7 nodes at once); Android keeps 44pt touch rows.
     #[cfg(not(target_os = "android"))]
-    let row_height = px(s.p(44.).0.round());
+    let row_height = px(s.p(38.).0.round());
     #[cfg(target_os = "android")]
     let row_height = s.p(44.);
     let query = ui.observe(|a| a.node_query.clone());
@@ -712,18 +712,18 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                         .bg(bg)
                         .items_center()
                         .justify_center()
-                        .child(s.text(geo, 11., fg, true));
+                        .child(s.text(geo, 10.5, fg, true));
                     let is_fav = favorites.with(|favs| favs.iter().any(|f| f == &name));
                     let fav_name = name.clone();
                     let content = s
-                        .row(6.)
+                        .row(7.)
                         .flex_1()
-                        .pl(s.p(9.))
+                        .pl(s.p(11.))
                         .pr(s.p(4.))
-                        .child(geo.mr(s.p(2.)))
+                        .child(geo.mr(s.p(1.)))
                         .child(
                             s.text(
-                                truncate_visual(&name, 26),
+                                truncate_visual(&name, 34),
                                 12.5,
                                 if active {
                                     p.text_primary
@@ -737,25 +737,27 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                         )
                         .child(
                             view()
-                                .px(s.p(5.))
-                                .py(s.p(1.))
+                                .px(s.p(6.))
+                                .py(s.p(1.5))
                                 .rounded(s.p(4.))
                                 .bg(p.pill_bg)
-                                .child(s.text(n.protocol, 10.5, p.text_muted, false)),
+                                .child(s.text(n.protocol, 10., p.text_muted, false)),
                         )
-                        .child(view().w(s.p(42.)).items_end().child(s.text(
+                        .child(view().w(s.p(46.)).items_end().child(s.text(
                             delay,
-                            12.,
+                            11.5,
                             delay_color(n.delay_ms, p),
                             n.delay_ms.is_some(),
                         )));
                     let select_btn = button()
                         .selected(active)
                         .accessibility_label(name.clone())
-                        .when(truncate_visual(&name, 26) != name, |v| {
+                        .when(truncate_visual(&name, 34) != name, |v| {
                             v.tooltip(
-                                s.text(name.clone(), 12., p.text_primary, false)
-                                    .bg(p.surface_card),
+                                s.text(name.clone(), 11.5, p.text_primary, false)
+                                    .bg(p.surface_card)
+                                    .px(s.p(6.))
+                                    .py(s.p(2.)),
                             )
                         })
                         .flex_1()
@@ -773,7 +775,7 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                     let fav_btn = button()
                         .w(s.p(28.))
                         .h_full()
-                        .mr(s.p(6.))
+                        .mr(s.p(8.))
                         .items_center()
                         .justify_center()
                         .accessibility_label(if is_fav { "取消收藏节点" } else { "收藏节点" })
@@ -790,7 +792,7 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                         ));
                     view()
                         .h(row_height)
-                        .border_b(s.p(1.))
+                        .border_b(s.hairline())
                         .border_b_color(p.border_subtle)
                         .flex_row()
                         .items_center()
@@ -843,10 +845,10 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
         .child(when(
             move || count.get() > 8,
             move || {
-                s.row(6.)
-                    .px(s.p(12.))
-                    .py(s.p(4.))
-                    .child(s.image(I::MagnifyingGlassDuotone, 14., p.text_muted))
+                s.row(7.)
+                    .px(s.p(14.))
+                    .py(s.p(5.))
+                    .child(s.image(I::MagnifyingGlassDuotone, 13.5, p.text_muted))
                     .child(s.field(
                         "筛选节点（名称 / 地区 / 协议）…",
                         query,
@@ -984,12 +986,12 @@ pub fn subscriptions(s: Style) -> AnyElement {
         ));
     let url = s
         .card()
-        .px(s.p(9.))
-        .py(s.p(7.))
-        .gap(s.p(6.))
+        .px(s.p(12.))
+        .py(s.p(9.))
+        .gap(s.p(7.))
         .child(heading(s, I::LinkSimpleDuotone, "订阅链接 / 节点 URI"))
         .child(
-            s.row(6.)
+            s.row(7.)
                 .child(s.field(
                     "粘贴订阅链接或节点 URI…",
                     draft,
@@ -1011,30 +1013,30 @@ pub fn subscriptions(s: Style) -> AnyElement {
         .child(ua_section);
     let local = s
         .card()
-        .px(s.p(9.))
-        .py(s.p(7.))
+        .px(s.p(12.))
+        .py(s.p(9.))
         .flex_row()
         .items_center()
-        .gap(s.p(6.))
+        .gap(s.p(8.))
         .child(
             view()
                 .flex_1()
-                .gap(s.p(2.))
+                .gap(s.p(3.))
                 .child(heading(s, I::FolderOpenDuotone, "导入本地 YAML 配置文件"))
                 .child(s.text(
                     "支持 Clash / Mihomo .yaml 与 .yml 文件",
-                    12.,
+                    11.5,
                     p.text_muted,
                     false,
                 )),
         )
         .child(dynamic(move || {
             s.action(
-                "选择文件…",
+                "选择文件",
                 None,
                 Message::PickLocalYaml,
                 28.,
-                10.,
+                12.,
                 false,
                 !busy.get(),
             )
@@ -1071,40 +1073,66 @@ pub fn subscriptions(s: Style) -> AnyElement {
                 ),
                 ProfileSource::LocalFile { .. } => ("本地", None, None, None),
             };
-            let name = truncate_visual(&prof.name, if refresh.is_some() { 14 } else { 18 });
-            let role_prefix = match (selected, is_ai) {
-                (true, true) => "日常 + AI · ",
-                (true, false) => "日常主用 · ",
-                (false, true) => "AI 专线 · ",
-                (false, false) => "",
+            let name = truncate_visual(&prof.name, 28);
+            let role_badge = match (selected, is_ai) {
+                (true, true) => Some(("日常 + AI", p.accent, p.accent_soft)),
+                (true, false) => Some(("日常主用", p.accent, p.accent_soft)),
+                (false, true) => Some(("AI 专线", p.geo_active_text, p.geo_active_bg)),
+                (false, false) => None,
             };
             let auto_label = match prof.auto_update_hours {
                 Some(0) => " · 自动更新关".to_string(),
                 Some(h) => format!(" · 每 {h}h 更新"),
                 None => String::new(),
             };
-            let meta_line = format!("{role_prefix}{kind} · {} 个节点{auto_label}", prof.node_count);
+            let meta_line = format!("{kind} · {} 个节点{auto_label}", prof.node_count);
             let prof_id_for_ai = prof.id.clone();
             let activate = button()
-                .flex_1()
+                .w_full()
                 .py(s.p(2.))
-                .px(s.p(4.))
+                .px(s.p(2.))
                 .items_start()
-                .gap(s.p(1.))
+                .gap(s.p(3.))
                 .accessibility_label(prof.name)
                 .on_press(Ui::get().action(Message::ActivateProfile(prof.id.clone())))
-                .child(s.text(name, 14., p.text_primary, true).number_of_lines(1))
                 .child(
-                    s.text(
-                        meta_line,
-                        12.,
-                        if is_ai && !selected { p.accent } else { p.text_muted },
-                        false,
-                    )
-                    .number_of_lines(1),
+                    s.row(6.)
+                        .w_full()
+                        .child(
+                            s.text(name, 13., p.text_primary, true)
+                                .flex_1()
+                                .number_of_lines(1),
+                        )
+                        .child(role_badge.map(|(label, fg, bg)| {
+                            view()
+                                .px(s.p(6.))
+                                .py(s.p(1.5))
+                                .rounded(s.p(4.))
+                                .bg(bg)
+                                .flex_none()
+                                .child(s.text(label, 10., fg, true))
+                        })),
+                )
+                .child(
+                    s.text(meta_line, 11.5, p.text_muted, false)
+                        .number_of_lines(1),
                 );
-            let actions = s.row(4.)
-                .child(activate)
+            let action_bar = s
+                .row(5.)
+                .w_full()
+                .child(chip(
+                    s,
+                    if is_ai { "取消 AI 专线" } else { "设为 AI 专线" },
+                    None,
+                    if is_ai {
+                        Message::SetAiProfile(None)
+                    } else {
+                        Message::SetAiProfile(Some(prof_id_for_ai))
+                    },
+                    is_ai,
+                    !busy.get(),
+                ))
+                .child(spacer())
                 .child(refresh)
                 .child(chip(
                     s,
@@ -1122,30 +1150,14 @@ pub fn subscriptions(s: Style) -> AnyElement {
                     false,
                     true,
                 ));
-            let role_bar = s
-                .row(5.)
-                .flex_wrap()
-                .px(s.p(4.))
-                .child(chip(
-                    s,
-                    if is_ai { "AI 专线 ✓（点击取消）" } else { "设为 AI 专线" },
-                    None,
-                    if is_ai {
-                        Message::SetAiProfile(None)
-                    } else {
-                        Message::SetAiProfile(Some(prof_id_for_ai))
-                    },
-                    is_ai,
-                    !busy.get(),
-                ));
             let mut card = s.card()
-                .px(s.p(9.))
-                .py(s.p(6.))
-                .gap(s.p(5.))
+                .px(s.p(12.))
+                .py(s.p(9.))
+                .gap(s.p(7.))
                 .bg(if selected { p.row_selected_bg } else { p.surface_card })
                 .border_color(if selected || is_editing || is_ai { p.accent } else { p.border })
-                .child(actions)
-                .child(role_bar);
+                .child(activate)
+                .child(action_bar);
             if is_editing {
                 let mut editor = view()
                     .pt(s.p(5.))
@@ -1281,9 +1293,9 @@ pub fn subscriptions(s: Style) -> AnyElement {
         .child(
             scroll().flex_1().child(
                 view()
-                    .px(s.p(12.))
-                    .py(s.p(8.))
-                    .gap(s.p(8.))
+                    .px(s.p(14.))
+                    .py(s.p(10.))
+                    .gap(s.p(10.))
                     .child(banner(s, false))
                     .child(url)
                     .child(local)
@@ -1333,29 +1345,29 @@ fn toggle(
         })
         .flex_row()
         .items_center()
-        .gap(s.p(10.))
-        .px(s.p(9.))
-        .py(s.p(4.))
+        .gap(s.p(12.))
+        .px(s.p(12.))
+        .py(s.p(8.))
         .on_press(Ui::get().action(msg))
         .hover(move |v| v.bg(p.surface_hover))
         .child(
             view()
                 .flex_1()
-                .gap(s.p(1.))
+                .gap(s.p(3.))
                 .child(dynamic(move || {
                     s.row(6.)
                         .child(s.image(
                             if state.get() { icons.1 } else { icons.0 },
-                            16.,
+                            15.,
                             if state.get() {
                                 p.accent
                             } else {
                                 p.text_secondary
                             },
                         ))
-                        .child(s.text(title, 14., p.text_primary, true))
+                        .child(s.text(title, 13., p.text_primary, true))
                 }))
-                .child(s.text(subtitle, 12., p.text_muted, false)),
+                .child(s.text(subtitle, 11.5, p.text_muted, false)),
         )
         .child(
             canvas(move || {
@@ -1375,9 +1387,9 @@ fn toggle(
 fn setting_title(s: Style, icon: I, title: &str, sub: &str) -> View {
     view()
         .flex_1()
-        .gap(s.p(1.))
+        .gap(s.p(3.))
         .child(heading(s, icon, title))
-        .child(s.text(sub, 12., s.pal.text_muted, false))
+        .child(s.text(sub, 11.5, s.pal.text_muted, false))
 }
 pub fn settings(s: Style) -> AnyElement {
     let p = s.pal;
@@ -1389,10 +1401,14 @@ pub fn settings(s: Style) -> AnyElement {
     let pref = ui.observe(|a| a.settings.ui_scale_percent);
     #[cfg(not(target_os = "android"))]
     let scale = ui.observe(|a| {
-        let plan = a.display_plan;
-        if cfg!(target_os = "macos") {
-            format!("{}×{} 像素 · 界面缩放 {:.0}%", plan.monitor.phys_w, plan.monitor.phys_h, plan.app_scale_factor * 100.)
-        } else { plan.summary_zh() }
+        #[cfg(target_os = "macos")]
+        {
+            a.display_plan.summary_macos_zh()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            a.display_plan.summary_zh()
+        }
     });
     #[cfg(any(windows, target_os = "macos"))]
     let helper = ui.observe(|a| (a.helper_state.clone(), a.helper_busy));
@@ -1404,14 +1420,15 @@ pub fn settings(s: Style) -> AnyElement {
             let action = |name: &str, icon: Option<I>, msg: Message| {
                 button()
                     .h(s.p(24.))
-                    .px(s.p(4.))
+                    .px(s.p(7.))
                     .flex_row()
                     .items_center()
-                    .gap(s.p(3.))
+                    .gap(s.p(4.))
                     .rounded(s.p(5.))
-                    .border(s.p(1.))
+                    .border(s.hairline())
                     .border_color(p.border)
-                    .bg(p.surface_card)
+                    .bg(p.input_bg)
+                    .hover(move |v| v.bg(p.surface_hover))
                     .accessibility_label(name.to_owned())
                     .on_press(Ui::get().action(msg))
                     .child(icon.map(|i| s.image(i, 12., p.text_secondary)))
@@ -1421,11 +1438,11 @@ pub fn settings(s: Style) -> AnyElement {
                     )
             };
             s.card()
-                .px(s.p(9.))
-                .py(s.p(5.))
+                .px(s.p(12.))
+                .py(s.p(7.))
                 .flex_row()
                 .items_center()
-                .gap(s.p(5.))
+                .gap(s.p(6.))
                 .child(
                     s.text(if cfg!(target_os = "android") { "自定义 YAML 分流规则" } else { "支持外部编辑 global-rules.yaml" }, 11.5, p.text_muted, false)
                         .flex_1()
@@ -1447,8 +1464,8 @@ pub fn settings(s: Style) -> AnyElement {
         };
         button()
             .h(s.p(24.))
-            .px(s.p(6.))
-            .rounded(s.p(4.))
+            .px(s.p(8.))
+            .rounded(s.p(5.))
             .flex_row()
             .gap(s.p(4.))
             .items_center()
@@ -1458,15 +1475,15 @@ pub fn settings(s: Style) -> AnyElement {
             .accessibility_label(label.to_owned())
             .on_press(Ui::get().action(msg))
             .child(icon.map(|i| s.image(i, 12., ink)))
-            .child(s.text(label, 12., ink, active))
+            .child(s.text(label, 11.5, ink, active))
     };
     let theme = s
         .card()
-        .px(s.p(9.))
-        .py(s.p(4.))
+        .px(s.p(12.))
+        .py(s.p(8.))
         .flex_row()
         .items_center()
-        .gap(s.p(6.))
+        .gap(s.p(8.))
         .child(setting_title(
             s,
             if p.is_dark {
@@ -1506,9 +1523,9 @@ pub fn settings(s: Style) -> AnyElement {
     #[cfg(not(target_os = "android"))]
     let zoom = s
         .card()
-        .px(s.p(9.))
-        .py(s.p(4.))
-        .gap(s.p(2.))
+        .px(s.p(12.))
+        .py(s.p(8.))
+        .gap(s.p(6.))
         .child(
             s.row(6.)
                 .child(heading(s, I::SlidersHorizontalDuotone, "界面缩放"))
@@ -1519,24 +1536,14 @@ pub fn settings(s: Style) -> AnyElement {
                         .rounded(s.p(6.))
                         .bg(p.seg_track)
                         .child(dynamic(move || {
-                            [
-                                (None, "自动"),
-                                (Some(90), "90%"),
-                                (Some(100), "100%"),
-                                (Some(125), "125%"),
-                            ]
-                            .into_iter()
-                            .map(|(v, l)| segment(l, None, Message::SetScale(v), v == pref.get()))
-                            .collect::<Vec<_>>()
+                            crate::window_plan::SCALE_PRESETS
+                                .into_iter()
+                                .map(|(v, l)| segment(l, None, Message::SetScale(v), v == pref.get()))
+                                .collect::<Vec<_>>()
                         })),
                 ),
         )
-        .child(
-            text(move || scale.get())
-                .font_family(crate::controls::UI_FONT)
-                .text_size(s.p(12.))
-                .text_color(p.text_muted),
-        );
+        .child(s.dyn_text(move || scale.get(), 11., p.text_muted, false));
     #[cfg(any(windows, target_os = "macos"))]
     let service = dynamic(move || {
         let (state, busy) = helper.get();
@@ -1554,17 +1561,17 @@ pub fn settings(s: Style) -> AnyElement {
             "纯 TUN 虚拟网卡 · 永不写系统代理"
         };
         s.card()
-            .py(s.p(6.))
-            .px(s.p(10.))
-            .gap(s.p(4.))
+            .py(s.p(9.))
+            .px(s.p(12.))
+            .gap(s.p(6.))
             .child(
-                s.row(5.)
-                    .child(s.image(I::PlugsConnectedDuotone, 16., p.accent))
-                    .child(s.text("TUN 权限服务", 14., p.text_primary, true))
+                s.row(6.)
+                    .child(s.image(I::PlugsConnectedDuotone, 15., p.accent))
+                    .child(s.text("TUN 权限服务", 13., p.text_primary, true))
                     .child(spacer())
-                    .child(s.text(status, 12., p.text_secondary, true)),
+                    .child(s.text(status, 11.5, p.text_secondary, true)),
             )
-            .child(s.text(subtitle, 12., p.text_muted, false))
+            .child(s.text(subtitle, 11.5, p.text_muted, false))
             .child(
                 s.row(6.)
                     .child(chip(
@@ -1591,9 +1598,9 @@ pub fn settings(s: Style) -> AnyElement {
     });
     let ua_card = s
         .card()
-        .px(s.p(9.))
-        .py(s.p(6.))
-        .gap(s.p(6.))
+        .px(s.p(12.))
+        .py(s.p(9.))
+        .gap(s.p(7.))
         .child(setting_title(
             s,
             I::LinkSimpleDuotone,
@@ -1601,9 +1608,9 @@ pub fn settings(s: Style) -> AnyElement {
             "拉取订阅与节点集时默认携带 · 留空使用内置默认",
         ))
         .child(
-            s.row(6.)
+            s.row(7.)
                 .child(s.field(
-                    "默认：clash-verge / mihomo（可手填或点下方预设）",
+                    "默认：clash-verge / mihomo（可手填或点预设）",
                     default_ua_draft,
                     Message::DefaultUaChanged,
                     Some(Message::SaveDefaultUa),
@@ -1648,22 +1655,22 @@ pub fn settings(s: Style) -> AnyElement {
     #[cfg(target_os = "android")]
     let app_proxy_card = s
         .card()
-        .px(s.p(9.))
-        .py(s.p(6.))
+        .px(s.p(12.))
+        .py(s.p(8.))
         .flex_row()
         .items_center()
-        .gap(s.p(6.))
+        .gap(s.p(8.))
         .child(
             view()
                 .flex_1()
-                .gap(s.p(2.))
+                .gap(s.p(3.))
                 .child(heading(s, I::FoldersDuotone, "分应用代理"))
-                .child(
-                    text(move || app_proxy_summary.get())
-                        .font_family(crate::controls::UI_FONT)
-                        .text_size(s.p(12.))
-                        .text_color(p.text_muted),
-                ),
+                .child(s.dyn_text(
+                    move || app_proxy_summary.get(),
+                    11.5,
+                    p.text_muted,
+                    false,
+                )),
         )
         .child(chip(
             s,
@@ -1675,9 +1682,9 @@ pub fn settings(s: Style) -> AnyElement {
         ));
     let diag_card = s
         .card()
-        .px(s.p(9.))
-        .py(s.p(6.))
-        .gap(s.p(5.))
+        .px(s.p(12.))
+        .py(s.p(9.))
+        .gap(s.p(6.))
         .child(setting_title(
             s,
             I::MagnifyingGlassDuotone,
@@ -1704,10 +1711,10 @@ pub fn settings(s: Style) -> AnyElement {
                 )),
         );
     let body = view()
-        .px(s.p(12.))
-        .pt(s.p(8.))
-        .pb(s.p(12.))
-        .gap(s.p(6.))
+        .px(s.p(14.))
+        .pt(s.p(10.))
+        .pb(s.p(14.))
+        .gap(s.p(8.))
         .child(banner(s, false))
         .child(toggle(
             s,
@@ -1809,9 +1816,9 @@ pub fn about(s: Style) -> AnyElement {
                 .h(s.p(34.)),
             );
         s.card()
-            .px(s.p(11.))
-            .py(s.p(10.))
-            .gap(s.p(9.))
+            .px(s.p(12.))
+            .py(s.p(11.))
+            .gap(s.p(10.))
             .child(
                 s.row(10.).child(tile).child(
                     view()
@@ -1819,20 +1826,20 @@ pub fn about(s: Style) -> AnyElement {
                         .gap(s.p(3.))
                         .child(
                             s.row(6.)
-                                .child(s.text("Orbsi", 15., p.text_primary, true))
+                                .child(s.text("Orbsi", 14.5, p.text_primary, true))
                                 .child(spacer())
                                 .child(s.text(
                                     format!("v{APP_VERSION} · {kind}"),
-                                    12.,
+                                    11.5,
                                     p.text_muted,
                                     false,
                                 )),
                         )
                         .child(
                             s.row(6.)
-                                .child(s.text("维护者：LingCore", 12., p.text_secondary, false))
+                                .child(s.text("维护者：LingCore", 11.5, p.text_secondary, false))
                                 .child(spacer())
-                                .child(s.text(core, 11.5, p.text_muted, false)),
+                                .child(s.text(core, 11., p.text_muted, false)),
                         ),
                 ),
             )
@@ -2001,9 +2008,9 @@ pub fn about(s: Style) -> AnyElement {
         s.card()
             .flex_row()
             .items_center()
-            .px(s.p(9.))
-            .py(s.p(6.))
-            .gap(s.p(9.))
+            .px(s.p(12.))
+            .py(s.p(8.))
+            .gap(s.p(10.))
             .child(
                 view()
                     .w(s.p(30.))
@@ -2012,15 +2019,15 @@ pub fn about(s: Style) -> AnyElement {
                     .bg(if first { p.accent_soft } else { p.pill_bg })
                     .items_center()
                     .justify_center()
-                    .child(s.image(icon, 16., ink)),
+                    .child(s.image(icon, 15.5, ink)),
             )
             .child(
                 view()
                     .flex_1()
-                    .gap(s.p(2.))
+                    .gap(s.p(3.))
                     .child(
                         s.row(6.)
-                            .child(s.text(title, 13., p.text_primary, true))
+                            .child(s.text(title, 12.5, p.text_primary, true))
                             .child(
                                 view()
                                     .px(s.p(6.))
@@ -2029,19 +2036,19 @@ pub fn about(s: Style) -> AnyElement {
                                     .bg(if first { p.accent_soft } else { p.pill_bg })
                                     .child(s.text(
                                         tag,
-                                        10.5,
+                                        10.,
                                         if first { p.accent } else { p.pill_text },
                                         false,
                                     )),
                             ),
                     )
-                    .child(s.text(desc, 12., p.text_muted, false)),
+                    .child(s.text(desc, 11.5, p.text_muted, false)),
             )
     };
     let body = view()
-        .px(s.p(12.))
-        .py(s.p(8.))
-        .gap(s.p(6.))
+        .px(s.p(14.))
+        .py(s.p(10.))
+        .gap(s.p(8.))
         .child(author)
         .child(cfg!(target_os = "android").then(|| s.action(
             "使用引导", None, Message::OpenTutorial, 48., 12., false, true,
@@ -2167,11 +2174,11 @@ pub fn diagnostics(s: Style) -> AnyElement {
             ));
         }
         view()
-            .px(s.p(12.))
-            .pt(s.p(8.))
-            .pb(s.p(6.))
-            .gap(s.p(6.))
-            .border_b(s.p(1.))
+            .px(s.p(14.))
+            .pt(s.p(10.))
+            .pb(s.p(8.))
+            .gap(s.p(7.))
+            .border_b(s.hairline())
             .border_b_color(p.border_subtle)
             .child(banner(s, false))
             .child(
@@ -2218,7 +2225,7 @@ pub fn diagnostics(s: Style) -> AnyElement {
     });
 
     #[cfg(not(target_os = "android"))]
-    let row_height = px(s.p(52.).0.round());
+    let row_height = px(s.p(48.).0.round());
     #[cfg(target_os = "android")]
     let row_height = s.p(52.);
 
@@ -2245,21 +2252,21 @@ pub fn diagnostics(s: Style) -> AnyElement {
                     );
                     view()
                         .h(row_height)
-                        .px(s.p(12.))
+                        .px(s.p(14.))
                         .justify_center()
                         .gap(s.p(3.))
-                        .border_b(s.p(1.))
+                        .border_b(s.hairline())
                         .border_b_color(p.border_subtle)
                         .child(
                             s.row(5.)
                                 .child(
-                                    s.text(truncate_visual(&c.target, 30), 12.5, p.text_primary, true)
+                                    s.text(truncate_visual(&c.target, 38), 12., p.text_primary, true)
                                         .flex_1()
                                         .number_of_lines(1),
                                 )
                                 .child(
                                     view()
-                                        .px(s.p(4.))
+                                        .px(s.p(5.))
                                         .py(s.p(1.))
                                         .rounded(s.p(4.))
                                         .bg(p.pill_bg)
@@ -2271,13 +2278,13 @@ pub fn diagnostics(s: Style) -> AnyElement {
                                         .py(s.p(1.))
                                         .rounded(s.p(4.))
                                         .bg(badge_bg)
-                                        .child(s.text(outbound_label, 10.5, badge_fg, true)),
+                                        .child(s.text(outbound_label, 10., badge_fg, true)),
                                 ),
                         )
                         .child(
                             s.row(6.)
                                 .child(
-                                    s.text(truncate_visual(&c.rule, 28), 11., p.text_muted, false)
+                                    s.text(truncate_visual(&c.rule, 34), 11., p.text_muted, false)
                                         .flex_1()
                                         .number_of_lines(1),
                                 )

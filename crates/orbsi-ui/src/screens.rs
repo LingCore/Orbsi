@@ -141,8 +141,8 @@ fn bind(key: &str, msg: Message) {
     on_key(key, move |_| send());
 }
 
-pub(crate) const MAIN_TITLE_HEIGHT: f32 = if cfg!(target_os = "macos") { 40. } else { 48. };
-pub(crate) const MAIN_CONTENT_HEIGHT: f32 = crate::window_plan::DESIGN_HEIGHT - 48. + MAIN_TITLE_HEIGHT;
+pub(crate) const MAIN_TITLE_HEIGHT: f32 = 40.;
+pub(crate) const MAIN_CONTENT_HEIGHT: f32 = crate::window_plan::DESIGN_HEIGHT;
 
 fn block_controls(v: View, blocked: impl Fn() -> bool + Copy + 'static) -> View {
     v.accessibility_elements_hidden(blocked)
@@ -179,8 +179,7 @@ pub fn main_screen() -> AnyElement {
     });
     let import_entry = element_ref();
     let globe = element_ref();
-    let guided_entry =
-        computed(move || cfg!(target_os = "macos") && modal.get() == (false, false, Some(0)));
+    let guided_entry = computed(move || modal.get() == (false, false, Some(0)));
     let pane = ui.observe(|a| a.pane);
     let main_window = desktop::current_window();
     let large_list_visible = ui.observe(|a| a.nodes.len() > 8 && a.visible && !a.mini);
@@ -212,7 +211,7 @@ pub fn main_screen() -> AnyElement {
         });
         let bg = bg.child(titlebar(s, c, pane));
         let bg = bg
-            .child(hero(s, cfg!(target_os = "macos").then_some(globe), false))
+            .child(hero(s, Some(globe), false))
             .child(content_panes(s, pane, move || retain_panes.get()));
         let footer = block_controls(footer(s, c, pane, import_entry, guided_entry), move || {
             modal.get() != (false, false, None) && !guided_entry.get()
@@ -225,7 +224,7 @@ pub fn main_screen() -> AnyElement {
             .child(footer)
             .child((!cfg!(target_os = "macos")).then(|| {
                 layer()
-                    .border(s.p(1.))
+                    .border(s.hairline())
                     .border_color(s.pal.border)
                     .pointer_events(nsh_core::PointerEvents::None)
             }))
@@ -238,12 +237,11 @@ pub fn main_screen() -> AnyElement {
                 if first || preview {
                     Some(disclaimer(s, preview))
                 } else if let Some(step) = step {
-                    #[cfg(target_os = "macos")]
-                    let guide =
-                        anchored_tutorial(s, step, if step == 0 { import_entry } else { globe });
-                    #[cfg(not(target_os = "macos"))]
-                    let guide = tutorial(s, step);
-                    Some(guide)
+                    Some(anchored_tutorial(
+                        s,
+                        step,
+                        if step == 0 { import_entry } else { globe },
+                    ))
                 } else {
                     for (key, msg) in [
                         ("F1", Message::OpenTutorial),
@@ -285,8 +283,8 @@ fn settings_button(s: Style, c: Chrome, pane: Memo<ActivePane>) -> AnyElement {
     let icon = svg(move || {
         (if active.get() { I::GearSixFill } else { I::GearSixDuotone }).image_source()
     })
-    .w(s.p(18.))
-    .h(s.p(18.))
+    .w(s.p(16.))
+    .h(s.p(16.))
     .flex_none()
     .text_color(p.text_secondary)
     .style_when(move || active.get(), move |v| v.text_color(p.accent));
@@ -317,14 +315,14 @@ fn titlebar(s: Style, c: Chrome, pane: Memo<ActivePane>) -> impl IntoElement {
         s.row(4.)
             .flex_1()
             .h(s.p(MAIN_TITLE_HEIGHT))
-            .px(s.p(8.))
-            .child(s.text(crate::app::MAIN_WINDOW_TITLE, 13., s.pal.text_primary, true))
+            .px(s.p(10.))
+            .child(s.text(crate::app::MAIN_WINDOW_TITLE, 13.5, s.pal.text_primary, true))
             .child(spacer())
             .child(settings_button(s, c, pane))
             .child(s.icon_button(
                 I::PictureInPictureDuotone,
                 "悬浮网速条",
-                17.,
+                16.,
                 s.pal.text_secondary,
                 Ui::get().action(Message::ToggleMini),
             )),
@@ -341,12 +339,12 @@ fn titlebar(s: Style, c: Chrome, pane: Memo<ActivePane>) -> View {
     let tools = s
         .row(2.)
         .absolute()
-        .right(s.p(108.))
-        .top(s.p(6.5))
-        .h(s.p(34.))
+        .right(s.p(96.))
+        .top(s.p(5.))
+        .h(s.p(30.))
         .bg(p.titlebar_bg)
         .rounded(s.p(7.))
-        .border(s.p(1.))
+        .border(s.hairline())
         .border_color(move || {
             if c.tools.get() {
                 p.border
@@ -358,8 +356,8 @@ fn titlebar(s: Style, c: Chrome, pane: Memo<ActivePane>) -> View {
         .on_mouse_leave(move |_: &nsh_core::MouseEvent| c.tools_hover(false))
         .child(
             view()
-                .w(move || s.p((114. * c.tools_reveal.get()).round()))
-                .h(s.p(32.))
+                .w(move || s.p((110. * c.tools_reveal.get()).round()))
+                .h(s.p(28.))
                 .overflow_hidden()
                 .relative()
                 .child(when(
@@ -369,7 +367,7 @@ fn titlebar(s: Style, c: Chrome, pane: Memo<ActivePane>) -> View {
                             .absolute()
                             .right(px(0.))
                             .h_full()
-                            .w(s.p(114.))
+                            .w(s.p(110.))
                             .justify_center()
                             .child(
                                 s.row(2.).child(
@@ -382,14 +380,14 @@ fn titlebar(s: Style, c: Chrome, pane: Memo<ActivePane>) -> View {
                                     .map(|(name, msg)| {
                                         button()
                                             .w(s.p(34.))
-                                            .h(s.p(26.))
+                                            .h(s.p(24.))
                                             .items_center()
                                             .justify_center()
                                             .rounded(s.p(4.))
                                             .hover(move |v| v.bg(p.surface_hover))
                                             .accessibility_label(name)
                                             .on_press(Ui::get().action(msg))
-                                            .child(s.text(name, 12., p.text_secondary, true))
+                                            .child(s.text(name, 11.5, p.text_secondary, true))
                                     })
                                     .collect::<Vec<_>>(),
                                 ),
@@ -403,15 +401,15 @@ fn titlebar(s: Style, c: Chrome, pane: Memo<ActivePane>) -> View {
         .h(s.p(MAIN_TITLE_HEIGHT))
         .flex_none()
         .bg(p.titlebar_bg)
-        .border_b(s.p(1.))
+        .border_b(s.hairline())
         .border_b_color(p.border)
         .child(
             s.row(2.)
                 .h_full()
-                .pl(s.p(10.))
+                .pl(s.p(12.))
                 .pr(s.p(6.))
                 .child(
-                    s.row(8.)
+                    s.row(7.)
                         .flex_1()
                         .h_full()
                         .window_drag(true)
@@ -421,32 +419,32 @@ fn titlebar(s: Style, c: Chrome, pane: Memo<ActivePane>) -> View {
                                     is_dark: p.is_dark,
                                     connected: connected.get(),
                                 }
-                                .paint(32., 32., s.scale)
+                                .paint(24., 24., s.scale)
                             })
-                            .w(s.p(32.))
-                            .h(s.p(32.)),
+                            .w(s.p(24.))
+                            .h(s.p(24.)),
                         )
-                        .child(s.text("Orbsi", 18., p.text_primary, true)),
+                        .child(s.text("Orbsi", 14.5, p.text_primary, true)),
                 )
-                .child(view().w(s.p(34.)))
+                .child(view().w(s.p(30.)))
                 .child(s.icon_button(
                     I::PictureInPictureDuotone,
                     "悬浮网速条",
-                    18.,
+                    16.,
                     p.text_secondary,
                     ui.action(Message::ToggleMini),
                 ))
                 .child(s.icon_button(
                     I::MinusRegular,
                     "最小化",
-                    16.,
+                    14.,
                     p.text_secondary,
                     move || win.minimize(),
                 ))
                 .child(s.icon_button(
                     I::XRegular,
                     "关闭窗口",
-                    16.,
+                    14.,
                     p.text_secondary,
                     ui.action(Message::CloseWindow),
                 )),
@@ -556,21 +554,21 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
             hover_t: hover_t.get(),
             conn_morph_t: morph.get(),
         }
-        .paint(100., 100., s.scale)
+        .paint(88., 88., s.scale)
     })
-    .w(s.p(100.))
-    .h(s.p(100.));
+    .w(s.p(88.))
+    .h(s.p(88.));
     let in_disc = move |point: nsh_core::Point<Points>| {
-        let x = point.x.0 / s.scale - 50.;
-        let y = point.y.0 / s.scale - 50.;
-        x * x + y * y <= 46. * 46.
+        let x = point.x.0 / s.scale - 44.;
+        let y = point.y.0 / s.scale - 44.;
+        x * x + y * y <= 41. * 41.
     };
     let connect = ui.action(Message::ToggleConnect);
     let earth = view()
         .role(AccessibilityRole::Button)
         .label("开启或断开 TUN 连接")
-        .w(s.p(100.))
-        .h(s.p(100.))
+        .w(s.p(88.))
+        .h(s.p(88.))
         .flex_none()
         .on_mouse_enter(move |e: &nsh_core::MouseEvent| hover.set(in_disc(e.position)))
         .on_mouse_move(move |e: &nsh_core::MouseEvent| hover.set(in_disc(e.position)))
@@ -595,6 +593,7 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
         })
     });
     let connected = computed(move || live.get().0);
+    let hero_box = signal((crate::window_plan::DESIGN_WIDTH, 110.0_f32));
     let map_layer = || {
         layer()
             .w_full()
@@ -604,12 +603,13 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
     let map = map_layer()
         .child(
             canvas(move || {
+                let (mw, mh) = hero_box.get();
                 WorldMapCanvas {
                     palette: p,
                     connected: connected.get(),
                     region_code: region.get(),
                 }
-                .paint(376., 119., s.scale)
+                .paint(mw, mh, s.scale)
             })
             .w_full()
             .h_full(),
@@ -619,12 +619,13 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
             move || {
                 map_layer().child(
                     canvas(move || {
+                        let (mw, mh) = hero_box.get();
                         WorldMapCanvas {
                             palette: p,
                             connected: true,
                             region_code: region.get(),
                         }
-                        .beacon(376., 119., s.scale, phase.get())
+                        .beacon(mw, mh, s.scale, phase.get())
                     })
                     .w_full()
                     .h_full(),
@@ -652,39 +653,43 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
         let delay = node.as_ref().and_then(|n| n.delay_ms);
         let label = format_delay(delay, node.as_ref().and_then(|n| n.delay_error));
         view()
-            .gap(s.p(4.))
+            .gap(s.p(3.))
             .child(
                 s.row(6.)
-                    .child(view().w(s.p(8.)).h(s.p(8.)).rounded(s.p(4.)).bg(dot))
+                    .child(view().w(s.p(7.)).h(s.p(7.)).rounded(s.p(3.5)).flex_none().bg(dot))
                     .child(
-                        s.text(truncate_visual(name, 23), 16., p.text_primary, true)
+                        s.text(truncate_visual(name, 28), 14.5, p.text_primary, true)
+                            .flex_1()
                             .number_of_lines(1)
-                            .when(truncate_visual(name, 23) != name, |v| {
+                            .when(truncate_visual(name, 28) != name, |v| {
                                 v.tooltip(
-                                    s.text(name, 12., p.text_primary, false).bg(p.surface_card),
+                                    s.text(name, 11.5, p.text_primary, false)
+                                        .bg(p.surface_card)
+                                        .px(s.p(6.))
+                                        .py(s.p(2.)),
                                 )
                             }),
                     ),
             )
             .child(
                 s.row(4.)
-                    .child(s.text(label, 12., panes::delay_color(delay, p), delay.is_some()))
-                    .child(s.text("·", 12., p.text_muted, false))
+                    .child(s.text(label, 11.5, panes::delay_color(delay, p), delay.is_some()))
+                    .child(s.text("·", 11.5, p.text_muted, false))
                     .child(s.text(
                         node.map(|n| n.protocol).unwrap_or_else(|| "TUN".into()),
-                        12.,
+                        11.5,
                         p.text_secondary,
                         false,
                     ))
-                    .child(s.text("·", 12., p.text_muted, false))
-                    .child(s.text(status, 12., ink, true)),
+                    .child(s.text("·", 11.5, p.text_muted, false))
+                    .child(s.text(status, 11.5, ink, true)),
             )
             .child(ai_info.map(|(ai_name, ai_ms)| {
                 let suffix = ai_ms.map(|ms| format!(" · {ms}ms")).unwrap_or_default();
-                s.row(4.)
+                s.row(5.)
                     .child(
                         view()
-                            .px(s.p(4.))
+                            .px(s.p(5.))
                             .py(s.p(1.))
                             .rounded(s.p(3.))
                             .bg(p.geo_active_bg)
@@ -692,11 +697,12 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
                     )
                     .child(
                         s.text(
-                            format!("{}{suffix}", truncate_visual(&ai_name, 19)),
+                            format!("{}{suffix}", truncate_visual(&ai_name, 24)),
                             11.,
                             p.text_secondary,
                             false,
                         )
+                        .flex_1()
                         .number_of_lines(1),
                     )
             }))
@@ -708,8 +714,8 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
         let up = if on { p.accent } else { p.text_muted };
         let cell = |i, txt, col| {
             s.row(3.)
-                .child(s.image(i, 12., col))
-                .child(s.text(txt, 12., p.text_secondary, true))
+                .child(s.image(i, 11., col))
+                .child(s.text(txt, 11.5, p.text_secondary, true))
         };
         let totals = s
             .row(4.)
@@ -728,7 +734,7 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
                 .w(s.p(12.))
                 .h(s.p(12.)),
             )
-            .child(s.text("流量", 12., p.text_muted, false));
+            .child(s.text("流量", 11.5, p.text_muted, false));
         let spark = view().w(s.p(44.)).child(
             canvas(
                 SparklineCanvas {
@@ -743,17 +749,17 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
             .h(s.p(12.)),
         );
         view()
-            .gap(s.p(4.))
+            .gap(s.p(3.))
             .child(
                 s.row(6.)
                     .child(spark)
-                    .child(cell(I::ArrowDownFill, format_speed(d), down).w(s.p(76.)))
+                    .child(cell(I::ArrowDownFill, format_speed(d), down).w(s.p(86.)))
                     .child(cell(I::ArrowUpFill, format_speed(u), up)),
             )
             .child(
                 s.row(6.)
                     .child(totals)
-                    .child(cell(I::ArrowDownFill, format_bytes(td), down).w(s.p(76.)))
+                    .child(cell(I::ArrowDownFill, format_bytes(td), down).w(s.p(86.)))
                     .child(cell(I::ArrowUpFill, format_bytes(tu), up)),
             )
     });
@@ -764,9 +770,14 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
             .flex_none()
             .relative()
             .overflow_hidden()
-            .border_l(s.p(1.))
+            .border_l(s.hairline())
             .border_l_color(p.border)
             .bg(p.hero_bg)
+            .on_layout(move |b: &nsh_core::Bounds<Points>| {
+                if b.size.width.0 > 0. && b.size.height.0 > 0. {
+                    hero_box.set((b.size.width.0 / s.scale, b.size.height.0 / s.scale));
+                }
+            })
             .child(map)
             .child(view().flex_none().items_center().pt(s.p(6.)).child(earth))
             .child(scroll().flex_1().child(
@@ -780,25 +791,30 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
             ));
     }
     view()
-        .h(s.p(120.))
+        .min_h(s.p(108.))
+        .py(s.p(8.))
         .flex_none()
         .bg(p.hero_bg)
-        .border_b(s.p(1.))
+        .border_b(s.hairline())
         .border_b_color(p.border)
         .relative()
+        .on_layout(move |b: &nsh_core::Bounds<Points>| {
+            if b.size.width.0 > 0. && b.size.height.0 > 0. {
+                hero_box.set((b.size.width.0 / s.scale, b.size.height.0 / s.scale));
+            }
+        })
         .child(map)
         .child(
-            s.row(6.)
-                .px(s.p(12.))
-                .h_full()
+            s.row(10.)
+                .px(s.p(14.))
                 .child(
                     view()
                         .flex_1()
                         .min_w(px(0.))
-                        .gap(s.p(4.))
-                        .py(s.p(5.))
-                        .px(s.p(7.))
-                        .bg(p.hero_bg.opacity(if p.is_dark { 0.44 } else { 0.58 }))
+                        .gap(s.p(5.))
+                        .py(s.p(6.))
+                        .px(s.p(9.))
+                        .bg(p.hero_bg.opacity(if p.is_dark { 0.44 } else { 0.60 }))
                         .rounded(s.p(8.))
                         .child(info)
                         .child(s.line())
@@ -829,7 +845,7 @@ fn footer(
             .gap(s.p(6.))
             .hover(move |v| v.bg(p.surface_hover))
     };
-    let div = || view().w(s.p(1.)).h_full().bg(p.footer_btn_div);
+    let div = || view().w(s.hairline()).h_full().bg(p.footer_btn_div);
     let current = dynamic(move || {
         let page = pane.get();
         let navigate = c.navigate(match page {
@@ -838,7 +854,7 @@ fn footer(
             _ => ActivePane::Nodes,
         });
         let finish = Ui::get().action(Message::TutorialSkip);
-        segment(76.)
+        segment(74.)
             .accessibility_label(page.label_zh())
             .on_press(move || {
                 if guided.get_untracked() {
@@ -846,8 +862,8 @@ fn footer(
                 }
                 navigate();
             })
-            .child(s.image(pane_icon(page, true), 14., p.accent))
-            .child(s.text(page.label_zh(), 12., p.text_primary, true))
+            .child(s.image(pane_icon(page, true), 13.5, p.accent))
+            .child(s.text(page.label_zh(), 11.5, p.text_primary, true))
             .child(
                 (update.get() && page != ActivePane::About)
                     .then(|| view().w(s.p(5.)).h(s.p(5.)).rounded(s.p(3.)).bg(p.accent)),
@@ -861,13 +877,13 @@ fn footer(
             segment(24.)
                 .accessibility_label("选择视图")
                 .on_press(move || c.toggle_menu())
-                .child(s.image(I::CaretDownRegular, 12., p.text_secondary)),
+                .child(s.image(I::CaretDownRegular, 11.5, p.text_secondary)),
         );
     let dock = s
         .row(0.)
-        .h(s.p(28.))
+        .h(s.p(26.))
         .rounded(s.p(6.))
-        .border(s.p(1.))
+        .border(s.hairline())
         .border_color(move || {
             if c.menu.get() {
                 p.accent
@@ -891,13 +907,13 @@ fn footer(
                 .child(caret)
                 .child(div())
                 .child(dynamic(move || {
-                    segment(26.)
+                    segment(24.)
                         .accessibility_label("返回上一视图")
                         .disabled(!back.get())
                         .on_press(Ui::get().action(Message::Back))
                         .child(s.image(
                             I::CaretLeftRegular,
-                            12.,
+                            11.5,
                             if back.get() {
                                 p.text_secondary
                             } else {
@@ -908,13 +924,13 @@ fn footer(
             move || guided.get(),
         ));
     let theme = button()
-        .h(s.p(28.))
+        .h(s.p(26.))
         .px(s.p(10.))
         .flex_row()
         .items_center()
         .gap(s.p(5.))
         .rounded(s.p(6.))
-        .border(s.p(1.))
+        .border(s.hairline())
         .border_color(p.footer_btn_border)
         .bg(p.footer_btn_bg)
         .accessibility_label(if p.is_dark { "浅色" } else { "暗色" })
@@ -925,7 +941,7 @@ fn footer(
             } else {
                 I::MoonStarsDuotone
             },
-            14.,
+            13.5,
             if p.is_dark {
                 rgb(0xfbbf24)
             } else {
@@ -934,15 +950,15 @@ fn footer(
         ))
         .child(s.text(
             if p.is_dark { "浅色" } else { "暗色" },
-            12.,
+            11.5,
             p.text_primary,
             true,
         ));
     s.row(0.)
-        .px(s.p(10.))
-        .h(s.p(48.))
+        .px(s.p(12.))
+        .h(s.p(40.))
         .flex_none()
-        .border_t(s.p(1.))
+        .border_t(s.hairline())
         .border_t_color(p.footer_border)
         .bg(p.footer_bg)
         .child(dock)
@@ -954,19 +970,19 @@ fn view_menu(s: Style, c: Chrome, pane: Memo<ActivePane>) -> View {
     let p = s.pal;
     let card = view()
         .absolute()
-        .left(s.p(9.))
-        .bottom(s.p(48.))
+        .left(s.p(12.))
+        .bottom(s.p(42.))
         .h(move || s.p((132. * c.menu_reveal.get()).round()))
         .overflow_hidden()
         .on_mouse_enter(move |_: &nsh_core::MouseEvent| c.menu_hover(true, false))
         .on_mouse_leave(move |_: &nsh_core::MouseEvent| c.menu_hover(false, false))
         .child(
             view()
-                .w(s.p(105.))
+                .w(s.p(108.))
                 .p(s.p(5.))
                 .gap(s.p(2.))
                 .rounded(s.p(8.))
-                .border(s.p(1.))
+                .border(s.hairline())
                 .border_color(p.footer_btn_border)
                 .bg(if p.is_dark {
                     rgb(0x191d27)
@@ -983,10 +999,10 @@ fn view_menu(s: Style, c: Chrome, pane: Memo<ActivePane>) -> View {
                                 .flex_row()
                                 .gap(s.p(7.))
                                 .items_center()
-                                .px(s.p(7.))
+                                .px(s.p(8.))
                                 .justify_center()
                                 .h(s.p(28.))
-                                .rounded(s.p(4.))
+                                .rounded(s.p(5.))
                                 .bg(if here {
                                     p.accent_soft
                                 } else if p.is_dark {
@@ -998,7 +1014,7 @@ fn view_menu(s: Style, c: Chrome, pane: Memo<ActivePane>) -> View {
                                 .on_press(c.navigate(page))
                                 .child(s.image(
                                     pane_icon(page, here),
-                                    15.,
+                                    14.5,
                                     if here { p.accent } else { p.text_secondary },
                                 ))
                                 .child(s.text(
@@ -1025,7 +1041,7 @@ fn view_menu(s: Style, c: Chrome, pane: Memo<ActivePane>) -> View {
                 .left(px(0.))
                 .right(px(0.))
                 .top(px(0.))
-                .bottom(s.p(48.))
+                .bottom(s.p(40.))
                 .on_press(move || c.close()),
         )
         .child(card)
@@ -1042,13 +1058,62 @@ fn disclaimer(s: Style, preview: bool) -> AnyElement {
     } else {
         Message::Noop
     });
-    let body=view().w(s.p(336.)).px(s.p(20.)).py(s.p(18.)).rounded(s.p(11.)).border(s.p(1.)).border_color(if p.is_dark{rgb(0x384154)}else{rgb(0xd4dcea)})
-        .bg(if p.is_dark{rgb(0x1a1e28)}else{rgb(0xffffff)}).gap(s.p(16.))
-        .child(s.row(8.).child(s.image(I::ShieldCheckDuotone,18.,p.accent)).child(s.text("免责声明",16.,p.text_primary,true)))
-        .child(view().gap(s.p(10.)).child(s.text("本软件仅供学习交流、科研等非商业性质的用途，严禁将本软件用于商业目的。如有任何商业行为，均与本软件无关。",12.5,p.text_primary,false).line_height(s.p(20.)))
-            .child(s.text("本软件本身不提供任何网络代理节点或订阅服务，使用过程中请严格遵守所在国家及地区的法律法规。",12.,p.text_secondary,false).line_height(s.p(18.6))))
-        .child(s.row(8.).child(spacer()).child((!preview).then(||s.action("退出",None,Message::DeclineDisclaimer,30.,16.,false,true)))
-            .child(s.action(if preview{"我知道了"}else{"同意"},None,if preview{Message::CloseDisclaimerPreview}else{Message::AcceptDisclaimer},30.,18.,true,true)));
+    let body = view()
+        .w(s.p(360.))
+        .px(s.p(20.))
+        .py(s.p(18.))
+        .rounded(s.p(11.))
+        .border(s.hairline())
+        .border_color(if p.is_dark { rgb(0x384154) } else { rgb(0xd4dcea) })
+        .bg(if p.is_dark { rgb(0x1a1e28) } else { rgb(0xffffff) })
+        .gap(s.p(14.))
+        .child(
+            s.row(8.)
+                .child(s.image(I::ShieldCheckDuotone, 18., p.accent))
+                .child(s.text("免责声明", 15., p.text_primary, true)),
+        )
+        .child(
+            view()
+                .gap(s.p(10.))
+                .child(
+                    s.text(
+                        "本软件仅供学习交流、科研等非商业性质的用途，严禁将本软件用于商业目的。如有任何商业行为，均与本软件无关。",
+                        12.5,
+                        p.text_primary,
+                        false,
+                    )
+                    .line_height(s.p(20.)),
+                )
+                .child(
+                    s.text(
+                        "本软件本身不提供任何网络代理节点或订阅服务，使用过程中请严格遵守所在国家及地区的法律法规。",
+                        12.,
+                        p.text_secondary,
+                        false,
+                    )
+                    .line_height(s.p(18.6)),
+                ),
+        )
+        .child(
+            s.row(8.)
+                .child(spacer())
+                .child((!preview).then(|| {
+                    s.action("退出", None, Message::DeclineDisclaimer, 30., 16., false, true)
+                }))
+                .child(s.action(
+                    if preview { "我知道了" } else { "同意" },
+                    None,
+                    if preview {
+                        Message::CloseDisclaimerPreview
+                    } else {
+                        Message::AcceptDisclaimer
+                    },
+                    30.,
+                    18.,
+                    true,
+                    true,
+                )),
+        );
     layer()
         .items_center()
         .justify_center()
@@ -1063,134 +1128,10 @@ fn disclaimer(s: Style, preview: bool) -> AnyElement {
         )
         .child(
             view()
-                .p(s.p(1.))
+                .p(s.hairline())
                 .rounded(s.p(12.))
                 .bg(rgb(0x0f172a).opacity(0.15))
                 .child(body),
-        )
-        .into_element()
-}
-#[cfg(not(target_os = "macos"))]
-fn tutorial(s: Style, step: u8) -> AnyElement {
-    let p = s.pal;
-    let second = step > 0;
-    for (k, m) in [
-        ("escape", Message::TutorialSkip),
-        ("enter", Message::TutorialNext),
-        ("space", Message::TutorialNext),
-        ("right", Message::TutorialNext),
-        ("left", Message::TutorialPrev),
-    ] {
-        bind(k, m);
-    }
-    let mask = canvas(move || {
-        let (width, height) = (376., MAIN_CONTENT_HEIGHT);
-        let cutout = if second {
-            Rect {
-                x: width - 116.,
-                y: MAIN_TITLE_HEIGHT + 6.,
-                width: 108.,
-                height: 108.,
-            }
-        } else {
-            Rect {
-                x: 7.,
-                y: height - 41.,
-                width: 136.,
-                height: 34.,
-            }
-        };
-        TutorialSpotlightCanvas {
-            cutout,
-            is_dark: p.is_dark,
-            accent: p.accent,
-            is_circle: second,
-        }
-        .paint(width, height, s.scale)
-    })
-    .absolute()
-    .top(px(0.))
-    .bottom(px(0.))
-    .left(px(0.))
-    .right(px(0.))
-    .w_full()
-    .h_full();
-    let mut card = view()
-        .absolute()
-        .left(s.p(16.))
-        .right(s.p(16.))
-        .py(s.p(12.))
-        .px(s.p(14.))
-        .rounded(s.p(10.))
-        .border(s.p(1.5))
-        .border_color(p.accent)
-        .bg(p.window_bg)
-        .gap(s.p(8.));
-    card = if second {
-        card.top(s.p(MAIN_TITLE_HEIGHT + 164.))
-    } else {
-        card.bottom(s.p(48.))
-    };
-    let bar = |color| view().w(s.p(22.)).h(s.p(4.)).rounded(s.p(2.)).bg(color);
-    let (count, title, desc) = if second {
-        (
-            "2 / 2",
-            "点地球，一键开关梯子",
-            "选节点后点右上角地球即可连接，首次需一次 UAC 授权。",
-        )
-    } else {
-        (
-            "1 / 2",
-            "导入订阅链接或 YAML",
-            "点左下角切换至「订阅」导入，默认「规则」模式即可。",
-        )
-    };
-    layer()
-        .child(mask)
-        .child(
-            card.child(
-                s.row(6.)
-                    .child(s.text(count, 12., p.accent, true))
-                    .child(bar(p.accent))
-                    .child(bar(if second { p.accent } else { p.border }))
-                    .child(spacer())
-                    .child(
-                        button()
-                            .accessibility_label("跳过")
-                            .on_press(Ui::get().action(Message::TutorialSkip))
-                            .child(s.text("跳过", 12., p.text_secondary, true)),
-                    ),
-            )
-            .child(
-                s.row(6.)
-                    .child(s.image(
-                        if second {
-                            I::GlobeHemisphereEastFill
-                        } else {
-                            I::CloudArrowDownDuotone
-                        },
-                        16.,
-                        p.accent,
-                    ))
-                    .child(s.text(title, 14., p.text_primary, true)),
-            )
-            .child(s.text(desc, 12., p.text_secondary, false))
-            .child(
-                s.row(8.)
-                    .child(second.then(|| {
-                        s.action("上一步", None, Message::TutorialPrev, 28., 12., false, true)
-                    }))
-                    .child(spacer())
-                    .child(s.action(
-                        if second { "开始使用" } else { "下一步" },
-                        None,
-                        Message::TutorialNext,
-                        28.,
-                        16.,
-                        true,
-                        true,
-                    )),
-            ),
         )
         .into_element()
 }
@@ -1246,7 +1187,7 @@ pub fn mini_screen() -> AnyElement {
             .flex_1()
             .overflow_hidden()
             .window_drag(true)
-            .border(s.p(1.))
+            .border(s.hairline())
             .border_color(if p.is_dark {
                 rgb(0x363c48)
             } else {
@@ -1281,7 +1222,7 @@ pub fn mini_screen() -> AnyElement {
                         .child(s.image(icon, 10., col))
                         .child(s.text(
                             num,
-                            12.,
+                            11.5,
                             if on || bps > 0 {
                                 p.text_primary
                             } else {
@@ -1289,7 +1230,7 @@ pub fn mini_screen() -> AnyElement {
                             },
                             true,
                         ))
-                        .child(s.text(unit, 12., p.text_muted, false))
+                        .child(s.text(unit, 11., p.text_muted, false))
                 };
                 let d = speed(
                     I::ArrowDownFill,
@@ -1337,7 +1278,7 @@ pub fn mini_screen() -> AnyElement {
                                             color: indicator,
                                             active: on || traffic,
                                         }
-                                        .paint(90., 24., scale),
+                                        .paint(94., 24., scale),
                                     )
                                     .absolute()
                                     .bottom(px(0.))
@@ -1352,14 +1293,14 @@ pub fn mini_screen() -> AnyElement {
                         .into_element()
                 } else {
                     s.row(0.)
-                        .pl(s.p(7.))
+                        .pl(s.p(8.))
                         .pr(s.p(8.))
                         .h_full()
                         .child(dot)
                         .child(view().w(s.p(5.)))
-                        .child(d.w(s.p(62.)))
+                        .child(d.w(s.p(64.)))
                         .child(spacer())
-                        .child(u.w(s.p(62.)).justify_end())
+                        .child(u.w(s.p(64.)).justify_end())
                         .into_element()
                 }
             }))
@@ -1394,6 +1335,8 @@ pub fn mini_screen() -> AnyElement {
 }
 
 const PHONE_STATUS_WIDTH: f32 = 224.;
+#[cfg(target_os = "android")]
+const PHONE_DESIGN_WIDTH: f32 = 376.;
 
 #[cfg(target_os = "android")]
 fn phone_nav_icon(
@@ -1520,9 +1463,9 @@ pub fn phone_screen() -> AnyElement {
         let height = (size.height - inset.top - inset.bottom).0;
         let side = width >= 480. && width > height && height < 440.;
         let scale = if side {
-            width / (crate::window_plan::DESIGN_WIDTH + PHONE_STATUS_WIDTH)
+            width / (PHONE_DESIGN_WIDTH + PHONE_STATUS_WIDTH)
         } else {
-            size.width.0 / crate::window_plan::DESIGN_WIDTH
+            size.width.0 / PHONE_DESIGN_WIDTH
         };
         (side, scale.clamp(0.80, 1.12))
     });
@@ -1672,7 +1615,6 @@ pub fn phone_screen() -> AnyElement {
     })
 }
 
-#[cfg(any(target_os = "android", target_os = "macos"))]
 fn anchored_tutorial(s: Style, step: u8, target: nsh_core::element::ElementRef) -> AnyElement {
     let ui = Ui::get();
     let empty = ui.observe(|a| a.nodes.is_empty() && !a.loading_initial);
@@ -1686,7 +1628,7 @@ fn anchored_tutorial(s: Style, step: u8, target: nsh_core::element::ElementRef) 
             }
         }
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "android"))]
     {
         bind("escape", Message::TutorialSkip);
         bind("left", Message::TutorialPrev);
@@ -1716,7 +1658,7 @@ fn anchored_tutorial(s: Style, step: u8, target: nsh_core::element::ElementRef) 
         .child(dynamic(move || {
             let (area, x, y, size) = layout.get()?;
             let (w, h) = (area.width.0, area.height.0);
-            let gap = 12.;
+            let gap = 12. * s.scale;
             let inset = if first && cfg!(target_os = "android") {
                 4.
             } else {
@@ -1743,7 +1685,7 @@ fn anchored_tutorial(s: Style, step: u8, target: nsh_core::element::ElementRef) 
 
             let beside = !first && w > h;
             let available_width = if beside { x } else { w };
-            let card_width = (available_width - 2. * gap).clamp(1., 360.);
+            let card_width = (available_width - 2. * gap).clamp(1., 360. * s.scale);
             let left =
                 (x + (size.width.0 - card_width) / 2.).clamp(gap, (w - card_width - gap).max(gap));
             let card = view()
@@ -1754,11 +1696,11 @@ fn anchored_tutorial(s: Style, step: u8, target: nsh_core::element::ElementRef) 
                     left
                 }))
                 .w(px(card_width))
-                .px(px(14.))
-                .py(px(10.))
-                .gap(px(6.))
-                .rounded(px(10.))
-                .border(px(1.))
+                .px(s.p(14.))
+                .py(s.p(10.))
+                .gap(s.p(6.))
+                .rounded(s.p(10.))
+                .border(s.hairline())
                 .border_color(p.border)
                 .bg(p.window_bg);
             let card = if first {
@@ -1774,29 +1716,31 @@ fn anchored_tutorial(s: Style, step: u8, target: nsh_core::element::ElementRef) 
                     s.row(8.)
                         .child(s.text(
                             if first { "导入订阅" } else { "连接 VPN" },
-                            16.,
+                            14.5,
                             p.text_primary,
                             true,
                         ))
                         .child(spacer())
                         .child(s.text(
                             if first { "1 / 2" } else { "2 / 2" },
-                            12.,
+                            11.5,
                             p.text_muted,
                             false,
                         )),
                 )
                 .child(s.text(
                     if first {
-                        if cfg!(target_os = "macos") {
+                        if cfg!(not(target_os = "android")) {
                             "点左下角的「节点」打开订阅页，即可添加订阅链接或本地 YAML。"
                         } else {
                             "点下方「订阅」即可添加订阅链接或本地 YAML。"
                         }
+                    } else if cfg!(windows) {
+                        "在「节点」选好节点，再点右上角的地球连接。首次连接需一次 UAC 授权。"
                     } else {
                         "在「节点」选好节点，再点右上角的地球连接。首次连接时，按系统提示授权。"
                     },
-                    14.,
+                    12.5,
                     p.text_secondary,
                     false,
                 ))
@@ -1836,7 +1780,6 @@ fn anchored_tutorial(s: Style, step: u8, target: nsh_core::element::ElementRef) 
         .into_element()
 }
 
-#[cfg(any(target_os = "android", target_os = "macos"))]
 fn guide_button(
     s: Style,
     label: &'static str,
@@ -1846,20 +1789,20 @@ fn guide_button(
     let p = s.pal;
     button()
         .accessibility_label(label)
-        .min_h(if cfg!(target_os = "macos") {
-            s.p(30.)
+        .min_h(if cfg!(not(target_os = "android")) {
+            s.p(28.)
         } else {
             px(48.)
         })
-        .px(px(14.))
-        .rounded(px(6.))
+        .px(s.p(14.))
+        .rounded(s.p(6.))
         .items_center()
         .justify_center()
         .bg(if primary { p.accent } else { p.surface_card })
         .on_press(action)
         .child(s.text(
             label,
-            14.,
+            12.5,
             if primary {
                 p.window_bg
             } else {

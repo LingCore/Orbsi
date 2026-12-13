@@ -187,16 +187,20 @@ fn desktop_windows(ui: Ui) -> AnyElement {
     let mut mini_attrs = compact_frame.clone();
     mini_attrs.level = Some(WindowLevel::Floating);
     mini_attrs.taskbar = Some(false);
-    #[cfg(not(target_os = "macos"))]
-    let main_attrs = compact_frame;
-    #[cfg(target_os = "macos")]
     let minimum = computed(move || {
         let s = scale.get();
         nsh_core::Size::new(
-            px((window_plan::DESIGN_WIDTH * s).ceil()),
-            px(((416. + screens::MAIN_TITLE_HEIGHT) * s).ceil()),
+            px((window_plan::MIN_WINDOW_WIDTH * s).ceil()),
+            px((window_plan::MIN_WINDOW_HEIGHT * s).ceil()),
         )
     });
+    #[cfg(not(target_os = "macos"))]
+    let main_attrs = move || {
+        let mut attrs = compact_frame.clone();
+        attrs.resizable = Some(true);
+        attrs.min_size = Some(Some(minimum.get()));
+        attrs
+    };
     #[cfg(target_os = "macos")]
     let main_attrs = move || {
         let mut attrs = WindowAttributes::default();
@@ -248,21 +252,73 @@ fn desktop_windows(ui: Ui) -> AnyElement {
             });
             watch_display(&win);
             #[cfg(target_os = "macos")]
+            install_mac_window_commands(&win, &Ui::get());
             {
-                install_mac_window_commands(&win, &Ui::get());
                 let window = win.clone();
+                let last_scale = std::cell::Cell::new(s);
                 effect(move || {
+                    let next = scale.get();
                     let min = minimum.get();
                     let Some(state) = window.state() else { return };
                     if state.mode != nsh_core::desktop::WindowMode::Normal || state.minimized {
                         return;
                     }
-                    let frame = state.bounds.size;
-                    let content = state.content_bounds.size;
-                    let width = (content.width < min.width)
-                        .then(|| frame.width + min.width - content.width);
-                    let height = (content.height < min.height)
-                        .then(|| frame.height + min.height - content.height);
+                    let frame = state.bounds;
+                    let content = state.content_bounds;
+                    let extra_w = (frame.size.width.0 - content.size.width.0).max(0.);
+                    let extra_h = (frame.size.height.0 - content.size.height.0).max(0.);
+                    let prev = last_scale.get();
+                    let work = state
+                        .display
+                        .and_then(desktop::display)
+                        .map(|d| d.visible_bounds);
+                    if (next - prev).abs() > 0.001 {
+                        last_scale.set(next);
+                        let unscaled_w = content.size.width.0 / prev.max(0.1);
+                        let unscaled_h = content.size.height.0 / prev.max(0.1);
+                        // Snap back to exact design dimensions when the user has not manually resized,
+                        // eliminating ±1px rounding drift across repeated scale switches.
+                        let base_w = if (unscaled_w - window_plan::DESIGN_WIDTH).abs() <= 3.0 {
+                            window_plan::DESIGN_WIDTH
+                        } else {
+                            unscaled_w
+                        };
+                        let base_h = if (unscaled_h - screens::MAIN_CONTENT_HEIGHT).abs() <= 3.0 {
+                            screens::MAIN_CONTENT_HEIGHT
+                        } else {
+                            unscaled_h
+                        };
+                        let mut target_cw = (base_w * next).round().max(min.width.0);
+                        let mut target_ch = (base_h * next).round().max(min.height.0);
+                        if let Some(area) = work {
+                            target_cw = target_cw.min((area.size.width.0 - extra_w).max(min.width.0));
+                            target_ch =
+                                target_ch.min((area.size.height.0 - extra_h).max(min.height.0));
+                        }
+                        let new_fw = target_cw + extra_w;
+                        let new_fh = target_ch + extra_h;
+                        // Keep the window anchored around its current visual center and clamped inside work area.
+                        let mut new_x = frame.origin.x.0 + (frame.size.width.0 - new_fw) * 0.5;
+                        let mut new_y = frame.origin.y.0 + (frame.size.height.0 - new_fh) * 0.5;
+                        if let Some(area) = work {
+                            let max_x = area.origin.x.0 + (area.size.width.0 - new_fw).max(0.);
+                            let max_y = area.origin.y.0 + (area.size.height.0 - new_fh).max(0.);
+                            new_x = new_x.clamp(area.origin.x.0, max_x);
+                            new_y = new_y.clamp(area.origin.y.0, max_y);
+                        }
+                        window.set_bounds(WindowFrame {
+                            x: Some(px(new_x.round())),
+                            y: Some(px(new_y.round())),
+                            width: Some(px(new_fw.round())),
+                            height: Some(px(new_fh.round())),
+                            ..Default::default()
+                        });
+                        return;
+                    }
+                    let width = (content.size.width < min.width)
+                        .then(|| frame.size.width + min.width - content.size.width);
+                    let height = (content.size.height < min.height)
+                        .then(|| frame.size.height + min.height - content.size.height);
                     if width.is_some() || height.is_some() {
                         window.set_bounds(WindowFrame {
                             width,
@@ -272,15 +328,6 @@ fn desktop_windows(ui: Ui) -> AnyElement {
                     }
                 });
             }
-            #[cfg(not(target_os = "macos"))]
-            effect(move || {
-                set_size(
-                    &win,
-                    window_plan::DESIGN_WIDTH,
-                    window_plan::DESIGN_HEIGHT,
-                    scale.get(),
-                )
-            });
             #[cfg(windows)]
             apply_system_frame(MAIN_WINDOW_TITLE, false);
             screens::main_screen()
@@ -416,21 +463,37 @@ fn install_mac_window_commands(win: &desktop::WindowRef, ui: &Ui) {
 
 #[cfg(not(target_os = "android"))]
 fn watch_display(win: &desktop::WindowRef) {
+    let ui = Ui::get();
+    let window = win.clone();
     #[cfg(target_os = "macos")]
     {
-        let ui = Ui::get();
-        let window = win.clone();
-        let display = computed(move || window.state().and_then(|state| state.display));
+        let display = computed(move || {
+            window
+                .state()
+                .and_then(|state| state.display.map(|id| (id, state.scale_factor.to_bits())))
+        });
         effect(move || {
-            if let Some(id) = display.get() {
+            if let Some((id, _)) = display.get() {
                 ui.send(Message::MacDisplay(id));
             }
         });
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let refit = Ui::get().action(Message::Refit);
-        win.on_display_change(move |_| refit());
+        // Track both monitor transitions and live per-monitor DPI changes on the same screen.
+        let metrics = computed(move || {
+            window
+                .state()
+                .map(|state| (state.display, state.scale_factor.to_bits()))
+        });
+        let seen = std::cell::Cell::new(None);
+        effect(move || {
+            if let Some(cur) = metrics.get()
+                && seen.replace(Some(cur)).is_some_and(|prev| prev != cur)
+            {
+                ui.send(Message::Refit);
+            }
+        });
     }
 }
 fn set_size(win: &desktop::WindowRef, w: f32, h: f32, s: f32) {
