@@ -1,6 +1,9 @@
 use serde_yaml_ng::{Mapping, Value};
 use sha2::{Digest, Sha256};
 
+/// The shared widget endpoint stays on one stable outlet across browser tabs.
+pub(crate) const CHALLENGE_HOST: &str = "challenges.cloudflare.com";
+
 /// SHA-256 digests (LF-normalized) of previous unmodified Orbsi built-in `global-rules.yaml`
 /// templates, so `ensure_global_rules_file()` can seamlessly upgrade unmodified default files
 /// while strictly preserving any user customization.

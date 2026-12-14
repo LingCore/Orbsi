@@ -1880,7 +1880,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "orbsi-core"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "base64 0.22.1",
  "dirs",
@@ -1905,7 +1905,7 @@ dependencies = [
 
 [[package]]
 name = "orbsi-helper"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "libc",
  "orbsi-core",
@@ -1916,7 +1916,7 @@ dependencies = [
 
 [[package]]
 name = "orbsi-ui"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "chrono",
  "nsh-base",
@@ -1932,7 +1932,7 @@ dependencies = [
 
 [[package]]
 name = "orbsi-updater"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "windows-sys 0.61.2",
 ]

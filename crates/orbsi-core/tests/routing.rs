@@ -135,6 +135,79 @@ async fn check_tcp(
     );
 }
 
+// A synthesized TLS ClientHello lets the loopback node verify both the actual
+// CONNECT target and the untouched SNI. No external TLS or DNS service is used.
+fn client_hello(host: &str) -> Vec<u8> {
+    let n = u8::try_from(host.len()).unwrap();
+    let mut bytes = vec![22, 3, 1, 0, n + 56, 1, 0, 0, n + 52, 3, 3];
+    bytes.extend([0; 32]); // random
+    bytes.extend([0, 0, 2, 0xc0, 0x2f, 1, 0]); // session, cipher, compression
+    bytes.extend([0, n + 9, 0, 0, 0, n + 5, 0, n + 3, 0, 0, n]);
+    bytes.extend(host.as_bytes());
+    bytes
+}
+
+async fn check_download_dials(mixed: u16, dns: u16, upstream: &tokio::net::TcpListener) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // Allocate a real entry in the core's fake-ip map for a different name.
+    let query = b"\x18\x37\x01\x00\x00\x01\0\0\0\0\0\0\x03old\x07example\x03net\0\0\x01\0\x01";
+    socket.send_to(query, ("127.0.0.1", dns)).await.unwrap();
+    let mut answer = [0; 512];
+    let size = socket.recv(&mut answer).await.unwrap();
+    let ip: [u8; 4] = answer[size - 4..size].try_into().unwrap();
+    assert_eq!(&ip[..2], &[198, 18]);
+    let reused = std::net::Ipv4Addr::from(ip).to_string();
+    let edge = "objects.githubusercontent.com";
+    for (destination, sni) in [
+        (edge, edge),
+        ("198.18.231.211", edge),
+        (&reused, "media.githubusercontent.com"),
+        (&reused, "other.example.net"),
+        (&reused, "cloudflare-ech.com"),
+    ] {
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", mixed))
+            .await
+            .unwrap();
+        let connect =
+            format!("CONNECT {destination}:443 HTTP/1.1\r\nHost: {destination}:443\r\n\r\n");
+        client.write_all(connect.as_bytes()).await.unwrap();
+        let hello = client_hello(sni);
+        client.write_all(&hello).await.unwrap();
+        let (server, _) = upstream.accept().await.unwrap();
+        let mut server = BufReader::new(server);
+        let mut first = String::new();
+        server.read_line(&mut first).await.unwrap();
+        let peer = first.split_whitespace().nth(1).unwrap();
+        match sni {
+            "other.example.net" => assert_eq!(peer, "other.example.net:443"),
+            "cloudflare-ech.com" => assert_eq!(peer, "old.example.net:443"),
+            _ => {
+                let target: std::net::SocketAddr =
+                    peer.parse().expect("expected an IP dial via proxy");
+                assert_eq!(target.port(), 443);
+                assert!(
+                    matches!(target.ip(), std::net::IpAddr::V4(ip) if matches!(ip.octets(), [185,199,108..=111,133]))
+                );
+            }
+        }
+        loop {
+            let mut line = String::new();
+            assert_ne!(server.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        server
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        let mut received = vec![0; hello.len()];
+        server.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, hello);
+    }
+}
+
 fn probe(relay: u16, log: &Path, host: &str, port: u16, expected: &str) -> UdpSocket {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut packet = vec![0, 0, 0, 3, host.len() as u8];
@@ -250,7 +323,12 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
     cfg["tun"] = json!({"enable":false});
     cfg["mixed-port"] = json!(mixed);
     cfg["log-level"] = json!("info");
-    cfg["dns"] = json!({"enable":true,"use-hosts":false,"use-system-hosts":false,"ipv6":false,"nameserver":[local_dns().await]});
+    let dns_port = tcp_port();
+    cfg["dns"] = json!({
+        "enable":true, "use-hosts":false, "use-system-hosts":false, "ipv6":false,
+        "enhanced-mode":"fake-ip", "fake-ip-range":"198.18.0.1/16",
+        "listen":format!("127.0.0.1:{dns_port}"), "nameserver":[local_dns().await]
+    });
     // Force remote failures, with both missing and corrupt caches. No external requests.
     for provider in cfg["rule-providers"].as_object_mut().unwrap().values_mut() {
         provider["url"] = json!("http://127.0.0.1:1/unavailable");
@@ -318,6 +396,12 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
     )
         .await
         .expect("TCP request did not traverse the selected node");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        check_download_dials(mixed, dns_port, &upstream),
+    )
+    .await
+    .expect("download handshake did not reach the selected node");
     let mut packet = [0; 2048];
     // Mihomo caches UDP associations by source address. Keep the ephemeral ports
     // allocated so a later probe always triggers its own routing decision.

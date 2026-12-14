@@ -5,6 +5,8 @@ use url::Url;
 
 use crate::config::{NodeItem, ProxyMode};
 
+mod download_hosts;
+
 #[derive(Debug, Clone)]
 pub struct ParsedProfile {
     pub normalized_yaml: String,
@@ -169,9 +171,7 @@ fn normalize(mut map: Mapping) -> Result<(Mapping, Vec<NodeItem>, String), Strin
 ///   `select` delegates to `primary_group` so active connections never drop mid-session)
 /// - Anti-freeze Windows TUN defaults (`stack: system`, `mtu: 1500`, `find-process-mode: off` unless
 ///   rules reference `PROCESS-*`, TCP keep-alive 15s, `geodata-loader: memconservative`)
-/// - Zero Fake-IP `NXDOMAIN` flakes (`enhanced-mode: redir-host` + `respect-rules: true` + `sniffer`
-///   + `profile.store-selected/store-fake-ip: false`, while preserving imported YAML `dns:` when
-///   `override_dns == false` and explicitly supplied)
+/// - Fake-IP DNS and hostname recovery for TUN, retaining compatible imported DNS settings
 /// - Fast disconnected speed-test probe (`!tun_enable` strips `rule-providers` so probing starts in <1s)
 /// - IPv6 OFF by default (enforces `ipv6: false` unless enabled)
 pub fn build_runtime_config(
@@ -311,9 +311,6 @@ pub fn build_runtime_config(
             Value::String("find-process-mode".into()),
             Value::String(if has_proc_rules { "strict" } else { "off" }.into()),
         );
-
-        // Always load TLS/HTTP/QUIC sniffer for TUN so domain rules match cleanly with redir-host.
-        ensure_sniffer(&mut map);
     }
 
     // DNS policy:
@@ -351,6 +348,8 @@ pub fn build_runtime_config(
                 &active_providers,
             );
         }
+        download_hosts::apply(&mut map);
+        ensure_sniffer(&mut map);
     }
 
     // Pure TUN Virtual NIC block (Mihomo v1.19.34 Windows defaults with full LAN/broadcast bypass)
@@ -1095,7 +1094,7 @@ fn insert_ai_dns_policies(policy: &mut Mapping, ai_group: &str) {
     for exact in [
         "openai.auth0.com",
         "anthropic.auth0.com",
-        "challenges.cloudflare.com",
+        crate::global_rules::CHALLENGE_HOST,
         "servd-anthropic-website.b-cdn.net",
         "openaiapi-site.azureedge.net",
         "openaiassets.blob.core.windows.net",
@@ -1257,88 +1256,103 @@ fn build_stable_tun_dns(
     Value::Mapping(dns)
 }
 
-/// Hardens or injects the `sniffer:` block for TUN sessions.
-/// Never returns early on an imported `sniffer: { enable: true, override-destination: false }`:
-/// because Orbsi sets `profile.store-fake-ip: false`, `override-destination: true` +
-/// `parse-pure-ip: true` MUST always be active so browser-cached `198.18.x.x` Fake-IPs (across
-/// reconnects, sleep-wake, or switching from Clash) self-heal via TLS/HTTP/QUIC SNI instead of
-/// hanging on `fake DNS record 198.18.x.x missing`.
+/// The per-protocol flag overrides the top-level flag in Mihomo. Merge the
+/// ports into imported lists so a subscription cannot silently disable SNI on
+/// 443 while still retaining its non-standard ports.
 fn ensure_sniffer(map: &mut Mapping) {
-    let mut default_http = Mapping::new();
-    default_http.insert(
-        Value::String("ports".into()),
-        Value::Sequence(vec![
-            Value::Number(80.into()),
-            Value::String("8080-8880".into()),
-        ]),
-    );
-    default_http.insert(Value::String("override-destination".into()), Value::Bool(true));
+    let fake_ip = map["dns"]["enhanced-mode"]
+        .as_str()
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("fake-ip"));
+    let sniffer = mapping_entry(map, "sniffer");
+    for key in [
+        "enable",
+        "force-dns-mapping",
+        "parse-pure-ip",
+        "override-destination",
+    ] {
+        sniffer.insert(key.into(), true.into());
+    }
 
-    let mut default_tls = Mapping::new();
-    default_tls.insert(
-        Value::String("ports".into()),
-        Value::Sequence(vec![Value::Number(443.into()), Value::Number(8443.into())]),
-    );
+    let sniff = mapping_entry(sniffer, "sniff");
+    for protocol in ["HTTP", "TLS", "QUIC"] {
+        // Mihomo treats protocol keys case-insensitively; two differently
+        // cased entries would otherwise compete in a Go map.
+        let aliases: Vec<_> = sniff
+            .keys()
+            .filter(|key| {
+                key.as_str()
+                    .is_some_and(|k| k != protocol && k.eq_ignore_ascii_case(protocol))
+            })
+            .cloned()
+            .collect();
+        for key in aliases {
+            if let Some(value) = sniff.remove(&key) {
+                sniff.entry(Value::String(protocol.into())).or_insert(value);
+            }
+        }
+        let config = mapping_entry(sniff, protocol);
+        config.insert("override-destination".into(), true.into());
+        let ports = sequence_entry(config, "ports");
+        if protocol == "HTTP" {
+            if ports.is_empty() {
+                ports.extend([Value::from(80), Value::from("8080-8880")]);
+            }
+        } else {
+            if ports.is_empty() {
+                ports.extend([Value::from(443), Value::from(8443)]);
+            } else if !ports
+                .iter()
+                .any(|p| p.as_u64() == Some(443) || p.as_str() == Some("443"))
+            {
+                ports.push(443.into());
+            }
+        }
+    }
 
-    let mut default_quic = Mapping::new();
-    default_quic.insert(
-        Value::String("ports".into()),
-        Value::Sequence(vec![Value::Number(443.into()), Value::Number(8443.into())]),
+    // force-dns-mapping covers redir-host, but NOT a cached fake address
+    // already reallocated to another domain after reconnect. The *old*
+    // destination could be anything. Check the new handshake in this mode.
+    if fake_ip {
+        merge_domains(sniffer, "force-domain", &["+.*"]);
+    }
+    merge_domains(
+        sniffer,
+        "skip-domain",
+        &[
+            "Mijia Cloud",
+            "+.push.apple.com",
+            "+.lan",
+            "+.local",
+            // An ECH outer name is a cover, not a replacement destination.
+            "+.cloudflare-ech.com",
+        ],
     );
+}
 
-    let key = Value::String("sniffer".into());
-    let entry = map
-        .entry(key)
-        .or_insert_with(|| Value::Mapping(Mapping::new()));
+fn mapping_entry<'a>(map: &'a mut Mapping, key: &str) -> &'a mut Mapping {
+    let entry = map.entry(Value::String(key.into())).or_insert(Value::Null);
     if !entry.is_mapping() {
         *entry = Value::Mapping(Mapping::new());
     }
-    let sniffer = entry.as_mapping_mut().expect("sniffer ensured as mapping");
+    entry.as_mapping_mut().unwrap()
+}
 
-    sniffer.insert(Value::String("enable".into()), Value::Bool(true));
-    sniffer.insert(Value::String("force-dns-mapping".into()), Value::Bool(true));
-    sniffer.insert(Value::String("parse-pure-ip".into()), Value::Bool(true));
-    sniffer.insert(Value::String("override-destination".into()), Value::Bool(true));
+fn sequence_entry<'a>(map: &'a mut Mapping, key: &str) -> &'a mut Vec<Value> {
+    let entry = map.entry(Value::String(key.into())).or_insert(Value::Null);
+    if !entry.is_sequence() {
+        *entry = Value::Sequence(Vec::new());
+    }
+    entry.as_sequence_mut().unwrap()
+}
 
-    let sniff_entry = sniffer
-        .entry(Value::String("sniff".into()))
-        .or_insert_with(|| Value::Mapping(Mapping::new()));
-    if !sniff_entry.is_mapping() {
-        *sniff_entry = Value::Mapping(Mapping::new());
-    }
-    if let Some(sniff_map) = sniff_entry.as_mapping_mut() {
-        sniff_map
-            .entry(Value::String("HTTP".into()))
-            .or_insert(Value::Mapping(default_http));
-        if let Some(http_m) = sniff_map
-            .get_mut(Value::String("HTTP".into()))
-            .and_then(Value::as_mapping_mut)
-        {
-            http_m.insert(Value::String("override-destination".into()), Value::Bool(true));
-        }
-        sniff_map
-            .entry(Value::String("TLS".into()))
-            .or_insert(Value::Mapping(default_tls));
-        sniff_map
-            .entry(Value::String("QUIC".into()))
-            .or_insert(Value::Mapping(default_quic));
-    }
-
-    let skip_entry = sniffer
-        .entry(Value::String("skip-domain".into()))
-        .or_insert_with(|| Value::Sequence(Vec::new()));
-    if !skip_entry.is_sequence() {
-        *skip_entry = Value::Sequence(Vec::new());
-    }
-    if let Some(skip_seq) = skip_entry.as_sequence_mut() {
-        let existing: HashSet<String> = skip_seq
-            .iter()
-            .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
-            .collect();
-        for domain in ["Mijia Cloud", "+.push.apple.com", "+.lan", "+.local"] {
-            if !existing.contains(&domain.to_ascii_lowercase()) {
-                skip_seq.push(Value::String(domain.into()));
-            }
+fn merge_domains(map: &mut Mapping, key: &str, domains: &[&str]) {
+    let existing = sequence_entry(map, key);
+    for domain in domains {
+        if !existing.iter().any(|v| {
+            v.as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case(domain))
+        }) {
+            existing.push((*domain).into());
         }
     }
 }
@@ -3461,6 +3475,53 @@ rules:
         assert_eq!(node["congestion-controller"], "bbr");
         assert_eq!(node["udp-relay-mode"], "quic");
         assert_eq!(node["skip-cert-verify"], true);
+    }
+
+    #[test]
+    fn download_compatibility_only_changes_tun_runtime() {
+        let source = r#"
+proxies: [{name: local, type: http, server: 127.0.0.1, port: 1}]
+dns: {enable: true, enhanced-mode: redir-host, nameserver: [223.5.5.5]}
+sniffer:
+  force-domain: ['+.force.example']
+  skip-domain: ['+.keep.example']
+  sniff:
+    tls: {ports: [9443], override-destination: false}
+    QUIC: {ports: ['443', 8443], override-destination: false}
+"#;
+        let saved = parse_subscription_content(source).unwrap().normalized_yaml;
+        let original: Value = serde_yaml_ng::from_str(&saved).unwrap();
+        assert!(original.get("hosts").is_none());
+        for (tun_enable, override_dns) in [(false, false), (true, false), (true, true)] {
+            let built = build_runtime_config(&saved, &RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "test".into(),
+                mode: ProxyMode::Rule,
+                override_dns,
+                ipv6: false,
+                tun_enable,
+                selected_node: None,
+                global_rules_yaml: None,
+                ai_outlet: None,
+            }).unwrap();
+            let doc: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
+            if !tun_enable {
+                assert!(doc.get("hosts").is_none());
+                continue;
+            }
+            assert_eq!(doc["hosts"].as_mapping().unwrap().len(), 2);
+            let sniffer = &doc["sniffer"];
+            assert_eq!(sniffer["force-domain"][0], "+.force.example");
+            assert_eq!(sniffer["skip-domain"][0], "+.keep.example");
+            assert_eq!(sniffer["force-domain"][1].as_str(), override_dns.then_some("+.*"));
+            let sniff = &sniffer["sniff"];
+            assert!(sniff.get("tls").is_none());
+            assert_eq!(sniff["TLS"]["override-destination"], true);
+            assert_eq!(sniff["TLS"]["ports"][0], 9443);
+            assert_eq!(sniff["TLS"]["ports"][1], 443);
+            assert_eq!(sniff["QUIC"]["override-destination"], true);
+            assert_eq!(sniff["QUIC"]["ports"].as_sequence().unwrap().len(), 2);
+        }
     }
 
     #[test]

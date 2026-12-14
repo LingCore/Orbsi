@@ -890,9 +890,9 @@ impl ProxyEngine {
         let Some(sess) = self.active_session().await else {
             return Ok(());
         };
-        let prior = if mode == ProxyMode::Direct {
-            connection_snapshot(&self.http, &sess, None).await
-        } else { Vec::new() };
+        // A mode PATCH only affects new connections. Snapshot before the PATCH
+        // so that cleanup can never close a fresh connection on the new route.
+        let prior = connection_snapshot(&self.http, &sess, Cleanup::Mode(mode)).await;
         let url = format!("http://{}/configs", sess.controller_addr);
         let resp = self
             .http
@@ -906,12 +906,10 @@ impl ProxyEngine {
             return Err(format!("内核拒绝切换模式 (HTTP {})", resp.status()));
         }
         flush_windows_dns_cache();
-        if mode == ProxyMode::Direct {
+        if !prior.is_empty() {
             let http = self.http.clone();
-            let addr = sess.controller_addr.clone();
-            let secret = sess.controller_secret.clone();
             tokio::spawn(async move {
-                close_connections(&http, &addr, &secret, prior).await;
+                close_connections(&http, &sess.controller_addr, &sess.controller_secret, prior).await;
             });
         }
         Ok(())
@@ -989,7 +987,9 @@ impl ProxyEngine {
             .map(String::as_str)
             .ok_or_else(|| "目标 AI 节点未加载到当前连接，请重新连接".to_string())?;
 
-        let prior = connection_snapshot(&self.http, &sess, Some(runtime_prev)).await;
+        let prior = connection_snapshot(
+            &self.http, &sess, Cleanup::Selector { node: runtime_prev, groups: &[ai_group] },
+        ).await;
         if !self.operation_is_current(operation) {
             return Err("连接已更换".into());
         }
@@ -1031,7 +1031,10 @@ impl ProxyEngine {
         if previous == node_name { return Ok(()); }
         let sess = self.active_session().await.ok_or("连接已结束")?;
         if !self.operation_is_current(operation) { return Err("连接已更换".into()); }
-        let prior = connection_snapshot(&self.http, &sess, Some(previous)).await;
+        let prior = connection_snapshot(
+            &self.http, &sess,
+            Cleanup::Selector { node: previous, groups: &[&sess.primary_group, "GLOBAL"] },
+        ).await;
         if !self.operation_is_current(operation) { return Err("连接已更换".into()); }
         let put = |group: &str, name: &str| {
             let url = format!("http://{}/proxies/{}", sess.controller_addr, urlencoding_path_segment(group));
@@ -1350,7 +1353,7 @@ impl ProxyEngine {
             || !is_tun_adapter_up("Orbsi") {
             return false;
         }
-        let stale = connection_snapshot(&self.http, &sess, None).await;
+        let stale = connection_snapshot(&self.http, &sess, Cleanup::Proxied).await;
         if !self.operation_is_current(operation) { return false; }
         // Bound cleanup even with hundreds of stale sockets on a slow controller.
         let _ = tokio::time::timeout(Duration::from_secs(2), close_connections(
@@ -2039,23 +2042,45 @@ fn format_diagnostic_summary_inner(
     lines.join("\n")
 }
 
-fn stale_ids(conns: Vec<MihomoConnItem>, previous: Option<&str>) -> Vec<String> {
+enum Cleanup<'a> {
+    Proxied,
+    Selector { node: &'a str, groups: &'a [&'a str] },
+    Mode(ProxyMode),
+}
+
+fn stale_ids(conns: Vec<MihomoConnItem>, sess: &ActiveSession, scope: Cleanup<'_>) -> Vec<String> {
     conns.into_iter().filter_map(|conn| {
         let chain = conn.chains?;
-        if chain.is_empty() || chain.iter().any(|n| n.eq_ignore_ascii_case("DIRECT")) {
-            return None;
-        }
-        if previous.is_some_and(|old| !chain.iter().any(|n| n == old)) { return None; }
-        Some(conn.id)
+        let outlet = chain.last()?.as_str();
+        let direct = chain.iter().any(|n| n.eq_ignore_ascii_case("DIRECT"));
+        // Browsers may pool connections to the verification origin across
+        // tabs. Retire these only when changing their outlet, never all of a
+        // CDN or an unrelated transfer. The TUN cannot identify a parent tab.
+        let verification = || conn.metadata.host.trim_end_matches('.')
+            .eq_ignore_ascii_case(crate::global_rules::CHALLENGE_HOST);
+        let close = match scope {
+            Cleanup::Proxied | Cleanup::Mode(ProxyMode::Direct) => !direct,
+            // Two selectors can share a node. Require both the old node and
+            // the affected selector, including when nested in a custom group.
+            Cleanup::Selector { node, groups } => {
+                !direct && chain.iter().any(|n| n == node)
+                    && chain.iter().any(|n| groups.contains(&n.as_str()))
+            }
+            Cleanup::Mode(ProxyMode::Global) => verification()
+                && (outlet == "DIRECT" || sess.ai_group.as_deref() == Some(outlet)),
+            Cleanup::Mode(ProxyMode::Rule) => verification()
+                && (outlet == "DIRECT" || (sess.ai_group.is_some() && outlet == "GLOBAL")),
+        };
+        (close && !conn.id.is_empty()).then_some(conn.id)
     }).collect()
 }
 
-async fn connection_snapshot(http: &reqwest::Client, sess: &ActiveSession, previous: Option<&str>) -> Vec<String> {
+async fn connection_snapshot(http: &reqwest::Client, sess: &ActiveSession, scope: Cleanup<'_>) -> Vec<String> {
     let url = format!("http://{}/connections", sess.controller_addr);
     let Ok(resp) = http.get(url).bearer_auth(&sess.controller_secret)
         .timeout(Duration::from_millis(450)).send().await else { return Vec::new() };
     let Ok(body) = resp.json::<MihomoConnectionsResp>().await else { return Vec::new() };
-    stale_ids(body.connections.unwrap_or_default(), previous)
+    stale_ids(body.connections.unwrap_or_default(), sess, scope)
 }
 
 async fn close_connections(http: &reqwest::Client, addr: &str, secret: &str, prior: Vec<String>) {
@@ -2515,8 +2540,10 @@ mod tests {
     use super::*;
     use reqwest::header::{HeaderMap, HeaderValue, CONTENT_DISPOSITION};
 
-    #[test]
-    fn cleanup_only_touches_confirmed_unambiguous_old_connections() {
+    #[tokio::test]
+    async fn cleanup_only_touches_confirmed_unambiguous_old_connections() {
+        let (engine, _dir, _listener) = mock_engine().await;
+        let sess = engine.active_session().await.unwrap();
         let names = |names: &[&str]| Some(names.iter().map(|s| s.to_string()).collect());
         let list = || vec![
             MihomoConnItem { id: "one".into(), chains: names(&["old", "PROXY"]), ..Default::default() },
@@ -2525,8 +2552,38 @@ mod tests {
             MihomoConnItem { id: "four".into(), chains: None, ..Default::default() },
             MihomoConnItem { id: "five".into(), chains: Some(vec![]), ..Default::default() },
         ];
-        assert_eq!(stale_ids(list(), Some("old")), vec!["one"]);
-        assert_eq!(stale_ids(list(), None), vec!["one", "two"]);
+        assert_eq!(stale_ids(list(), &sess, Cleanup::Selector {
+            node: "old", groups: &["PROXY", "GLOBAL"],
+        }), vec!["one"]);
+        assert_eq!(stale_ids(list(), &sess, Cleanup::Proxied), vec!["one", "two"]);
+    }
+
+    #[tokio::test]
+    async fn mode_switch_retires_only_verification_connections_on_the_superseded_outlet() {
+        let (engine, _dir, _listener) = mock_engine().await;
+        let mut sess = engine.active_session().await.unwrap();
+        let endpoint = crate::global_rules::CHALLENGE_HOST;
+        let list = || {
+            [
+                ("widget", "CHALLENGES.Cloudflare.com.", "Orbsi-AI-2"),
+                ("global", endpoint, "GLOBAL"),
+                ("direct", endpoint, "DIRECT"),
+                ("daily", endpoint, "PROXY"),
+                ("unrelated", "challenges.cloudflare.com.example.org", "GLOBAL"),
+                ("site", "www.cloudflare.com", "Orbsi-AI-2"),
+                ("download", "download.example.org", "GLOBAL"),
+            ].into_iter().map(|(id, host, outlet)| MihomoConnItem {
+                id: id.into(),
+                chains: Some(vec![outlet.into()]),
+                metadata: MihomoConnMetadata { host: host.into(), ..Default::default() },
+                ..Default::default()
+            }).collect()
+        };
+        let rule = || Cleanup::Mode(ProxyMode::Rule);
+        assert_eq!(stale_ids(list(), &sess, rule()), ["direct"]);
+        sess.ai_group = Some("Orbsi-AI-2".into());
+        assert_eq!(stale_ids(list(), &sess, rule()), ["global", "direct"]);
+        assert_eq!(stale_ids(list(), &sess, Cleanup::Mode(ProxyMode::Global)), ["widget", "direct"]);
     }
 
     #[test]
@@ -2620,6 +2677,42 @@ mod tests {
         };
         let (_, res) = tokio::join!(mock, engine.select_ai_node(0, "Claude US", "Shared"));
         res.unwrap();
+    }
+
+    #[tokio::test]
+    async fn switching_a_shared_node_never_closes_the_other_selectors_connections() {
+        let (engine, _dir, listener) = mock_engine().await;
+        {
+            let mut state = engine.inner.lock().await;
+            let sess = state.session.as_mut().unwrap();
+            sess.ai_group = Some("Orbsi-AI-2".into());
+            sess.ai_node_map.insert("next".into(), "next".into());
+        }
+        let connections = r#"{"connections":[
+            {"id":"daily","chains":["shared","PROXY"]},
+            {"id":"ai","chains":["shared","Orbsi-AI-2"]},
+            {"id":"global","chains":["shared","GLOBAL"]},
+            {"id":"other","chains":["shared","Custom"]},
+            {"id":"new","chains":["next","Orbsi-AI-2"]}
+        ]}"#;
+        let mock = async {
+            assert!(answer(&listener, 200, connections).await.starts_with("GET /connections "));
+            assert!(answer(&listener, 204, "").await.starts_with("PUT /proxies/Orbsi-AI-2 "));
+            assert!(answer(&listener, 204, "").await.starts_with("DELETE /connections/ai "));
+        };
+        let (_, result) = tokio::join!(mock, engine.select_ai_node(0, "shared", "next"));
+        result.unwrap();
+
+        let mock = async {
+            assert!(answer(&listener, 200, connections).await.starts_with("GET /connections "));
+            assert!(answer(&listener, 204, "").await.starts_with("PUT /proxies/PROXY "));
+            assert!(answer(&listener, 204, "").await.starts_with("PUT /proxies/GLOBAL "));
+            assert!(answer(&listener, 204, "").await.starts_with("DELETE /connections/daily "));
+            assert!(answer(&listener, 204, "").await.starts_with("DELETE /connections/global "));
+            assert!(answer(&listener, 200, "{}").await.starts_with("GET /providers/rules "));
+        };
+        let (_, result) = tokio::join!(mock, engine.select_node(0, "shared", "next"));
+        result.unwrap();
     }
 
     #[tokio::test]
