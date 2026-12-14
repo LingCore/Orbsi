@@ -1,3 +1,7 @@
+#[cfg(not(target_os = "android"))]
+pub(crate) mod network;
+#[cfg(not(target_os = "android"))]
+use orbsi_core::diagnostics::{Event, Reason};
 use crate::profile_work::{self, ImportInput, LoadedProfile, PreparedImport, Refresh, RefreshKind};
 use orbsi_core::config::{
     AppPaths, AppSettings, DelayError, DelayResult, NodeItem, ProfileMeta, ProfileSource, ProxyMode, ThemeMode,
@@ -189,6 +193,8 @@ pub enum Message {
     DiagQueryChanged(String),
     ClearDiagQuery,
     CopyDiagnosticSummary,
+    #[cfg(not(target_os = "android"))]
+    Network(network::Action),
     #[cfg(target_os = "android")]
     LoadInstalledApps,
     #[cfg(target_os = "android")]
@@ -445,6 +451,8 @@ pub struct OrbsiApp {
     last_poll_mono: Option<Instant>,
     last_poll_wall: Option<SystemTime>,
     wake_recovering: bool,
+    #[cfg(not(target_os = "android"))]
+    network: network::Monitor,
 }
 
 impl OrbsiApp {
@@ -493,6 +501,8 @@ impl OrbsiApp {
         let default_ua_draft = settings.subscription_user_agent.clone().unwrap_or_default();
         let _ = paths.ensure_global_rules_file();
         let app = Self {
+            #[cfg(not(target_os = "android"))]
+            network: network::Monitor::new(paths.root.clone()),
             tx,
             view_menu_request: 0,
             mini: false,
@@ -822,6 +832,8 @@ impl OrbsiApp {
 
     pub fn update(&mut self, msg: Message) {
         match msg {
+            #[cfg(not(target_os = "android"))]
+            Message::Network(action) => self.network_action(action),
             Message::ViewMenuRequested => {
                 if !self.mini
                     && self.settings.disclaimer_accepted
@@ -904,6 +916,8 @@ impl OrbsiApp {
                     return;
                 }
                 self.quitting = true;
+                #[cfg(not(target_os = "android"))]
+                self.network.record(Event::Disconnect);
                 self.batch_probe.invalidate();
                 let engine = self.engine.clone();
                 let operation = engine.reserve_tun_operation();
@@ -1096,6 +1110,8 @@ impl OrbsiApp {
                 if gen_id != self.connect_gen {
                     return;
                 }
+                #[cfg(not(target_os = "android"))]
+                self.network.record(if result.is_ok() { Event::Connected } else { Event::ConnectFailed });
                 match result {
                     Ok(ver) => {
                         self.core_version_label = Some(format!("Mihomo {ver}"));
@@ -1150,6 +1166,8 @@ impl OrbsiApp {
                 if gen_id != self.connect_gen || probe_id != self.probe_id || !self.is_connected() {
                     return;
                 }
+                #[cfg(not(target_os = "android"))]
+                self.network.probed(delay);
                 if let Some(node) = Arc::make_mut(&mut self.nodes).iter_mut().find(|n| n.name == node_name) {
                     node.set_delay(delay);
                 }
@@ -1167,6 +1185,7 @@ impl OrbsiApp {
                     return;
                 }
                 if self.is_connected() {
+                    self.probe_id = self.probe_id.wrapping_add(1);
                     self.mode_request = Some(mode);
                     let generation = self.connect_gen;
                     let engine = self.engine.clone();
@@ -1187,6 +1206,8 @@ impl OrbsiApp {
                 match result {
                     Ok(()) => {
                         self.settings.mode = mode;
+                        #[cfg(not(target_os = "android"))]
+                        self.network.record(Event::Mode { mode });
                         self.save_settings_quiet();
                     }
                     Err(error) => self.banner_msg = Some((true, error)),
@@ -1240,6 +1261,8 @@ impl OrbsiApp {
                 if gen_id != self.connect_gen || !self.is_connected() ||
                     self.node_switch.writing.as_ref() != Some(&name) { return; }
                 self.node_switch.writing = None;
+                #[cfg(not(target_os = "android"))]
+                self.network.record(Event::NodeSwitch { ok: result.is_ok() });
                 if result.is_ok() {
                     self.settings.selected_node = Some(name);
                     self.save_settings_quiet();
@@ -1266,6 +1289,12 @@ impl OrbsiApp {
                 let settings = self.settings.clone();
                 let nodes = self.nodes.clone();
                 let live = self.is_connected();
+                #[cfg(not(target_os = "android"))]
+                {
+                    self.network.batch_live = live;
+                    self.network.counts = Default::default();
+                    self.network.record(Event::BatchStart { live, nodes: nodes.len() });
+                }
                 self.probe_id = self.probe_id.wrapping_add(1);
                 let tx = self.tx.clone();
                 self.perform(
@@ -1282,17 +1311,25 @@ impl OrbsiApp {
                 )
             }
             Message::CancelDelayTest(generation) => {
-                self.batch_probe.finish(generation);
+                if self.batch_probe.finish(generation) {
+                    #[cfg(not(target_os = "android"))]
+                    self.finish_batch(false);
+                }
             }
             Message::DelayProgress(generation, chunk) => {
                 if !self.batch_probe.accept(generation, chunk.len()) { return; }
                 let nodes = Arc::make_mut(&mut self.nodes);
                 for (index, delay) in chunk {
+                    #[cfg(not(target_os = "android"))]
+                    self.network.counts.add(delay);
                     if let Some(node) = nodes.get_mut(index) { node.set_delay(delay); }
                 }
             }
             Message::DelaysDone(generation, result) => {
-                if self.batch_probe.finish(generation) && let Err(err) = result {
+                if !self.batch_probe.finish(generation) { return; }
+                #[cfg(not(target_os = "android"))]
+                self.finish_batch(result.is_ok());
+                if let Err(err) = result {
                     self.banner_msg = Some((true, err));
                 }
             }
@@ -2538,18 +2575,24 @@ impl OrbsiApp {
                 self.last_poll_wall = Some(now_wall);
                 if woke && !self.wake_recovering {
                     self.wake_recovering = true;
+                    #[cfg(not(target_os = "android"))]
+                    self.network.record(Event::Wake);
+                    self.probe_id = self.probe_id.wrapping_add(1);
                     self.traffic_miss_count = 0;
                     self.traffic_pending = false;
                     let generation = self.connect_gen;
                     let engine = self.engine.clone();
+                    let operation = engine.current_operation();
                     return self.perform(
-                        async move { engine.recover_after_wake().await },
+                        async move { engine.recover_after_wake(operation).await },
                         move |recovered| Message::WakeRecoveryDone(generation, recovered),
                     );
                 }
                 if self.wake_recovering || self.traffic_pending {
                     return;
                 }
+                #[cfg(not(target_os = "android"))]
+                self.poll_network();
                 if self.pane == ActivePane::Diagnostics && !self.diag_loading {
                     self.diag_tick = self.diag_tick.wrapping_add(1);
                     if self.diag_tick % 2 == 0 {
@@ -2573,13 +2616,20 @@ impl OrbsiApp {
                 )
             }
             Message::WakeRecoveryDone(generation, recovered) => {
-                self.wake_recovering = false;
                 if generation != self.connect_gen || !self.is_connected() || self.quitting {
                     return;
                 }
+                self.wake_recovering = false;
                 self.last_poll_mono = Some(Instant::now());
                 self.last_poll_wall = Some(SystemTime::now());
                 self.traffic_miss_count = 0;
+                #[cfg(not(target_os = "android"))]
+                if recovered {
+                    self.check_network(Reason::Wake);
+                } else {
+                    self.restart_network(Reason::Wake);
+                }
+                #[cfg(target_os = "android")]
                 if recovered {
                     self.probe_active_node();
                 } else if let Some(raw_yaml) = self.active_raw_yaml.clone() {
@@ -2609,6 +2659,8 @@ impl OrbsiApp {
                     }
                     self.speed_history.push_back(sample.down_bytes_per_sec);
                 } else if lost {
+                    #[cfg(not(target_os = "android"))]
+                    self.network.record(Event::ControllerLost);
                     self.traffic_pending = false;
                     self.settle_mode_preference();
                     self.new_connection_generation();
@@ -2636,6 +2688,11 @@ impl OrbsiApp {
         }
     }
     fn new_connection_generation(&mut self) {
+        #[cfg(not(target_os = "android"))]
+        self.network.reset();
+        self.diag_gen = self.diag_gen.wrapping_add(1);
+        self.diag_loading = false;
+        self.diag_connections = Arc::default();
         self.applying_providers = false;
         self.batch_probe.invalidate();
         self.ai_batch_probe.invalidate();
@@ -2700,6 +2757,11 @@ impl OrbsiApp {
         let gen_id = self.connect_gen;
         self.system_proxy_warning = detect_system_proxy_warning();
         self.conn = ConnState::Connecting;
+        #[cfg(not(target_os = "android"))]
+        self.network.record(Event::Connecting {
+            mode: self.settings.mode, ipv6: self.settings.ipv6, override_dns: self.settings.override_dns,
+            builtin_rules: self.settings.use_global_rules,
+        });
         self.banner_msg = None;
         self.speed_down_bps = 0;
         self.speed_up_bps = 0;
@@ -2721,6 +2783,8 @@ impl OrbsiApp {
     }
 
     fn start_disconnect(&mut self) {
+        #[cfg(not(target_os = "android"))]
+        self.network.record(Event::Disconnect);
         self.settle_mode_preference();
         self.traffic_pending = false;
         self.wake_recovering = false;
@@ -2999,6 +3063,13 @@ impl OrbsiApp {
         } else if self.nodes.iter().all(|n| n.delay_error.is_some()) {
             let all_timed_out = self.nodes.iter().all(|n| n.delay_error == Some(DelayError::TimedOut));
             let status = if all_timed_out { "超时" } else { "失败" };
+            #[cfg(not(target_os = "android"))]
+            if self.network.session_checking() {
+                return Some("所有节点测速超时，正在复查连接…".into());
+            }
+            #[cfg(not(target_os = "android"))]
+            return Some(format!("所有节点测速{status}"));
+            #[cfg(target_os = "android")]
             Some(format!("所有节点测速{status}，请检查网络或更新订阅"))
         } else {
             Some(format!("当前节点测速{status}，可切换其他节点或重新测速"))

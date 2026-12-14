@@ -1,3 +1,5 @@
+#[cfg(not(target_os = "android"))]
+pub mod diagnostics;
 pub mod config;
 pub mod core_binary;
 pub mod global_rules;

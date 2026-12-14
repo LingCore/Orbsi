@@ -12,6 +12,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 
+#[cfg(not(target_os = "android"))]
+use crate::diagnostics::{Health, Snapshot, sample_log};
 use crate::config::{
     AppPaths, AppSettings, DEFAULT_SUBSCRIPTION_USER_AGENT, DelayError, DelayResult, NodeItem,
     ProxyMode, SubscriptionInfo, normalize_user_agent,
@@ -625,7 +627,11 @@ impl ProxyEngine {
         // Wait until Mihomo confirms TUN is active AND Windows brings the `Orbsi` Wintun adapter UP,
         // so the very first browser request / DNS lookup never races ahead of Wintun route binding.
         let ready = self.wait_tun_ready(&controller_addr, &controller_secret, Duration::from_secs(3)).await;
-        if cfg!(any(target_os = "android", target_os = "macos")) && !ready {
+        if !ready {
+            // The session has not been published yet, so stop_locked cannot find this helper.
+            if let Some(port) = helper_port {
+                let _ = self.helper_stop(port).await;
+            }
             self.stop_locked().await;
             return Err(format!("系统隧道未就绪。{}", format_mihomo_log_summary(&launch_log_path)));
         }
@@ -1186,6 +1192,10 @@ impl ProxyEngine {
         // A large offline subscription must not cost a second full pass. Reserve a
         // single wave or 5% of the batch, whichever is larger, for transient timeouts.
         let budget = std::sync::atomic::AtomicUsize::new(nodes.len().div_ceil(20).max(MAX_DELAY_PROBES));
+        // If the first endpoint is down for the whole batch, avoid declaring the
+        // remaining nodes dead after the retry budget has been consumed.
+        let primary_ok = AtomicBool::new(false);
+        let alternate_ok = AtomicBool::new(false);
         let order = (0..nodes.len()).map(|i| match i {
             0 => first,
             i if i <= first => i - 1,
@@ -1193,14 +1203,25 @@ impl ProxyEngine {
         });
         let mut pending = stream::iter(order).map(|index| {
             let node = &nodes[index];
-            let budget = &budget;
+            let (budget, primary_ok, alternate_ok) = (&budget, &primary_ok, &alternate_ok);
             async move {
-                let probe = || probe_delay(&self.http, addr, secret, &node.name, 4500, 5300);
-                let mut delay = probe().await;
-                if delay == Err(DelayError::TimedOut) &&
+                let probe = |target| probe_delay(&self.http, addr, secret, &node.name, target, 4500, 5300);
+                let alternate_first = alternate_ok.load(Ordering::Relaxed) && !primary_ok.load(Ordering::Relaxed);
+                let (target, fallback, first_ok, second_ok) = if alternate_first {
+                    (ALTERNATE_TARGET, PRIMARY_TARGET, alternate_ok, primary_ok)
+                } else {
+                    (PRIMARY_TARGET, ALTERNATE_TARGET, primary_ok, alternate_ok)
+                };
+                let mut delay = probe(target).await;
+                if delay.is_ok() {
+                    first_ok.store(true, Ordering::Relaxed);
+                } else if delay == Err(DelayError::TimedOut) &&
                     budget.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                    delay = probe().await;
+                    delay = probe(fallback).await;
+                    if delay.is_ok() {
+                        second_ok.store(true, Ordering::Relaxed);
+                    }
                 }
                 (index, delay)
             }
@@ -1227,12 +1248,12 @@ impl ProxyEngine {
     pub async fn test_single_node_delay(&self, operation: u64, node_name: &str) -> DelayResult {
         let sess = self.active_session().await.ok_or(DelayError::Failed)?;
         if !self.operation_is_current(operation) { return Err(DelayError::Failed); }
-        let probe = || probe_delay(&self.http, &sess.controller_addr, &sess.controller_secret, node_name, 5000, 5800);
-        let delay = probe().await;
+        let probe = |target| probe_delay(&self.http, &sess.controller_addr, &sess.controller_secret, node_name, target, 5000, 5800);
+        let delay = probe(PRIMARY_TARGET).await;
         if delay != Err(DelayError::TimedOut) { return delay; }
         tokio::time::sleep(Duration::from_millis(500)).await;
         if !self.operation_is_current(operation) { return delay; }
-        probe().await
+        probe(ALTERNATE_TARGET).await
     }
 
     /// Reads the latest live traffic sample (`up`, `down` bytes/s) from the session's single
@@ -1268,10 +1289,53 @@ impl ProxyEngine {
             .is_ok_and(|r| r.status().is_success())
     }
 
-    /// Recovers DNS and stale proxied connections after macOS/Windows system sleep-wake.
-    /// Returns `Ok(true)` if the existing session recovered cleanly in place, or `Ok(false)` if
-    /// the core/TUN went down and the caller should perform a silent reconnect.
-    pub async fn recover_after_wake(&self) -> bool {
+    async fn tun_enabled(&self, addr: &str, secret: &str) -> Option<bool> {
+        self.http.get(format!("http://{addr}/configs"))
+            .bearer_auth(secret)
+            .timeout(Duration::from_millis(900))
+            .send().await.ok()?.error_for_status().ok()?
+            .json::<MihomoConfigStatusResp>().await.ok()?.tun?.enable
+    }
+
+    /// Read only local signals. No internet request is made by polling or by exporting a ZIP.
+    #[cfg(not(target_os = "android"))]
+    pub async fn network_health(&self, offset: u64) -> Option<(Health, u64)> {
+        let sess = self.active_session().await?;
+        let tun_enabled = self.tun_enabled(&sess.controller_addr, &sess.controller_secret).await;
+        let traffic_fresh = self.read_one_traffic_sample().await.is_some();
+        let (log, next) = sample_log(&sess.log_path, offset)
+            .map_or((None, offset), |(log, next)| (Some(log), next));
+        Some((Health {
+            physical_up: has_operational_physical_nic(),
+            adapter_up: is_tun_adapter_up("Orbsi"),
+            tun_enabled, traffic_fresh, log,
+        }, next))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn diagnostic_snapshot(&self, settings: &AppSettings) -> Snapshot {
+        let state = self.network_health(0).await.map(|(state, _)| state);
+        Snapshot::new(settings, state)
+    }
+
+    // Keep fake-IP mappings alive. Existing sockets and cached fake addresses still need them.
+    async fn flush_core_dns(&self, sess: &ActiveSession) -> bool {
+        self.http.post(format!("http://{}/cache/dns/flush", sess.controller_addr))
+            .bearer_auth(&sess.controller_secret)
+            .timeout(Duration::from_secs(1))
+            .send().await.is_ok_and(|r| r.status().is_success())
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn flush_session_dns(&self, operation: u64) -> bool {
+        let Some(sess) = self.active_session().await else { return false };
+        if !self.operation_is_current(operation) { return false; }
+        flush_windows_dns_cache();
+        self.flush_core_dns(&sess).await
+    }
+
+    /// Only act on the session that was active when the sleep gap was observed.
+    pub async fn recover_after_wake(&self, operation: u64) -> bool {
         let started = tokio::time::Instant::now();
         while !has_operational_physical_nic() && started.elapsed() < Duration::from_secs(6) {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1281,12 +1345,20 @@ impl ProxyEngine {
         let Some(sess) = self.active_session().await else {
             return false;
         };
-        if !self.is_core_alive().await || !is_tun_adapter_up("Orbsi") {
+        if !self.operation_is_current(operation)
+            || self.tun_enabled(&sess.controller_addr, &sess.controller_secret).await != Some(true)
+            || !is_tun_adapter_up("Orbsi") {
             return false;
         }
         let stale = connection_snapshot(&self.http, &sess, None).await;
-        close_connections(&self.http, &sess.controller_addr, &sess.controller_secret, stale).await;
+        if !self.operation_is_current(operation) { return false; }
+        // Bound cleanup even with hundreds of stale sockets on a slow controller.
+        let _ = tokio::time::timeout(Duration::from_secs(2), close_connections(
+            &self.http, &sess.controller_addr, &sess.controller_secret, stale,
+        )).await;
+        if !self.operation_is_current(operation) { return false; }
         flush_windows_dns_cache();
+        self.flush_core_dns(&sess).await;
         true
     }
 
@@ -1326,26 +1398,8 @@ impl ProxyEngine {
 
     async fn wait_tun_ready(&self, addr: &str, secret: &str, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
-        let url = format!("http://{addr}/configs");
         loop {
-            let core_tun_on = match self
-                .http
-                .get(&url)
-                .bearer_auth(secret)
-                .timeout(Duration::from_millis(600))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => resp
-                    .json::<MihomoConfigStatusResp>()
-                    .await
-                    .ok()
-                    .and_then(|c| c.tun)
-                    .and_then(|t| t.enable)
-                    .unwrap_or(false),
-                _ => false,
-            };
-            if core_tun_on && is_tun_adapter_up("Orbsi") {
+            if self.tun_enabled(addr, secret).await == Some(true) && is_tun_adapter_up("Orbsi") {
                 // Brief settle beat for Windows NLA to finish activating interface DNS & routes
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 return true;
@@ -1559,14 +1613,7 @@ impl ProxyEngine {
         core_version: Option<&str>,
         connections: &[ConnectionTrace],
     ) -> String {
-        let log_path = self
-            .inner
-            .try_lock()
-            .ok()
-            .and_then(|g| g.session.as_ref().map(|s| s.log_path.clone()))
-            .unwrap_or_else(|| self.paths.runtime_log_path());
-        let log_summary = format_mihomo_log_summary(&log_path);
-        format_diagnostic_summary_inner(settings, active_node, core_version, connections, &log_summary)
+        format_diagnostic_summary_inner(settings, active_node, core_version, connections)
     }
 
     #[cfg(target_os = "macos")]
@@ -1934,7 +1981,6 @@ fn format_diagnostic_summary_inner(
     active_node: Option<&NodeItem>,
     core_version: Option<&str>,
     connections: &[ConnectionTrace],
-    log_summary: &str,
 ) -> String {
     let mut lines = vec![
         format!(
@@ -1943,7 +1989,10 @@ fn format_diagnostic_summary_inner(
             std::env::consts::OS,
             std::env::consts::ARCH
         ),
-        format!("Core: {}", core_version.unwrap_or("未连接")),
+        format!("Core: {}", core_version
+            .and_then(|v| v.trim_start_matches("Mihomo ").strip_prefix('v'))
+            .filter(|v| v.len() < 24 && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+            .unwrap_or("—")),
         format!(
             "Mode: {} | BuiltinRules: {} | OverrideDNS: {} | IPv6: {}",
             settings.mode.as_mihomo_str(),
@@ -1969,9 +2018,7 @@ fn format_diagnostic_summary_inner(
     }
     if let Some(node) = active_node {
         lines.push(format!(
-            "ActiveNode: protocol={} region={} delay={}",
-            node.protocol,
-            node.region_code,
+            "ActiveNode: delay={}",
             match (node.delay_ms, node.delay_error) {
                 (Some(ms), _) => format!("{ms}ms"),
                 (None, Some(err)) => err.label_zh().to_string(),
@@ -1989,22 +2036,6 @@ fn format_diagnostic_summary_inner(
         direct,
         reject
     ));
-    for c in connections.iter().take(8) {
-        let route_kind = if c.is_reject {
-            "REJECT"
-        } else if c.is_direct {
-            "DIRECT"
-        } else {
-            "PROXY"
-        };
-        lines.push(format!(
-            "  - [{}] {} -> {} ({})",
-            c.network, c.target, c.rule, route_kind
-        ));
-    }
-    if !log_summary.trim().is_empty() {
-        lines.push(format!("LogTail: {}", log_summary.trim()));
-    }
     lines.join("\n")
 }
 
@@ -2421,17 +2452,22 @@ fn clean_profile_title(s: &str) -> String {
     stripped.trim().to_string()
 }
 
+// Use an independent service on timeout. Both requests go through the named node.
+const PRIMARY_TARGET: &str = "https://www.gstatic.com/generate_204";
+const ALTERNATE_TARGET: &str = "https://cp.cloudflare.com/generate_204";
+
 async fn probe_delay(
     http: &reqwest::Client,
     addr: &str,
     secret: &str,
     node: &str,
+    target: &str,
     core_timeout_ms: u64,
     request_timeout_ms: u64,
 ) -> DelayResult {
     let node = urlencoding_path_segment(node);
     let url = format!(
-        "http://{addr}/proxies/{node}/delay?url=https://www.gstatic.com/generate_204&timeout={core_timeout_ms}"
+        "http://{addr}/proxies/{node}/delay?url={target}&timeout={core_timeout_ms}"
     );
     let classify = |err: reqwest::Error| {
         if err.is_timeout() || err.status() == Some(reqwest::StatusCode::GATEWAY_TIMEOUT) {
@@ -2593,8 +2629,10 @@ mod tests {
         for batch in [false, true] {
             for status in [504, 503] {
                 let mock = async {
-                    let _ = answer(&listener, status, "{}").await;
-                    if status == 504 { let _ = answer(&listener, 200, r#"{"delay":17}"#).await; }
+                    assert!(answer(&listener, status, "{}").await.contains(PRIMARY_TARGET));
+                    if status == 504 {
+                        assert!(answer(&listener, 200, r#"{"delay":17}"#).await.contains(ALTERNATE_TARGET));
+                    }
                 };
                 let probe = async {
                     if !batch { return engine.test_single_node_delay(0, "a").await; }
@@ -2609,6 +2647,55 @@ mod tests {
                 assert_eq!(got, if status == 504 { Ok(17) } else { Err(DelayError::Failed) });
             }
         }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn live_traffic_does_not_mask_failed_outbound_and_dns_recovery() {
+        let (engine, _dir, listener) = mock_engine().await;
+        engine.inner.lock().await.traffic_shared = Some(Arc::new(TrafficStreamShared::new()));
+        let session = engine.active_session().await.unwrap();
+        fs::write(&session.log_path, "level=warning msg=\"[TCP] dial PROXY i/o timeout\"\n").unwrap();
+        let mock = async {
+            assert!(answer(&listener, 200, r#"{"tun":{"enable":true}}"#).await.starts_with("GET /configs "));
+            assert!(answer(&listener, 504, "{}").await.contains(PRIMARY_TARGET));
+            assert!(answer(&listener, 504, "{}").await.contains(ALTERNATE_TARGET));
+            assert!(answer(&listener, 204, "").await.starts_with("POST /cache/dns/flush "));
+            assert!(answer(&listener, 200, r#"{"delay":24}"#).await.contains(PRIMARY_TARGET));
+        };
+        let check = async {
+            let (health, _) = engine.network_health(0).await.unwrap();
+            assert!(health.traffic_fresh);
+            assert_eq!(health.tun_enabled, Some(true));
+            assert_eq!(health.log.unwrap().proxy_timeouts, 1);
+            assert_eq!(engine.test_single_node_delay(0, "a").await, Err(DelayError::TimedOut));
+            assert!(engine.flush_core_dns(&session).await);
+            assert_eq!(engine.test_single_node_delay(0, "a").await, Ok(24));
+            engine.reserve_tun_operation();
+            assert!(!engine.flush_session_dns(0).await, "do not touch a newer connection");
+        };
+        tokio::join!(mock, check);
+    }
+
+    #[tokio::test]
+    async fn remaining_batch_uses_working_target_after_retry_budget_is_spent() {
+        let (engine, _dir, listener) = mock_engine().await;
+        let sess = engine.active_session().await.unwrap();
+        let nodes = vec![NodeItem { name: "test".into(), protocol: "test".into(),
+            region_code: "QA".into(), delay_ms: None, delay_error: None }; MAX_DELAY_PROBES + 3];
+        let mock = async {
+            for _ in 0..MAX_DELAY_PROBES {
+                assert!(answer(&listener, 504, "{}").await.contains(PRIMARY_TARGET));
+            }
+            for _ in 0..nodes.len() {
+                assert!(answer(&listener, 200, r#"{"delay":11}"#).await.contains(ALTERNATE_TARGET));
+            }
+        };
+        let mut out = Vec::new();
+        let probe = engine.measure_delays_against(&sess.controller_addr, "test", &nodes, 0, |chunk| out.extend(chunk));
+        tokio::join!(mock, probe);
+        assert_eq!(out.len(), nodes.len());
+        assert!(out.iter().all(|(_, delay)| *delay == Ok(11)));
     }
 
     #[tokio::test]
@@ -2687,11 +2774,11 @@ mod tests {
                 let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 socket.write_all(response.as_bytes()).await.unwrap();
             };
-            let (_, actual) = tokio::join!(reply, probe_delay(&client, &addr, "test", "node", 3000, 3800));
+            let (_, actual) = tokio::join!(reply, probe_delay(&client, &addr, "test", "node", PRIMARY_TARGET, 3000, 3800));
             assert_eq!(actual, expected);
         }
         // The listener remains open without replying, so the HTTP client's own deadline expires.
-        assert_eq!(probe_delay(&client, &addr, "test", "node", 3000, 100).await, Err(DelayError::TimedOut));
+        assert_eq!(probe_delay(&client, &addr, "test", "node", PRIMARY_TARGET, 3000, 100).await, Err(DelayError::TimedOut));
     }
 
     #[tokio::test]
@@ -2836,19 +2923,16 @@ mod tests {
             delay_ms: Some(128),
             delay_error: None,
         };
-        let sanitized_log = summarize_mihomo_log_text(
-            "level=error msg=\"fetch https://airport.example/sub?token=SECRET123 failed\"",
-        );
         let report = format_diagnostic_summary_inner(
             &settings,
             Some(&node),
             Some("Mihomo v1.19.34"),
             &traces,
-            &sanitized_log,
         );
         assert!(report.contains("Connections: total=3 proxy=1 direct=1 reject=1"));
-        assert!(report.contains("api.github.com:443 -> RuleSet · proxy (PROXY)"));
-        assert!(!report.contains("SECRET123"));
+        assert!(!report.contains("api.github.com"));
+        assert!(!report.contains("8.8.8.8"));
+        assert!(report.contains("Core: 1.19.34"));
         assert!(!report.contains("HK-Secret-Node-01"));
         assert!(!report.contains("my-secret-ua"));
 

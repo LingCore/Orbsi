@@ -303,6 +303,14 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
         );
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
+    // Validate the actual bundled controller endpoint before checking the routes again.
+    http.post(format!("http://{control}/cache/dns/flush"))
+        .bearer_auth("test")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     let (_association, relay) = associate(mixed);
     tokio::time::timeout(
         Duration::from_secs(4),

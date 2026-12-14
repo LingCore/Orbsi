@@ -109,6 +109,8 @@ fn banner(s: Style, nodes: bool) -> AnyElement {
                         .on_press(Ui::get().action(Message::DismissBanner))
                         .child(s.image(I::XRegular, 12., fg))
                 }));
+            #[cfg(not(target_os = "android"))]
+            let item = item.child((nodes && !dismiss).then(|| export_button(s)));
             if nodes {
                 view().px(s.p(12.)).py(s.p(3.)).child(item)
             } else {
@@ -1391,6 +1393,16 @@ fn setting_title(s: Style, icon: I, title: &str, sub: &str) -> View {
         .child(heading(s, icon, title))
         .child(s.text(sub, 11.5, s.pal.text_muted, false))
 }
+#[cfg(not(target_os = "android"))]
+fn export_button(s: Style) -> AnyElement {
+    let exporting = Ui::get().observe(|a| a.exporting());
+    dynamic(move || {
+        let busy = exporting.get();
+        chip(s, if busy { "正在导出…" } else { "导出日志 ZIP" }, None,
+            Message::Network(crate::app::network::Action::Export), true, !busy)
+    }).into_element()
+}
+
 pub fn settings(s: Style) -> AnyElement {
     let p = s.pal;
     let ui = Ui::get();
@@ -1680,36 +1692,28 @@ pub fn settings(s: Style) -> AnyElement {
             false,
             true,
         ));
+    let diag_actions = s.row(6.).flex_wrap()
+        .child(chip(s, "查看连接命中", Some(I::ArrowSquareOutDuotone),
+            Message::Navigate(ActivePane::Diagnostics), false, true))
+        .child(chip(s, "复制脱敏诊断", None, Message::CopyDiagnosticSummary, false, true));
+    #[cfg(not(target_os = "android"))]
+    let diag_actions = diag_actions.child(export_button(s));
     let diag_card = s
         .card()
         .px(s.p(12.))
         .py(s.p(9.))
-        .gap(s.p(6.))
+        .gap(s.p(8.))
         .child(setting_title(
             s,
             I::MagnifyingGlassDuotone,
             "连接与排障诊断",
-            "查看实时分流命中规则，或一键复制脱敏诊断摘要",
+            if cfg!(target_os = "android") {
+                "查看实时分流命中规则，或一键复制脱敏诊断摘要"
+            } else {
+                "导出的 ZIP 不含订阅地址、节点名称或访问记录"
+            },
         ))
-        .child(
-            s.row(6.)
-                .child(chip(
-                    s,
-                    "查看连接命中",
-                    Some(I::ArrowSquareOutDuotone),
-                    Message::Navigate(ActivePane::Diagnostics),
-                    false,
-                    true,
-                ))
-                .child(chip(
-                    s,
-                    "复制脱敏诊断",
-                    None,
-                    Message::CopyDiagnosticSummary,
-                    false,
-                    true,
-                )),
-        );
+        .child(diag_actions);
     let body = view()
         .px(s.p(14.))
         .pt(s.p(10.))
@@ -1744,8 +1748,8 @@ pub fn settings(s: Style) -> AnyElement {
     #[cfg(target_os = "android")]
     let body = body.child(app_proxy_card);
     let body = body
-        .child(ua_card)
         .child(diag_card)
+        .child(ua_card)
         .child(theme);
     #[cfg(not(target_os = "android"))]
     let body = body.child(zoom);
@@ -2177,6 +2181,15 @@ pub fn diagnostics(s: Style) -> AnyElement {
                 true,
             ));
         }
+        let actions = s.row(6.).flex_wrap()
+            .child(chip(s, if loading { "刷新中" } else { "刷新" },
+                Some(I::ArrowsClockwiseDuotone), Message::RefreshDiagnostics, false, connected && !loading))
+            .child(chip(s, "复制诊断", None, Message::CopyDiagnosticSummary, false, true));
+        #[cfg(not(target_os = "android"))]
+        let actions = actions
+            .child(connected.then(|| chip(s, "重新连接", None,
+                Message::Network(crate::app::network::Action::Reconnect), false, true)))
+            .child(export_button(s));
         view()
             .px(s.p(14.))
             .pt(s.p(10.))
@@ -2185,26 +2198,8 @@ pub fn diagnostics(s: Style) -> AnyElement {
             .border_b(s.hairline())
             .border_b_color(p.border_subtle)
             .child(banner(s, false))
-            .child(
-                s.row(6.)
-                    .child(s.text(stats, 11.5, p.text_secondary, true).flex_1().number_of_lines(1))
-                    .child(chip(
-                        s,
-                        if loading { "刷新中" } else { "刷新" },
-                        Some(I::ArrowsClockwiseDuotone),
-                        Message::RefreshDiagnostics,
-                        false,
-                        !loading,
-                    ))
-                    .child(chip(
-                        s,
-                        "复制诊断",
-                        None,
-                        Message::CopyDiagnosticSummary,
-                        true,
-                        true,
-                    )),
-            )
+            .child(s.text(stats, 11.5, p.text_secondary, true))
+            .child(actions)
             .child(filter_row)
             .child(
                 s.row(6.)
@@ -2313,7 +2308,9 @@ pub fn diagnostics(s: Style) -> AnyElement {
     .estimated_item_size(row_height)
     .empty(dynamic(move || {
         let (_, loading, err, _, connected) = state.get();
-        let msg = if let Some(err) = err {
+        let msg = if !connected && !cfg!(target_os = "android") {
+            "断网或重启后仍可导出近期日志。压缩包保存在下载文件夹，不会自动上传。".to_string()
+        } else if let Some(err) = err {
             err
         } else if loading {
             "正在读取活动连接…".to_string()

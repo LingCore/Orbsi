@@ -38,6 +38,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
 
 [target.'cfg(target_os = "android")'.dependencies]

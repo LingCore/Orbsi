@@ -1,0 +1,392 @@
+//! Desktop network monitoring, separate from the local /traffic stream.
+use super::{Message, OrbsiApp};
+use orbsi_core::{
+    config::{DelayError, DelayResult, ProxyMode},
+    diagnostics::{Counts, Event, Health, Journal, Reason},
+};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    Export,
+    Exported(Result<(), String>),
+    Reconnect,
+    Sample(u64, Option<(Health, u64)>),
+    Checked {
+        generation: u64,
+        probe: u64,
+        reason: Reason,
+        result: DelayResult,
+        link_up: bool,
+    },
+}
+
+#[derive(Default)]
+struct Session {
+    last_sample: Option<Instant>,
+    offset: u64,
+    previous: Option<Health>,
+    checking: Option<u64>,
+    last_check: Option<Instant>,
+}
+
+impl Session {
+    fn observe(&mut self, state: Health) -> Option<Reason> {
+        let previous = self.previous.replace(state);
+        if !state.physical_up {
+            return None;
+        }
+        let broken = |h: Health| !h.adapter_up || h.tun_enabled == Some(false);
+        if broken(state) && previous.is_some_and(broken) {
+            return Some(Reason::AdapterLost);
+        }
+        if previous.is_some_and(|h| !h.physical_up) {
+            return Some(Reason::NetworkReturned);
+        }
+        // Do not probe the internet on a timer. Only investigate *new* failures.
+        if state
+            .log
+            .is_some_and(|log| log.proxy_timeouts >= 3 && log.proxy_routes == 0)
+        {
+            return Some(Reason::ProxyTimeouts);
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+struct Recovery {
+    last_restart: Option<Instant>,
+    awaiting_success: bool,
+}
+
+impl Recovery {
+    fn needs_restart(link_up: bool, result: DelayResult) -> bool {
+        link_up && result == Err(DelayError::TimedOut)
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        if self.awaiting_success
+            || self
+                .last_restart
+                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(300))
+        {
+            return false;
+        }
+        self.last_restart = Some(now);
+        self.awaiting_success = true;
+        true
+    }
+}
+
+pub(super) struct Monitor {
+    journal: Journal,
+    session: Session,
+    recovery: Recovery,
+    pub counts: Counts,
+    pub batch_live: bool,
+    pub exporting: bool,
+}
+
+impl Monitor {
+    pub fn new(root: std::path::PathBuf) -> Self {
+        let journal = Journal::new(root);
+        journal.record(Event::Boot);
+        Self {
+            journal,
+            session: Session::default(),
+            recovery: Recovery::default(),
+            counts: Counts::default(),
+            batch_live: false,
+            exporting: false,
+        }
+    }
+
+    pub fn session_checking(&self) -> bool {
+        self.session.checking.is_some()
+    }
+
+    pub fn reset(&mut self) {
+        self.session = Session::default();
+    }
+
+    pub fn record(&self, event: Event) {
+        self.journal.record(event);
+    }
+
+    pub fn probed(&mut self, result: DelayResult) {
+        self.record(Event::Probe { result });
+        if result.is_ok() {
+            self.recovery.awaiting_success = false;
+        }
+    }
+}
+
+impl OrbsiApp {
+    pub(crate) fn exporting(&self) -> bool {
+        self.network.exporting
+    }
+
+    pub(super) fn poll_network(&mut self) {
+        let session = &mut self.network.session;
+        if session
+            .last_sample
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(15))
+        {
+            return;
+        }
+        session.last_sample = Some(Instant::now());
+        let offset = session.offset;
+        let generation = self.connect_gen;
+        let engine = self.engine.clone();
+        self.perform(
+            async move { engine.network_health(offset).await },
+            move |sample| Message::Network(Action::Sample(generation, sample)),
+        );
+    }
+
+    pub(super) fn finish_batch(&mut self, complete: bool) {
+        let counts = self.network.counts;
+        let live = self.network.batch_live;
+        self.network.record(Event::Batch {
+            live,
+            counts,
+            complete,
+        });
+        if complete && live && self.is_connected() {
+            if counts.ok > 0 {
+                self.network.recovery.awaiting_success = false;
+            } else if counts.all_timed_out(self.nodes.len()) {
+                self.check_network(Reason::AllTimeout);
+            }
+        }
+    }
+
+    fn ready_to_check(&self) -> bool {
+        self.is_connected()
+            && self.settings.mode != ProxyMode::Direct
+            && !self.refresh_busy()
+            && !self.wake_recovering
+    }
+
+    pub(super) fn check_network(&mut self, reason: Reason) {
+        if !self.ready_to_check() || self.network.session.checking == Some(self.probe_id) {
+            return;
+        }
+        if matches!(reason, Reason::ProxyTimeouts)
+            && self
+                .network
+                .session
+                .last_check
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        let Some(node) = self.active_node().map(|n| n.name.clone()) else {
+            return;
+        };
+        self.probe_id = self.probe_id.wrapping_add(1);
+        let probe = self.probe_id;
+        self.network.session.checking = Some(probe);
+        self.network.session.last_check = Some(Instant::now());
+        let offset = self.network.session.offset;
+        let generation = self.connect_gen;
+        let journal = self.network.journal.clone();
+        let engine = self.engine.clone();
+        let operation = engine.current_operation();
+        self.perform(
+            async move {
+                let before = engine.network_health(offset).await.map(|(state, _)| state);
+                journal.record(Event::Check { reason, before });
+                if !matches!(reason, Reason::Wake) {
+                    let ok = engine.flush_session_dns(operation).await;
+                    journal.record(Event::DnsFlush { ok });
+                }
+                let result = engine.test_single_node_delay(operation, &node).await;
+                let link_up = orbsi_core::win_net::has_operational_physical_nic();
+                Action::Checked {
+                    generation,
+                    probe,
+                    reason,
+                    result,
+                    link_up,
+                }
+            },
+            Message::Network,
+        );
+    }
+
+    pub(super) fn restart_network(&mut self, reason: Reason) {
+        if self.quitting || !self.is_connected() {
+            return;
+        }
+        let Some(raw) = self.active_raw_yaml.clone() else {
+            return;
+        };
+        let manual = matches!(reason, Reason::Manual);
+        if !manual && !self.network.recovery.allow(Instant::now()) {
+            self.network.record(Event::Backoff { reason });
+            self.banner_msg = Some((true, "连接仍异常，可在诊断页导出日志或手动重连".into()));
+            return;
+        }
+        self.network.record(Event::Reconnect { reason });
+        self.start_connect_internal(raw, manual);
+        self.banner_msg = Some((false, "正在重新建立连接…".into()));
+    }
+
+    pub(super) fn network_action(&mut self, action: Action) {
+        match action {
+            Action::Export => {
+                if self.network.exporting {
+                    return;
+                }
+                self.network.exporting = true;
+                let engine = self.engine.clone();
+                let settings = self.settings.clone();
+                let journal = self.network.journal.clone();
+                self.perform(
+                    async move {
+                        let snapshot = engine.diagnostic_snapshot(&settings).await;
+                        let path = journal.export(snapshot).await?;
+                        #[cfg(windows)]
+                        let _ = std::process::Command::new("explorer.exe")
+                            .arg("/select,")
+                            .arg(&path)
+                            .spawn();
+                        #[cfg(target_os = "macos")]
+                        let _ = std::process::Command::new("/usr/bin/open")
+                            .arg("-R")
+                            .arg(&path)
+                            .spawn();
+                        Ok(())
+                    },
+                    |result| Message::Network(Action::Exported(result)),
+                );
+            }
+            Action::Exported(result) => {
+                self.network.exporting = false;
+                self.banner_msg = Some(match result {
+                    Ok(()) => (false, "脱敏日志 ZIP 已保存到下载文件夹".into()),
+                    Err(err) => (true, err),
+                });
+            }
+            Action::Reconnect => self.restart_network(Reason::Manual),
+            Action::Sample(generation, sample) => {
+                if self.connect_gen != generation || !self.is_connected() {
+                    return;
+                }
+                let Some((state, offset)) = sample else {
+                    return;
+                };
+                self.network.session.offset = offset;
+                self.network.record(Event::Health { state });
+                match self.network.session.observe(state) {
+                    Some(Reason::AdapterLost) if self.ready_to_check() => {
+                        self.restart_network(Reason::AdapterLost)
+                    }
+                    Some(reason) => self.check_network(reason),
+                    None => {}
+                }
+            }
+            Action::Checked {
+                generation,
+                probe,
+                reason,
+                result,
+                link_up,
+            } => {
+                if generation != self.connect_gen || self.network.session.checking != Some(probe) {
+                    return;
+                }
+                self.network.session.checking = None;
+                if probe != self.probe_id || !self.ready_to_check() {
+                    return;
+                }
+                self.network.record(Event::Recheck {
+                    reason,
+                    result,
+                    physical_up: link_up,
+                });
+                if let Some(name) = self.active_node().map(|n| n.name.clone())
+                    && let Some(node) = std::sync::Arc::make_mut(&mut self.nodes)
+                        .iter_mut()
+                        .find(|n| n.name == name)
+                {
+                    node.set_delay(result);
+                }
+                if result.is_ok() {
+                    self.network.recovery.awaiting_success = false;
+                } else if Recovery::needs_restart(link_up, result) {
+                    self.restart_network(reason);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orbsi_core::diagnostics::Errors;
+
+    #[test]
+    fn healthy_controller_can_have_failed_outbound() {
+        let mut session = Session::default();
+        let mut state = Health {
+            physical_up: true,
+            adapter_up: true,
+            traffic_fresh: true,
+            tun_enabled: Some(true),
+            log: None,
+        };
+        assert!(session.observe(state).is_none());
+        state.log = Some(Errors {
+            direct_routes: 12,
+            proxy_timeouts: 3,
+            ..Default::default()
+        });
+        assert!(matches!(
+            session.observe(state),
+            Some(Reason::ProxyTimeouts)
+        ));
+        state.log.as_mut().unwrap().proxy_routes = 1;
+        assert!(session.observe(state).is_none());
+        state.physical_up = false;
+        assert!(session.observe(state).is_none());
+        state.physical_up = true;
+        assert!(matches!(
+            session.observe(state),
+            Some(Reason::NetworkReturned)
+        ));
+        state.adapter_up = false;
+        assert!(session.observe(state).is_none());
+        assert!(matches!(session.observe(state), Some(Reason::AdapterLost)));
+    }
+
+    #[test]
+    fn incomplete_or_mixed_probes_do_not_confirm_an_outage() {
+        let mut counts = Counts::default();
+        assert!(!counts.all_timed_out(0));
+        counts.add(Err(DelayError::TimedOut));
+        assert!(!counts.all_timed_out(2));
+        counts.add(Err(DelayError::TimedOut));
+        assert!(counts.all_timed_out(2));
+        counts.add(Ok(23));
+        assert!(!counts.all_timed_out(3));
+        assert!(!Recovery::needs_restart(false, Err(DelayError::TimedOut)));
+        assert!(!Recovery::needs_restart(true, Ok(23)));
+        assert!(!Recovery::needs_restart(true, Err(DelayError::Failed)));
+        assert!(Recovery::needs_restart(true, Err(DelayError::TimedOut)));
+    }
+
+    #[test]
+    fn prevent_restart_loops_even_after_cooldown_without_a_success() {
+        let now = Instant::now();
+        let mut guard = Recovery::default();
+        assert!(guard.allow(now));
+        assert!(!guard.allow(now + Duration::from_secs(601)));
+        guard.awaiting_success = false;
+        assert!(!guard.allow(now + Duration::from_secs(299)));
+        assert!(guard.allow(now + Duration::from_secs(300)));
+    }
+}
