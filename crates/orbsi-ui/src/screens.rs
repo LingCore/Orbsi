@@ -35,9 +35,11 @@ impl Chrome {
         }
     }
     fn close(self) {
-        self.menu.set(false);
-        self.pinned.set(false);
-        self.tools.set(false);
+        batch(|| {
+            self.menu.set(false);
+            self.pinned.set(false);
+            self.tools.set(false);
+        });
     }
     fn menu_hover(self, entered: bool, open: bool) {
         self.hovering.set(entered);
@@ -59,8 +61,10 @@ impl Chrome {
     }
     fn toggle_menu(self) {
         let next = !self.pinned.get_untracked();
-        self.pinned.set(next);
-        self.menu.set(next);
+        batch(|| {
+            self.pinned.set(next);
+            self.menu.set(next);
+        });
     }
     fn tools_hover(self, entered: bool) {
         self.tools_timer.update(|t| *t += 1);
@@ -513,13 +517,11 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
                     last = now;
                     let ht = (hover_t.get_untracked() + dt * if emphasized { 4.5 } else { -3.8 })
                         .clamp(0., 1.);
-                    hover_t.set(ht);
                     let mut t = morph.get_untracked()
                         + (target_morph - morph.get_untracked()) * (1. - (-16. * dt).exp());
                     if (target_morph - t).abs() < 0.004 {
                         t = target_morph
                     }
-                    morph.set(t);
                     let speed = if waiting {
                         2.6
                     } else if on {
@@ -527,10 +529,17 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
                     } else {
                         ht * 0.9 + t * 0.55
                     };
-                    if !rotating && ht == target_hover && t == target_morph {
+                    let done = !rotating && ht == target_hover && t == target_morph;
+                    batch(|| {
+                        hover_t.set(ht);
+                        morph.set(t);
+                        if !done {
+                            phase.update(|x| *x = (*x + dt * speed) % 1000.);
+                        }
+                    });
+                    if done {
                         break;
                     }
-                    phase.update(|x| *x = (*x + dt * speed) % 1000.);
                 }
             });
         }
@@ -617,27 +626,37 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
         .child(when(
             move || connected.get(),
             move || {
+                let beacon_rect = computed(move || {
+                    let (mw, mh) = hero_box.get();
+                    region.with(|reg| WorldMapCanvas::beacon_bounds(mw, mh, reg))
+                });
                 map_layer().child(
                     canvas(move || {
-                        let (mw, mh) = hero_box.get();
+                        let (_, _, size) = beacon_rect.get();
                         WorldMapCanvas {
                             palette: p,
                             connected: true,
-                            region_code: region.get(),
+                            region_code: String::new(),
                         }
-                        .beacon(mw, mh, s.scale, phase.get())
+                        .beacon_local(size, s.scale, phase.get())
                     })
-                    .w_full()
-                    .h_full(),
+                    .absolute()
+                    .left(move || s.p(beacon_rect.get().0))
+                    .top(move || s.p(beacon_rect.get().1))
+                    .w(move || s.p(beacon_rect.get().2))
+                    .h(move || s.p(beacon_rect.get().2)),
                 )
             },
         ));
-    let ai_label = ui.observe(|a| {
-        a.active_ai_node().map(|n| (n.name.clone(), n.delay_ms))
+    let active_delay = ui.observe_delays(|a| a.active_node_delay());
+    let ai_label = ui.observe_delays(|a| {
+        a.active_ai_node()
+            .map(|n| (n.name.clone(), a.active_ai_node_delay().ms))
     });
     let info = dynamic(move || {
         let (conn, node, empty, loading) = state.get();
         let ai_info = ai_label.get();
+        let nd = active_delay.get();
         let (dot, status, ink) = match conn {
             ConnState::Connected { .. } => (p.success, "已连接", p.success),
             ConnState::Connecting => (p.accent, "连接中…", p.accent),
@@ -650,18 +669,20 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
             .as_ref()
             .map(|n| n.name.as_str())
             .unwrap_or(if loading { "正在加载订阅…" } else { "尚未导入订阅配置" });
-        let delay = node.as_ref().and_then(|n| n.delay_ms);
-        let label = format_delay(delay, node.as_ref().and_then(|n| n.delay_error));
+        let truncated_name = truncate_visual(name, 28);
+        let is_trunc = truncated_name != name;
+        let delay = nd.ms;
+        let label = format_delay(delay, nd.err);
         view()
             .gap(s.p(3.))
             .child(
                 s.row(6.)
                     .child(view().w(s.p(7.)).h(s.p(7.)).rounded(s.p(3.5)).flex_none().bg(dot))
                     .child(
-                        s.text(truncate_visual(name, 28), 14.5, p.text_primary, true)
+                        s.text(truncated_name, 14.5, p.text_primary, true)
                             .flex_1()
                             .number_of_lines(1)
-                            .when(truncate_visual(name, 28) != name, |v| {
+                            .when(is_trunc, |v| {
                                 v.tooltip(
                                     s.text(name, 11.5, p.text_primary, false)
                                         .bg(p.surface_card)
@@ -707,44 +728,39 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
                     )
             }))
     });
-    let telemetry = dynamic(move || {
-        let (samples, d, u, td, tu) = values.get();
-        let on = live.get().0;
-        let down = if on { p.success } else { p.text_muted };
-        let up = if on { p.accent } else { p.text_muted };
-        let cell = |i, txt, col| {
-            s.row(3.)
-                .child(s.image(i, 11., col))
-                .child(s.text(txt, 11.5, p.text_secondary, true))
-        };
+    let telemetry = {
+        let down_col = move || if live.get().0 { p.success } else { p.text_muted };
+        let up_col = move || if live.get().0 { p.accent } else { p.text_muted };
         let totals = s
             .row(4.)
             .w(s.p(44.))
             .child(
-                canvas(
+                canvas(move || {
+                    let (_, _, _, td, tu) = values.get();
                     DonutCanvas {
                         down_total: td,
                         up_total: tu,
-                        connected: on,
+                        connected: live.get().0,
                         accent: p.accent,
                         track: p.border,
                     }
-                    .paint(12., 12., s.scale),
-                )
+                    .paint(12., 12., s.scale)
+                })
                 .w(s.p(12.))
                 .h(s.p(12.)),
             )
             .child(s.text("流量", 11.5, p.text_muted, false));
         let spark = view().w(s.p(44.)).child(
-            canvas(
+            canvas(move || {
+                let (samples, _, _, _, _) = values.get();
                 SparklineCanvas {
                     samples,
-                    connected: on,
+                    connected: live.get().0,
                     accent: p.accent,
                     muted: p.text_muted,
                 }
-                .paint(40., 12., s.scale),
-            )
+                .paint(40., 12., s.scale)
+            })
             .w(s.p(40.))
             .h(s.p(12.)),
         );
@@ -753,16 +769,54 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
             .child(
                 s.row(6.)
                     .child(spark)
-                    .child(cell(I::ArrowDownFill, format_speed(d), down).w(s.p(86.)))
-                    .child(cell(I::ArrowUpFill, format_speed(u), up)),
+                    .child(
+                        s.row(3.)
+                            .w(s.p(86.))
+                            .child(s.image(I::ArrowDownFill, 11., p.text_muted).text_color(down_col))
+                            .child(s.dyn_text(
+                                move || SharedString::from(format_speed(values.with(|v| v.1))),
+                                11.5,
+                                p.text_secondary,
+                                true,
+                            )),
+                    )
+                    .child(
+                        s.row(3.)
+                            .child(s.image(I::ArrowUpFill, 11., p.text_muted).text_color(up_col))
+                            .child(s.dyn_text(
+                                move || SharedString::from(format_speed(values.with(|v| v.2))),
+                                11.5,
+                                p.text_secondary,
+                                true,
+                            )),
+                    ),
             )
             .child(
                 s.row(6.)
                     .child(totals)
-                    .child(cell(I::ArrowDownFill, format_bytes(td), down).w(s.p(86.)))
-                    .child(cell(I::ArrowUpFill, format_bytes(tu), up)),
+                    .child(
+                        s.row(3.)
+                            .w(s.p(86.))
+                            .child(s.image(I::ArrowDownFill, 11., p.text_muted).text_color(down_col))
+                            .child(s.dyn_text(
+                                move || SharedString::from(format_bytes(values.with(|v| v.3))),
+                                11.5,
+                                p.text_secondary,
+                                true,
+                            )),
+                    )
+                    .child(
+                        s.row(3.)
+                            .child(s.image(I::ArrowUpFill, 11., p.text_muted).text_color(up_col))
+                            .child(s.dyn_text(
+                                move || SharedString::from(format_bytes(values.with(|v| v.4))),
+                                11.5,
+                                p.text_secondary,
+                                true,
+                            )),
+                    ),
             )
-    });
+    };
     if side {
         return view()
             .w(s.p(PHONE_STATUS_WIDTH))
@@ -1197,53 +1251,104 @@ pub fn mini_screen() -> AnyElement {
             .on_mouse_enter(move |_: &nsh_core::MouseEvent| hovered.set(true))
             .on_mouse_leave(move |_: &nsh_core::MouseEvent| hovered.set(false))
             .on_wheel(move |_: &nsh_core::WheelEvent| wheel())
-            .child(dynamic(move || {
-                let (on, down, up, history) = sample.get();
-                let traffic = down > 0 || up > 0;
-                let indicator = if on {
-                    p.success
-                } else if traffic {
-                    p.accent
-                } else {
-                    p.text_muted
+            .child({
+                let indicator_col = move || {
+                    sample.with(|(on, down, up, _)| {
+                        if *on {
+                            p.success
+                        } else if *down > 0 || *up > 0 {
+                            p.accent
+                        } else {
+                            p.text_muted
+                        }
+                    })
                 };
-                let dot = canvas(
+                let dot = canvas(move || {
+                    let (on, down, up, _) = sample.get();
+                    let traffic = down > 0 || up > 0;
+                    let indicator = if on {
+                        p.success
+                    } else if traffic {
+                        p.accent
+                    } else {
+                        p.text_muted
+                    };
                     GlowingDotCanvas {
                         color: indicator,
                         glow: on || traffic,
                     }
-                    .paint(11., 11., s.scale),
-                )
+                    .paint(11., 11., s.scale)
+                })
                 .w(s.p(11.))
                 .h(s.p(11.));
-                let speed = |icon, bps, col| {
-                    let (num, unit) = format_speed_parts(bps);
-                    s.row(2.)
-                        .child(s.image(icon, 10., col))
-                        .child(s.text(
-                            num,
-                            11.5,
-                            if on || bps > 0 {
-                                p.text_primary
+                let d = s
+                    .row(2.)
+                    .child(s.image(I::ArrowDownFill, 10., p.text_muted).text_color(move || {
+                        sample.with(|(on, down, _, _)| {
+                            if *on {
+                                p.success
+                            } else if *down > 0 {
+                                p.accent
                             } else {
                                 p.text_muted
-                            },
+                            }
+                        })
+                    }))
+                    .child(
+                        s.dyn_text(
+                            move || SharedString::from(format_speed_parts(sample.with(|v| v.1)).0),
+                            11.5,
+                            p.text_muted,
                             true,
-                        ))
-                        .child(s.text(unit, 11., p.text_muted, false))
-                };
-                let d = speed(
-                    I::ArrowDownFill,
-                    down,
-                    if on {
-                        p.success
-                    } else if down > 0 {
-                        p.accent
-                    } else {
-                        p.text_muted
-                    },
-                );
-                let u = speed(I::ArrowUpFill, up, if on { p.accent } else { p.text_muted });
+                        )
+                        .text_color(move || {
+                            sample.with(|(on, down, _, _)| {
+                                if *on || *down > 0 {
+                                    p.text_primary
+                                } else {
+                                    p.text_muted
+                                }
+                            })
+                        }),
+                    )
+                    .child(s.dyn_text(
+                        move || SharedString::from(format_speed_parts(sample.with(|v| v.1)).1),
+                        11.,
+                        p.text_muted,
+                        false,
+                    ));
+                let u = s
+                    .row(2.)
+                    .child(s.image(I::ArrowUpFill, 10., p.text_muted).text_color(move || {
+                        if sample.with(|v| v.0) {
+                            p.accent
+                        } else {
+                            p.text_muted
+                        }
+                    }))
+                    .child(
+                        s.dyn_text(
+                            move || SharedString::from(format_speed_parts(sample.with(|v| v.2)).0),
+                            11.5,
+                            p.text_muted,
+                            true,
+                        )
+                        .text_color(move || {
+                            sample.with(|(on, _, up, _)| {
+                                if *on || *up > 0 {
+                                    p.text_primary
+                                } else {
+                                    p.text_muted
+                                }
+                            })
+                        }),
+                    )
+                    .child(s.dyn_text(
+                        move || SharedString::from(format_speed_parts(sample.with(|v| v.2)).1),
+                        11.,
+                        p.text_muted,
+                        false,
+                    ));
                 if meter {
                     s.row(0.)
                         .h_full()
@@ -1260,7 +1365,7 @@ pub fn mini_screen() -> AnyElement {
                                 .child(
                                     s.row(1.).items_end().child(
                                         [4., 7.5, 5.5]
-                                            .map(|h| view().w(s.p(2.)).h(s.p(h)).bg(indicator)),
+                                            .map(|h| view().w(s.p(2.)).h(s.p(h)).bg(indicator_col)),
                                     ),
                                 ),
                         )
@@ -1272,14 +1377,23 @@ pub fn mini_screen() -> AnyElement {
                                 .justify_center()
                                 .pl(s.p(7.))
                                 .child(
-                                    canvas(
+                                    canvas(move || {
+                                        let (on, down, up, history) = sample.get();
+                                        let traffic = down > 0 || up > 0;
+                                        let indicator = if on {
+                                            p.success
+                                        } else if traffic {
+                                            p.accent
+                                        } else {
+                                            p.text_muted
+                                        };
                                         MiniWaveCanvas {
                                             samples: history,
                                             color: indicator,
                                             active: on || traffic,
                                         }
-                                        .paint(94., 24., scale),
-                                    )
+                                        .paint(94., 24., scale)
+                                    })
                                     .absolute()
                                     .bottom(px(0.))
                                     .left(px(0.))
@@ -1303,7 +1417,7 @@ pub fn mini_screen() -> AnyElement {
                         .child(u.w(s.p(64.)).justify_end())
                         .into_element()
                 }
-            }))
+            })
             .child(when(
                 move || hovered.get(),
                 move || {

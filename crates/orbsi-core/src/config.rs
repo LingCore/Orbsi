@@ -535,10 +535,19 @@ impl AppPaths {
         Ok(self.global_rules_file.clone())
     }
 
-    /// Ensures `global-rules.yaml` exists and reads its current contents (including any user edits).
+    /// Ensures `global-rules.yaml` exists and reads its current contents (including any user edits)
+    /// in a single disk read on the steady-state path.
     pub fn load_global_rules_yaml(&self) -> Result<String, String> {
-        let path = self.ensure_global_rules_file()?;
-        fs::read_to_string(&path).map_err(|e| format!("读取全局规则文件失败: {e}"))
+        if let Ok(existing) = fs::read_to_string(&self.global_rules_file) {
+            if !crate::global_rules::is_previous_unmodified_default(&existing) {
+                return Ok(existing);
+            }
+        }
+        atomic_write(
+            &self.global_rules_file,
+            crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.as_bytes(),
+        )?;
+        Ok(crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.to_string())
     }
 
     /// Validate the chosen document before replacing the app-private template.

@@ -176,6 +176,14 @@ fn same_source(a: &Mapping, b: &Mapping) -> bool {
         .all(|k| a.get(*k) == b.get(*k))
 }
 
+fn get_or_parse_previous<'a>(
+    slot: &'a mut Option<Option<Mapping>>,
+    raw: Option<&str>,
+) -> Option<&'a Mapping> {
+    slot.get_or_insert_with(|| raw.and_then(|s| parser::subscription_mapping(s).ok()))
+        .as_ref()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ResolveMode {
     /// Explicit import or manual refresh. Fetch every source.
@@ -221,7 +229,8 @@ pub async fn resolve_with_ua(
         });
     }
     let started = std::time::Instant::now();
-    let previous = previous.and_then(|s| parser::subscription_mapping(s).ok());
+    // Parse previous snapshot lazily — only needed for Subscription clock reuse or error fallback.
+    let mut previous_parsed: Option<Option<Mapping>> = None;
     let sources = map
         .get_mut("proxy-providers")
         .and_then(Value::as_mapping_mut)
@@ -268,8 +277,7 @@ pub async fn resolve_with_ua(
         // Keep only the trusted payload and clock, applying any new filters below.
         if mode == ResolveMode::Subscription
             && text(p, "type") == "http"
-            && let Some(old) = previous
-                .as_ref()
+            && let Some(old) = get_or_parse_previous(&mut previous_parsed, previous)
                 .and_then(providers)
                 .and_then(|m| m.get(key))
                 .and_then(Value::as_mapping)
@@ -298,6 +306,7 @@ pub async fn resolve_with_ua(
     let mut validate_nodes = !due_only;
     let mut unavailable = 0;
     let mut failure = None;
+    let mut regex_cache: HashMap<String, Regex> = HashMap::new();
     let mut results = stream::iter(jobs)
         .map(|(key, p)| {
             let client = &client;
@@ -311,7 +320,7 @@ pub async fn resolve_with_ua(
                 (key, p, loaded)
             }
         })
-        .buffer_unordered(4);
+        .buffer_unordered(12);
     while let Some((key, mut p, loaded)) = results.next().await {
         let is_file = text(&p, "type") == "file";
         let interval = p
@@ -323,7 +332,7 @@ pub async fn resolve_with_ua(
         } else {
             interval
         };
-        let filter = Filter::new(&p)?;
+        let filter = Filter::new(&p, &mut regex_cache)?;
         let loaded = loaded.and_then(|nodes| {
             if !nodes
                 .iter()
@@ -343,8 +352,7 @@ pub async fn resolve_with_ua(
             Err(err) => {
                 unavailable += 1;
                 failure = Some(err);
-                let old = previous
-                    .as_ref()
+                let old = get_or_parse_previous(&mut previous_parsed, previous)
                     .and_then(providers)
                     .and_then(|m| m.get(&key))
                     .and_then(Value::as_mapping)
@@ -368,7 +376,8 @@ pub async fn resolve_with_ua(
         sources.insert(key, Value::Mapping(p));
     }
     let next_refresh = next_refresh(&map);
-    let saved = serde_yaml_ng::to_string(&map).map_err(|_| "保存节点集合失败")?;
+    let saved = parser::serialize_yaml_or_json(&Value::Mapping(map.clone()))
+        .map_err(|_| "保存节点集合失败".to_string())?;
     let parsed = parser::parse_mapping(map).map_err(|e| failure.unwrap_or(e))?;
     Ok(Snapshot {
         parsed,
@@ -402,6 +411,15 @@ fn regex(s: &str) -> Result<Regex, String> {
         .map_err(|_| "节点筛选或重命名表达式无效".into())
 }
 
+fn regex_cached(s: &str, cache: &mut HashMap<String, Regex>) -> Result<Regex, String> {
+    if let Some(re) = cache.get(s) {
+        return Ok(re.clone());
+    }
+    let re = regex(s)?;
+    cache.insert(s.to_owned(), re.clone());
+    Ok(re)
+}
+
 struct Filter {
     include: Option<Regex>,
     exclude: Option<Regex>,
@@ -409,10 +427,10 @@ struct Filter {
 }
 
 impl Filter {
-    fn new(spec: &Mapping) -> Result<Self, String> {
-        let pattern = |k| {
+    fn new(spec: &Mapping, cache: &mut HashMap<String, Regex>) -> Result<Self, String> {
+        let mut pattern = |k| {
             let s = text(spec, k);
-            (!s.is_empty()).then(|| regex(s)).transpose()
+            (!s.is_empty()).then(|| regex_cached(s, cache)).transpose()
         };
         Ok(Self {
             include: pattern("filter")?,
@@ -429,7 +447,10 @@ impl Filter {
         let Some(node) = node.as_mapping() else {
             return Ok(false);
         };
-        let name = text(node, "name");
+        self.matches_meta(text(node, "name"), text(node, "type"))
+    }
+
+    fn matches_meta(&self, name: &str, kind: &str) -> Result<bool, String> {
         let matches = |re: &Regex| {
             re.is_match(name)
                 .map_err(|_| "节点筛选表达式过于复杂".to_string())
@@ -444,7 +465,6 @@ impl Filter {
         {
             return Ok(false);
         }
-        let kind = text(node, "type");
         Ok(!self.exclude_types.iter().any(|s| {
             s.eq_ignore_ascii_case(kind)
                 || (kind == "ss" && s == "shadowsocks")
@@ -453,7 +473,10 @@ impl Filter {
     }
 }
 
-fn overrides(p: &Mapping) -> Result<Vec<(Regex, String)>, String> {
+fn overrides(
+    p: &Mapping,
+    cache: &mut HashMap<String, Regex>,
+) -> Result<Vec<(Regex, String)>, String> {
     let Some(map) = p.get("override").and_then(Value::as_mapping) else {
         return Ok(vec![]);
     };
@@ -465,7 +488,7 @@ fn overrides(p: &Mapping) -> Result<Vec<(Regex, String)>, String> {
         for rename in renames {
             let item = rename.as_mapping().ok_or("节点重命名格式无效")?;
             pairs.push((
-                regex(text(item, "pattern"))?,
+                regex_cached(text(item, "pattern"), cache)?,
                 text(item, "target").to_owned(),
             ));
         }
@@ -521,7 +544,9 @@ pub(crate) fn expand(map: &mut Mapping) -> Result<(), String> {
     let Some(source_doc) = map.remove("proxy-providers") else {
         return Ok(());
     };
-    let sources = source_doc.as_mapping().ok_or("节点来源格式无效")?;
+    let Value::Mapping(sources) = source_doc else {
+        return Err("节点来源格式无效".into());
+    };
     let mut nodes = match map.remove("proxies") {
         Some(Value::Sequence(v)) => v,
         None | Some(Value::Null) => vec![],
@@ -540,6 +565,7 @@ pub(crate) fn expand(map: &mut Mapping) -> Result<(), String> {
     .into_iter()
     .map(String::from)
     .collect();
+    let mut next_suffix: HashMap<String, usize> = HashMap::new();
     let mut groups = match map.remove("proxy-groups") {
         Some(Value::Sequence(v)) => v,
         None | Some(Value::Null) => vec![],
@@ -550,32 +576,49 @@ pub(crate) fn expand(map: &mut Mapping) -> Result<(), String> {
             used.insert(name.trim().to_owned());
         }
     }
-    let mut ranges = HashMap::new();
+    let mut regex_cache: HashMap<String, Regex> = HashMap::new();
+    let mut ranges = HashMap::with_capacity(sources.len());
     for (key, provider) in sources {
-        let key = key.as_str().ok_or("节点来源名称无效")?;
-        let p = provider.as_mapping().ok_or("节点来源格式无效")?;
+        let Value::String(key_name) = key else {
+            return Err("节点来源名称无效".into());
+        };
+        let Value::Mapping(mut p) = provider else {
+            return Err("节点来源格式无效".into());
+        };
         let start = nodes.len();
-        let filter = Filter::new(p)?;
-        let renames = overrides(p)?;
-        for entry in payload(p) {
-            if !valid_node(entry) || !filter.matches(entry)? {
+        let filter = Filter::new(&p, &mut regex_cache)?;
+        let renames = overrides(&p, &mut regex_cache)?;
+        let entries = match p.remove("payload") {
+            Some(Value::Sequence(v)) => v,
+            _ => Vec::new(),
+        };
+        nodes.reserve(entries.len());
+        for mut node in entries {
+            if !valid_node(&node) || !filter.matches(&node)? {
                 continue;
             }
-            let mut node = entry.clone();
-            apply_overrides(&mut node, p, &renames)?;
+            apply_overrides(&mut node, &p, &renames)?;
             let name = node["name"].as_str().unwrap_or("").trim();
             if name.is_empty() {
                 continue;
             }
-            let unique = parser::deduplicate_name(name, &mut used);
+            let unique = parser::deduplicate_name_indexed(name, &mut used, &mut next_suffix);
             node["name"] = unique.into();
             nodes.push(node);
         }
-        ranges.insert(key, start..nodes.len());
+        ranges.insert(key_name, start..nodes.len());
     }
     if nodes.is_empty() {
         return Err("节点来源中没有可用节点，请检查来源和筛选条件".into());
     }
+    // Pre-extract `(name, type)` slices once so group filters never repeat YAML map lookups.
+    let node_meta: Vec<(&str, &str)> = nodes
+        .iter()
+        .map(|n| {
+            n.as_mapping()
+                .map_or(("", ""), |m| (text(m, "name"), text(m, "type")))
+        })
+        .collect();
     for group in &mut groups {
         let Some(g) = group.as_mapping_mut() else {
             continue;
@@ -615,25 +658,23 @@ pub(crate) fn expand(map: &mut Mapping) -> Result<(), String> {
                 candidates.extend(range.clone());
             }
         }
-        let filter = Filter::new(g)?;
+        let filter = Filter::new(g, &mut regex_cache)?;
         for k in ["filter", "exclude-filter", "exclude-type"] {
             g.remove(k);
         }
-        let mut names = g
-            .remove("proxies")
-            .and_then(|v| v.as_sequence().cloned())
-            .unwrap_or_default();
+        let mut names = match g.remove("proxies") {
+            Some(Value::Sequence(v)) => v,
+            _ => Vec::new(),
+        };
         let mut seen: HashSet<String> = names
             .iter()
             .filter_map(|n| n.as_str().map(str::to_owned))
             .collect();
         for i in candidates {
-            let node = &nodes[i];
-            if filter.matches(node)?
-                && let Some(name) = node.get("name").and_then(Value::as_str)
-                && seen.insert(name.to_owned())
-            {
-                names.push(name.into());
+            let (name, kind) = node_meta[i];
+            if !name.is_empty() && filter.matches_meta(name, kind)? && !seen.contains(name) {
+                seen.insert(name.to_owned());
+                names.push(Value::String(name.to_owned()));
             }
         }
         if names.is_empty() {
@@ -643,13 +684,14 @@ pub(crate) fn expand(map: &mut Mapping) -> Result<(), String> {
     }
     // A subscription may expose only filtered groups. Keep them intact; give Orbsi
     // its own selector covering every node so switching never targets a missing member.
-    let selector = parser::deduplicate_name("Orbsi", &mut used);
+    let selector = parser::deduplicate_name_indexed("Orbsi", &mut used, &mut next_suffix);
     let mut group = Mapping::new();
     group.insert("type".into(), "select".into());
     group.insert("name".into(), selector.into());
-    let names: Vec<Value> = nodes
+    let names: Vec<Value> = node_meta
         .iter()
-        .filter_map(|n| n.get("name").cloned())
+        .filter(|(name, _)| !name.is_empty())
+        .map(|(name, _)| Value::String((*name).to_owned()))
         .collect();
     group.insert("proxies".into(), Value::Sequence(names));
     groups.insert(0, Value::Mapping(group));

@@ -25,6 +25,14 @@ codegen-units = 1
 strip = true
 panic = "abort"
 
+# Keep crypto hashing and deflate decompression at full speed (~10x faster SHA-256)
+# while preserving `opt-level = "z"` for compact binary size everywhere else.
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
 [profile.quick-release]
 inherits = "release"
 lto = false

@@ -333,26 +333,35 @@ fn export(root: &Path, dir: &Path, snapshot: &Snapshot) -> io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    let mut zip = ZipWriter::new(file.as_file_mut());
-    zip.start_file("summary.json", opts)?;
-    serde_json::to_writer_pretty(&mut zip, snapshot)?;
-    zip.start_file("events.jsonl", opts)?;
-    for name in [PREVIOUS, CURRENT] {
-        let path = root.join(name);
-        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        File::open(path)?.take(LIMIT).read_to_end(&mut bytes)?;
-        // Never archive raw bytes, even if someone edited the files or killed us mid-write.
-        for line in bytes.split(|b| *b == b'\n') {
-            if let Ok(entry) = serde_json::from_slice::<Entry>(line) {
-                serde_json::to_writer(&mut zip, &entry)?;
-                zip.write_all(b"\n")?;
+    {
+        let writer = io::BufWriter::with_capacity(64 * 1024, file.as_file_mut());
+        let mut zip = ZipWriter::new(writer);
+        zip.start_file("summary.json", opts)?;
+        let summary = serde_json::to_vec_pretty(snapshot)?;
+        zip.write_all(&summary)?;
+        zip.start_file("events.jsonl", opts)?;
+        let mut line_buf = Vec::with_capacity(512);
+        for name in [PREVIOUS, CURRENT] {
+            let path = root.join(name);
+            if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            File::open(path)?.take(LIMIT).read_to_end(&mut bytes)?;
+            // Never archive raw bytes, even if someone edited the files or killed us mid-write.
+            for line in bytes.split(|b| *b == b'\n') {
+                if let Ok(entry) = serde_json::from_slice::<Entry>(line) {
+                    line_buf.clear();
+                    serde_json::to_writer(&mut line_buf, &entry)?;
+                    line_buf.push(b'\n');
+                    zip.write_all(&line_buf)?;
+                }
             }
         }
+        let mut writer = zip.finish()?;
+        writer.flush()?;
     }
-    zip.finish()?.sync_all()?;
+    file.as_file_mut().sync_all()?;
     let path = dir.join(format!("Orbsi-Diagnostics-{}.zip", snapshot.unix_ms));
     file.persist_noclobber(&path)?;
     Ok(path)

@@ -31,9 +31,10 @@ use crate::parser::{
     pick_default_node, RuntimeConfigOptions,
 };
 use crate::win_net::{
-    flush_windows_dns_cache, has_operational_physical_nic,
-    is_process_elevated, is_tun_adapter_up, query_helper_state, HelperServiceState,
+    flush_windows_dns_cache, has_operational_physical_nic, is_process_elevated, is_tun_adapter_up,
 };
+#[cfg(not(target_os = "macos"))]
+use crate::win_net::{query_helper_state, HelperServiceState};
 
 #[derive(Debug, Clone)]
 pub struct FetchedSubscription {
@@ -739,22 +740,37 @@ impl ProxyEngine {
             guard.session.take()
         };
 
+        let mut flushed_by_helper = false;
         if let Some(sess) = &session {
             // Ask Mihomo to cleanly tear down TUN adapter first
             let url = format!("http://{}/configs", sess.controller_addr);
-            let _ = self
+            let patch_ok = self
                 .http
                 .patch(&url)
                 .bearer_auth(&sess.controller_secret)
                 .json(&serde_json::json!({ "tun": { "enable": false } }))
                 .timeout(Duration::from_millis(1200))
                 .send()
-                .await;
-            tokio::time::sleep(Duration::from_millis(180)).await;
+                .await
+                .is_ok();
+            if patch_ok {
+                // Poll briefly until the TUN interface actually drops (typically 10-30ms on macOS)
+                // instead of unconditionally blocking for 180ms.
+                let wait_cap = if cfg!(windows) { 180 } else { 100 };
+                let waited_until = tokio::time::Instant::now() + Duration::from_millis(wait_cap);
+                while is_tun_adapter_up("Orbsi") && tokio::time::Instant::now() < waited_until {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
 
             if sess.using_helper {
                 if let Some(hport) = sess.helper_port {
                     let _ = self.helper_stop(hport).await;
+                    #[cfg(target_os = "macos")]
+                    {
+                        // macOS helper `stop_core()` already flushes both dscacheutil and mDNSResponder.
+                        flushed_by_helper = true;
+                    }
                 }
             }
         }
@@ -772,8 +788,8 @@ impl ProxyEngine {
         guard.vpn.take();
         drop(guard);
 
-        if session.is_some() {
-            // Flush Windows DNS cache after TUN teardown so browsers immediately resume direct DNS
+        if session.is_some() && !flushed_by_helper {
+            // Flush resolver cache after TUN teardown so browsers immediately resume direct DNS
             flush_windows_dns_cache();
         }
         #[cfg(target_os = "android")]
@@ -789,6 +805,16 @@ impl ProxyEngine {
         if self.active_session().await.is_some() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(ping) = self.helper_ping(0).await {
+                if ping.core_running {
+                    let _ = self.helper_stop(0).await;
+                }
+            }
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
         if let HelperServiceState::Running { port } = query_helper_state() {
             if let Ok(ping) = self.helper_ping(port).await {
                 if ping.core_running {
@@ -815,6 +841,17 @@ impl ProxyEngine {
             let helper_ready = if elevated {
                 true
             } else {
+                #[cfg(target_os = "macos")]
+                {
+                    if self.helper_ping(0).await.is_ok() {
+                        true
+                    } else if !Path::new(crate::helper_proto::MACOS_HELPER_PLIST_PATH).is_file() {
+                        return false;
+                    } else {
+                        false
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
                 match query_helper_state() {
                     HelperServiceState::Running { port } => self.helper_ping(port).await.is_ok(),
                     HelperServiceState::InstalledStopped => false,
@@ -827,7 +864,8 @@ impl ProxyEngine {
                 let nic_up = has_operational_physical_nic();
                 if nic_up || started.elapsed() >= nic_wait_limit {
                     // Brief settle beat for Windows DHCP/NLA routes right after logon
-                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    let settle_ms = if cfg!(windows) { 600 } else { 150 };
+                    tokio::time::sleep(Duration::from_millis(settle_ms)).await;
                     return true;
                 }
             }
@@ -835,7 +873,7 @@ impl ProxyEngine {
             if tokio::time::Instant::now() >= helper_deadline {
                 return helper_ready;
             }
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
@@ -1373,6 +1411,7 @@ impl ProxyEngine {
     ) -> Result<String, String> {
         let deadline = tokio::time::Instant::now() + timeout;
         let url = format!("http://{addr}/version");
+        let mut poll_ms = 25u64;
         loop {
             if let Ok(resp) = self
                 .http
@@ -1395,22 +1434,28 @@ impl ProxyEngine {
             if tokio::time::Instant::now() >= deadline {
                 return Err("Mihomo 内核启动超时，未能打开控制接口".to_string());
             }
-            tokio::time::sleep(Duration::from_millis(160)).await;
+            tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+            poll_ms = (poll_ms * 2).min(100);
         }
     }
 
     async fn wait_tun_ready(&self, addr: &str, secret: &str, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut poll_ms = 30u64;
         loop {
             if self.tun_enabled(addr, secret).await == Some(true) && is_tun_adapter_up("Orbsi") {
-                // Brief settle beat for Windows NLA to finish activating interface DNS & routes
-                tokio::time::sleep(Duration::from_millis(150)).await;
+                #[cfg(windows)]
+                {
+                    // Brief settle beat for Windows NLA to finish activating interface DNS & routes
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
                 return true;
             }
             if tokio::time::Instant::now() >= deadline {
                 return false;
             }
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+            poll_ms = (poll_ms * 2).min(80);
         }
     }
 
@@ -1603,6 +1648,9 @@ impl ProxyEngine {
             .await
             .map_err(|e| format!("解析连接列表失败: {e}"))?;
         let active = parse_connection_traces(body.connections.unwrap_or_default(), limit);
+        if active.len() >= limit.max(1) {
+            return Ok(active);
+        }
         let recent = read_recent_log_traces(&session.log_path, limit);
         Ok(merge_active_and_recent_traces(active, recent, limit))
     }
@@ -2084,16 +2132,21 @@ async fn connection_snapshot(http: &reqwest::Client, sess: &ActiveSession, scope
 }
 
 async fn close_connections(http: &reqwest::Client, addr: &str, secret: &str, prior: Vec<String>) {
-    for id in prior {
-        let enc_id = urlencoding_path_segment(&id);
-        let del_url = format!("http://{addr}/connections/{enc_id}");
-        let _ = http
-            .delete(&del_url)
-            .bearer_auth(secret)
-            .timeout(Duration::from_millis(800))
-            .send()
-            .await;
+    if prior.is_empty() {
+        return;
     }
+    stream::iter(prior)
+        .for_each_concurrent(24, |id| async move {
+            let enc_id = urlencoding_path_segment(&id);
+            let del_url = format!("http://{addr}/connections/{enc_id}");
+            let _ = http
+                .delete(&del_url)
+                .bearer_auth(secret)
+                .timeout(Duration::from_millis(800))
+                .send()
+                .await;
+        })
+        .await;
 }
 
 async fn refresh_empty_rule_providers(http: &reqwest::Client, addr: &str, secret: &str) {
@@ -2113,8 +2166,16 @@ async fn refresh_empty_rule_providers(http: &reqwest::Client, addr: &str, secret
     let Some(providers) = body.providers else {
         return;
     };
-    for (name, info) in providers {
-        if info.rule_count.unwrap_or(0) == 0 {
+    let empty: Vec<String> = providers
+        .into_iter()
+        .filter(|(_, info)| info.rule_count.unwrap_or(0) == 0)
+        .map(|(name, _)| name)
+        .collect();
+    if empty.is_empty() {
+        return;
+    }
+    stream::iter(empty)
+        .for_each_concurrent(12, |name| async move {
             let enc = urlencoding_path_segment(&name);
             let upd = format!("http://{addr}/providers/rules/{enc}");
             let _ = http
@@ -2123,8 +2184,8 @@ async fn refresh_empty_rule_providers(http: &reqwest::Client, addr: &str, secret
                 .timeout(Duration::from_secs(12))
                 .send()
                 .await;
-        }
-    }
+        })
+        .await;
 }
 
 const LOG_WATERMARK: u64 = 2 * 1024 * 1024;
@@ -2247,15 +2308,7 @@ pub fn validate_provider_nodes(paths: &AppPaths, raw: &str) -> Result<(), String
     let core = locate_and_verify_core(paths)?;
     let dir = tempfile::Builder::new().prefix("nodes-").tempdir_in(&paths.runtime_dir)
         .map_err(|_| "创建节点校验目录失败")?;
-    let built = build_runtime_config(raw, &RuntimeConfigOptions {
-        controller_addr: "127.0.0.1:0".into(), controller_secret: String::new(),
-        mode: ProxyMode::Rule, override_dns: false, ipv6: false, tun_enable: false,
-        selected_node: None, global_rules_yaml: None, ai_outlet: None,
-    })?;
-    let mut doc: serde_yaml_ng::Mapping = serde_yaml_ng::from_str(&built.yaml)
-        .map_err(|_| "无法解析节点集合")?;
-    doc.retain(|key, _| matches!(key.as_str(), Some("proxies" | "proxy-groups" | "rules")));
-    let yaml = serde_yaml_ng::to_string(&doc).map_err(|_| "无法生成校验配置")?;
+    let yaml = crate::parser::build_validation_config(raw)?;
     let config = dir.path().join("config.yaml");
     fs::write(&config, yaml).map_err(|_| "无法写入校验配置")?;
     let mut cmd = Command::new(core.path);

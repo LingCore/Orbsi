@@ -1,12 +1,26 @@
 use crate::{
-    app::{APP_VERSION, ActivePane, DiagFilter, Message, SITE_URL, UpdateStage},
+    app::{APP_VERSION, ActivePane, DiagFilter, Message, NodeDelay, SITE_URL, UpdateStage},
     controls::{Style, layer, spacer},
     desktop::Ui,
-    format::{format_bytes, format_delay, subscription_expiry, subscription_quota, truncate_visual},
+    format::{
+        format_bytes, format_delay, is_visually_truncated, subscription_expiry,
+        subscription_quota, truncate_visual,
+    },
     globe::{ModeSliderCanvas, OrbsiLogoCanvas, ToggleSwitchCanvas},
     icons::PhosphorIcon as I,
     theme::OrbsiPalette,
 };
+use std::collections::HashSet;
+
+#[inline]
+fn hash_key(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
 use nsh_base::button;
 use nsh_core::prelude::*;
 use orbsi_core::{
@@ -179,12 +193,21 @@ pub fn nodes(s: Style) -> AnyElement {
     let ui = Ui::get();
     let p = s.pal;
     let mode = ui.observe(|a| a.settings.mode);
-    let subhead = ui.observe(|a| {
-        let fav_count = a
-            .nodes
+    let subhead = ui.observe_delays(|a| {
+        let fav_set: HashSet<&str> = a
+            .settings
+            .favorite_nodes
             .iter()
-            .filter(|n| a.settings.is_favorite_node(&n.name))
-            .count();
+            .map(String::as_str)
+            .collect();
+        let fav_count = if fav_set.is_empty() {
+            0
+        } else {
+            a.nodes
+                .iter()
+                .filter(|n| fav_set.contains(n.name.as_str()))
+                .count()
+        };
         (
             a.active_profile()
                 .map(|p| truncate_visual(&p.name, 20))
@@ -192,7 +215,7 @@ pub fn nodes(s: Style) -> AnyElement {
             a.nodes.len(),
             a.delay_progress(),
             a.loading_initial,
-            a.nodes.iter().any(|n| n.delay_ms.is_some()),
+            a.node_delays.iter().any(|d| d.ms.is_some()),
             a.sort_by_delay,
             fav_count,
             a.favorites_only,
@@ -383,13 +406,20 @@ fn ai_outlet_bar(s: Style) -> AnyElement {
             a.active_ai_node().cloned(),
             a.ai_nodes.clone(),
             a.ai_picker_open,
-            a.ai_delay_progress(),
             a.settings.use_global_rules,
         )
     });
+    let ai_delays_memo = ui.observe_delays(|a| {
+        (
+            a.active_ai_node_delay(),
+            a.ai_delays.clone(),
+            a.ai_delay_progress(),
+        )
+    });
     dynamic(move || {
-        let (profiles, ai_profile_id, ai_node, ai_nodes, open, progress, use_global_rules) =
+        let (profiles, ai_profile_id, ai_node, ai_nodes, open, use_global_rules) =
             state.get();
+        let (ai_node_delay, _ai_delays_snap, progress) = ai_delays_memo.get();
         if profiles.is_empty() {
             return view();
         }
@@ -400,8 +430,8 @@ fn ai_outlet_bar(s: Style) -> AnyElement {
             .map(|p| p.name.as_str());
         let summary = match (ai_prof_name, ai_node.as_ref()) {
             (Some(pname), Some(node)) => {
-                let delay = node
-                    .delay_ms
+                let delay = ai_node_delay
+                    .ms
                     .map(|ms| format!(" · {ms}ms"))
                     .unwrap_or_default();
                 format!("{pname} · {}{delay}", node.name)
@@ -540,68 +570,180 @@ fn ai_outlet_bar(s: Style) -> AnyElement {
                             n > 0,
                         )),
                 );
-                let sel_name = ai_node.as_ref().map(|n| n.name.as_str());
-                let mut list_col = view().gap(s.p(3.));
-                for node in ai_nodes.iter() {
-                    let is_sel = sel_name == Some(node.name.as_str());
-                    let geo = if node.region_code == "GLOBAL" {
-                        "GL"
-                    } else {
-                        &node.region_code
-                    };
-                    let delay = format_delay(node.delay_ms, node.delay_error);
-                    let node_name = node.name.clone();
-                    list_col = list_col.child(
-                        button()
-                            .h(s.p(28.))
-                            .px(s.p(7.))
-                            .rounded(s.p(5.))
-                            .border(s.p(1.))
-                            .border_color(if is_sel { p.accent } else { p.border_subtle })
-                            .bg(if is_sel { p.row_selected_bg } else { p.window_bg })
-                            .flex_row()
-                            .items_center()
-                            .gap(s.p(5.))
-                            .hover(move |v| v.bg(p.surface_hover))
-                            .accessibility_label(format!("AI 节点 {}", node.name))
-                            .on_press(Ui::get().action(Message::SelectAiNode(node_name)))
-                            .child(
-                                view()
-                                    .w(s.p(24.))
-                                    .h(s.p(16.))
-                                    .rounded(s.p(3.))
-                                    .bg(if is_sel { p.geo_active_bg } else { p.geo_bg })
+                let sel_name = ai_node.as_ref().map(|n| n.name.clone());
+                if n > 5 {
+                    let ai_row_h = px(s.p(31.).0.round());
+                    let nodes_arc = ai_nodes.clone();
+                    let nodes_keys = ai_nodes.clone();
+                    let sel_for_list = sel_name.clone();
+                    let list = virtual_list(
+                        move || nodes_arc.len(),
+                        move |at| {
+                            let nodes_c = ai_nodes.clone();
+                            let sel_c = sel_for_list.clone();
+                            let item = computed(move || nodes_c.get(at.index()).cloned());
+                            let delay_m = computed(move || {
+                                ai_delays_memo.with(|(_, ds, _)| {
+                                    ds.get(at.index()).copied().unwrap_or_default()
+                                })
+                            });
+                            let is_sel_m = computed(move || {
+                                item.with(|n| n.as_ref().is_some_and(|n| sel_c.as_deref() == Some(n.name.as_str())))
+                            });
+                            let ui_btn = Ui::get();
+                            view().h(ai_row_h).pb(s.p(3.)).child(
+                                button()
+                                    .h(s.p(28.))
+                                    .w_full()
+                                    .px(s.p(7.))
+                                    .rounded(s.p(5.))
+                                    .border(s.p(1.))
+                                    .border_color(move || if is_sel_m.get() { p.accent } else { p.border_subtle })
+                                    .bg(move || if is_sel_m.get() { p.row_selected_bg } else { p.window_bg })
+                                    .flex_row()
                                     .items_center()
-                                    .justify_center()
-                                    .child(s.text(
-                                        geo,
+                                    .gap(s.p(5.))
+                                    .hover(move |v| v.bg(p.surface_hover))
+                                    .accessibility_label(move || {
+                                        item.with(|n| n.as_ref().map(|n| SharedString::from(format!("AI 节点 {}", n.name))))
+                                    })
+                                    .on_press(move || {
+                                        if let Some(name) = item.with_untracked(|n| n.as_ref().map(|n| n.name.clone())) {
+                                            ui_btn.send(Message::SelectAiNode(name));
+                                        }
+                                    })
+                                    .child(
+                                        view()
+                                            .w(s.p(24.))
+                                            .h(s.p(16.))
+                                            .rounded(s.p(3.))
+                                            .bg(move || if is_sel_m.get() { p.geo_active_bg } else { p.geo_bg })
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                s.dyn_text(
+                                                    move || {
+                                                        item.with(|n| {
+                                                            n.as_ref().map(|n| {
+                                                                if n.region_code == "GLOBAL" {
+                                                                    SharedString::from("GL")
+                                                                } else {
+                                                                    SharedString::from(n.region_code.clone())
+                                                                }
+                                                            }).unwrap_or_default()
+                                                        })
+                                                    },
+                                                    10.,
+                                                    p.geo_text,
+                                                    true,
+                                                )
+                                                .text_color(move || if is_sel_m.get() { p.geo_active_text } else { p.geo_text }),
+                                            ),
+                                    )
+                                    .child(
+                                        s.dyn_text(
+                                            move || {
+                                                item.with(|n| {
+                                                    n.as_ref()
+                                                        .map(|n| SharedString::from(truncate_visual(&n.name, 24)))
+                                                        .unwrap_or_default()
+                                                })
+                                            },
+                                            11.5,
+                                            p.text_secondary,
+                                            false,
+                                        )
+                                        .text_color(move || if is_sel_m.get() { p.text_primary } else { p.text_secondary })
+                                        .style_when(move || is_sel_m.get(), |st| st.font_weight(FontWeight::BOLD))
+                                        .flex_1()
+                                        .number_of_lines(1),
+                                    )
+                                    .child(s.dyn_text(
+                                        move || item.with(|n| n.as_ref().map(|n| SharedString::from(n.protocol.clone())).unwrap_or_default()),
                                         10.,
-                                        if is_sel { p.geo_active_text } else { p.geo_text },
-                                        true,
+                                        p.text_muted,
+                                        false,
+                                    ))
+                                    .child(view().w(s.p(38.)).items_end().child(
+                                        s.dyn_text(
+                                            move || {
+                                                let d = delay_m.get();
+                                                SharedString::from(format_delay(d.ms, d.err))
+                                            },
+                                            11.,
+                                            p.text_muted,
+                                            false,
+                                        )
+                                        .text_color(move || delay_color(delay_m.get().ms, p))
+                                        .style_when(move || delay_m.get().ms.is_some(), |st| st.font_weight(FontWeight::BOLD)),
                                     )),
                             )
-                            .child(
-                                s.text(
-                                    truncate_visual(&node.name, 24),
-                                    11.5,
-                                    if is_sel { p.text_primary } else { p.text_secondary },
-                                    is_sel,
-                                )
-                                .flex_1()
-                                .number_of_lines(1),
-                            )
-                            .child(s.text(&node.protocol, 10., p.text_muted, false))
-                            .child(view().w(s.p(38.)).items_end().child(s.text(
-                                delay,
-                                11.,
-                                delay_color(node.delay_ms, p),
-                                node.delay_ms.is_some(),
-                            ))),
-                    );
-                }
-                if n > 5 {
-                    drawer = drawer.child(scroll().max_h(s.p(156.)).child(list_col));
+                        },
+                    )
+                    .keys(move || nodes_keys.iter().map(|n| hash_key(&n.name)).collect::<Vec<_>>())
+                    .estimated_item_size(ai_row_h)
+                    .h(s.p(156.));
+                    drawer = drawer.child(list);
                 } else {
+                    let mut list_col = view().gap(s.p(3.));
+                    for (i, node) in ai_nodes.iter().enumerate() {
+                        let is_sel = sel_name.as_deref() == Some(node.name.as_str());
+                        let geo = if node.region_code == "GLOBAL" {
+                            "GL"
+                        } else {
+                            &node.region_code
+                        };
+                        let d = _ai_delays_snap.get(i).copied().unwrap_or_default();
+                        let delay = format_delay(d.ms, d.err);
+                        let node_name = node.name.clone();
+                        list_col = list_col.child(
+                            button()
+                                .h(s.p(28.))
+                                .px(s.p(7.))
+                                .rounded(s.p(5.))
+                                .border(s.p(1.))
+                                .border_color(if is_sel { p.accent } else { p.border_subtle })
+                                .bg(if is_sel { p.row_selected_bg } else { p.window_bg })
+                                .flex_row()
+                                .items_center()
+                                .gap(s.p(5.))
+                                .hover(move |v| v.bg(p.surface_hover))
+                                .accessibility_label(format!("AI 节点 {}", node.name))
+                                .on_press(Ui::get().action(Message::SelectAiNode(node_name)))
+                                .child(
+                                    view()
+                                        .w(s.p(24.))
+                                        .h(s.p(16.))
+                                        .rounded(s.p(3.))
+                                        .bg(if is_sel { p.geo_active_bg } else { p.geo_bg })
+                                        .items_center()
+                                        .justify_center()
+                                        .child(s.text(
+                                            geo,
+                                            10.,
+                                            if is_sel { p.geo_active_text } else { p.geo_text },
+                                            true,
+                                        )),
+                                )
+                                .child(
+                                    s.text(
+                                        truncate_visual(&node.name, 24),
+                                        11.5,
+                                        if is_sel { p.text_primary } else { p.text_secondary },
+                                        is_sel,
+                                    )
+                                    .flex_1()
+                                    .number_of_lines(1),
+                                )
+                                .child(s.text(&node.protocol, 10., p.text_muted, false))
+                                .child(view().w(s.p(38.)).items_end().child(s.text(
+                                    delay,
+                                    11.,
+                                    delay_color(d.ms, p),
+                                    d.ms.is_some(),
+                                ))),
+                        );
+                    }
                     drawer = drawer.child(list_col);
                 }
             }
@@ -622,39 +764,48 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
     let row_height = s.p(44.);
     let query = ui.observe(|a| a.node_query.clone());
     let nodes = ui.observe(|a| a.nodes.clone());
+    let delays = ui.observe_delays(|a| a.node_delays.clone());
     let sort = ui.observe(|a| a.sort_by_delay);
     let favorites = ui.observe(|a| a.settings.favorite_nodes.clone());
+    let fav_set_memo = computed(move || {
+        favorites.with(|favs| favs.iter().cloned().collect::<HashSet<String>>())
+    });
     let fav_only = ui.observe(|a| a.favorites_only);
     // Keep only indices for the filtered order; the model and the visible rows share one snapshot.
+    // Crucially, when `sort_by_delay == false`, this memo does NOT read `delays`, so 2,500-node
+    // latency sweeps trigger ZERO re-filtering, ZERO re-sorting, and ZERO key-list rebuilds.
     let rows = computed(move || {
         let q = query.with(|text| text.trim().to_lowercase());
         let all = nodes.get();
-        let favs = favorites.get();
+        let fav_set = fav_set_memo.get();
         let only_fav = fav_only.get();
-        let is_fav = |name: &str| favs.iter().any(|f| f == name);
-        let mut order: Vec<_> = (0..all.len())
+        let mut order: Vec<usize> = (0..all.len())
             .filter(|&i| {
                 let n = &all[i];
-                if only_fav && !is_fav(&n.name) {
+                if only_fav && !fav_set.contains(&n.name) {
                     return false;
                 }
                 q.is_empty()
-                    || [&n.name, &n.region_code, &n.protocol]
-                        .iter()
-                        .any(|v| v.to_lowercase().contains(&q))
+                    || n.name.to_lowercase().contains(&q)
+                    || n.region_code.to_lowercase().contains(&q)
+                    || n.protocol.to_lowercase().contains(&q)
             })
             .collect();
         let by_delay = sort.get();
-        if by_delay || !favs.is_empty() {
-            order.sort_by_key(|&i| {
-                let n = &all[i];
-                let pinned = is_fav(&n.name);
-                if by_delay {
-                    (!pinned, n.delay_ms.is_none(), n.delay_error.is_some(), n.delay_ms)
-                } else {
-                    (!pinned, false, false, None)
-                }
+        if by_delay {
+            let d = delays.get();
+            order.sort_by_cached_key(|&i| {
+                let pinned = fav_set.contains(&all[i].name);
+                let nd = d.get(i).copied().unwrap_or_default();
+                (!pinned, nd.ms.is_none(), nd.err.is_some(), nd.ms)
             });
+        } else if !fav_set.is_empty() {
+            // O(N) stable partition puts favorites first without O(N log N) sorting.
+            let (mut pinned, rest): (Vec<_>, Vec<_>) = order
+                .into_iter()
+                .partition(|&i| fav_set.contains(&all[i].name));
+            pinned.extend(rest);
+            order = pinned;
         }
         (all, order)
     });
@@ -683,137 +834,214 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
     let list = virtual_list(
         move || rows.with(|(_, order)| order.len()),
         move |at| {
+            // Build the row component skeleton ONCE per recycled cell and bind dynamic slots
+            // reactively so `virtual_list` reuses mounted Button components across scrolls/ticks.
+            let row_idx = computed(move || rows.with(|(_, order)| order.get(at.index()).copied()));
             let row = computed(move || {
-                rows.with(|(all, order)| order.get(at.index()).map(|&i| all[i].clone()))
+                row_idx.get().and_then(|i| {
+                    rows.with(|(all, _)| all.get(i).cloned())
+                })
+            });
+            let delay = computed(move || {
+                row_idx
+                    .get()
+                    .map(|i| delays.with(|d| d.get(i).copied().unwrap_or_default()))
+                    .unwrap_or_default()
             });
             let active = computed(move || {
                 selected.with(|sel| {
                     row.with(|n| n.as_ref().is_some_and(|n| sel.as_ref() == Some(&n.name)))
                 })
             });
-            dynamic(move || {
-                row.get().map(|n| {
-                    let active = active.get();
-                    let name = n.name;
-                    let geo = if n.region_code == "GLOBAL" {
-                        "GL"
-                    } else {
-                        &n.region_code
-                    };
-                    let fg = if active {
-                        p.geo_active_text
-                    } else {
-                        p.geo_text
-                    };
-                    let bg = if active { p.geo_active_bg } else { p.geo_bg };
-                    let delay = format_delay(n.delay_ms, n.delay_error);
-                    let geo = view()
-                        .w(s.p(28.))
-                        .h(s.p(19.))
+            let is_fav = computed(move || {
+                row.with(|n| {
+                    n.as_ref()
+                        .is_some_and(|n| fav_set_memo.with(|favs| favs.contains(&n.name)))
+                })
+            });
+            let ui_sel = Ui::get();
+            let ui_fav = Ui::get();
+            let geo = view()
+                .w(s.p(28.))
+                .h(s.p(19.))
+                .rounded(s.p(4.))
+                .bg(move || if active.get() { p.geo_active_bg } else { p.geo_bg })
+                .items_center()
+                .justify_center()
+                .child(
+                    s.dyn_text(
+                        move || {
+                            row.with(|n| {
+                                n.as_ref()
+                                    .map(|n| {
+                                        if n.region_code == "GLOBAL" {
+                                            SharedString::from("GL")
+                                        } else {
+                                            SharedString::from(n.region_code.clone())
+                                        }
+                                    })
+                                    .unwrap_or_default()
+                            })
+                        },
+                        10.5,
+                        p.geo_text,
+                        true,
+                    )
+                    .text_color(move || if active.get() { p.geo_active_text } else { p.geo_text }),
+                );
+            let content = s
+                .row(7.)
+                .flex_1()
+                .pl(s.p(11.))
+                .pr(s.p(4.))
+                .child(geo.mr(s.p(1.)))
+                .child(
+                    s.dyn_text(
+                        move || {
+                            row.with(|n| {
+                                n.as_ref()
+                                    .map(|n| SharedString::from(truncate_visual(&n.name, 34)))
+                                    .unwrap_or_default()
+                            })
+                        },
+                        12.5,
+                        p.text_secondary,
+                        false,
+                    )
+                    .text_color(move || if active.get() { p.text_primary } else { p.text_secondary })
+                    .style_when(move || active.get(), |st| st.font_weight(FontWeight::BOLD))
+                    .number_of_lines(1)
+                    .flex_1(),
+                )
+                .child(
+                    view()
+                        .px(s.p(6.))
+                        .py(s.p(1.5))
                         .rounded(s.p(4.))
-                        .bg(bg)
-                        .items_center()
-                        .justify_center()
-                        .child(s.text(geo, 10.5, fg, true));
-                    let is_fav = favorites.with(|favs| favs.iter().any(|f| f == &name));
-                    let fav_name = name.clone();
-                    let content = s
-                        .row(7.)
-                        .flex_1()
-                        .pl(s.p(11.))
-                        .pr(s.p(4.))
-                        .child(geo.mr(s.p(1.)))
-                        .child(
-                            s.text(
-                                truncate_visual(&name, 34),
-                                12.5,
-                                if active {
-                                    p.text_primary
-                                } else {
-                                    p.text_secondary
-                                },
-                                active,
-                            )
-                            .number_of_lines(1)
-                            .flex_1(),
-                        )
-                        .child(
-                            view()
-                                .px(s.p(6.))
-                                .py(s.p(1.5))
-                                .rounded(s.p(4.))
-                                .bg(p.pill_bg)
-                                .child(s.text(n.protocol, 10., p.text_muted, false)),
-                        )
-                        .child(view().w(s.p(46.)).items_end().child(s.text(
-                            delay,
+                        .bg(p.pill_bg)
+                        .child(s.dyn_text(
+                            move || {
+                                row.with(|n| {
+                                    n.as_ref()
+                                        .map(|n| SharedString::from(n.protocol.clone()))
+                                        .unwrap_or_default()
+                                })
+                            },
+                            10.,
+                            p.text_muted,
+                            false,
+                        )),
+                )
+                .child(
+                    view().w(s.p(46.)).items_end().child(
+                        s.dyn_text(
+                            move || {
+                                let d: NodeDelay = delay.get();
+                                SharedString::from(format_delay(d.ms, d.err))
+                            },
                             11.5,
-                            delay_color(n.delay_ms, p),
-                            n.delay_ms.is_some(),
-                        )));
-                    let select_btn = button()
-                        .selected(active)
-                        .accessibility_label(name.clone())
-                        .when(truncate_visual(&name, 34) != name, |v| {
-                            v.tooltip(
-                                s.text(name.clone(), 11.5, p.text_primary, false)
-                                    .bg(p.surface_card)
-                                    .px(s.p(6.))
-                                    .py(s.p(2.)),
+                            p.text_muted,
+                            false,
+                        )
+                        .text_color(move || delay_color(delay.get().ms, p))
+                        .style_when(move || delay.get().ms.is_some(), |st| st.font_weight(FontWeight::BOLD)),
+                    ),
+                );
+            let select_btn = button()
+                .selected(move || active.get())
+                .accessibility_label(move || {
+                    row.with(|n| n.as_ref().map(|n| SharedString::from(n.name.clone())))
+                })
+                .tooltip(
+                    when(
+                        move || {
+                            row.with(|n| {
+                                n.as_ref()
+                                    .is_some_and(|n| is_visually_truncated(&n.name, 34))
+                            })
+                        },
+                        move || {
+                            s.dyn_text(
+                                move || {
+                                    row.with(|n| {
+                                        n.as_ref()
+                                            .map(|n| SharedString::from(n.name.clone()))
+                                            .unwrap_or_default()
+                                    })
+                                },
+                                11.5,
+                                p.text_primary,
+                                false,
                             )
-                        })
-                        .flex_1()
+                            .bg(p.surface_card)
+                            .px(s.p(6.))
+                            .py(s.p(2.))
+                        },
+                    )
+                    .into_element(),
+                )
+                .flex_1()
+                .h_full()
+                .flex_row()
+                .items_center()
+                .hover(move |v| v.bg(p.surface_hover))
+                .on_press(move || {
+                    if let Some(name) = row.with_untracked(|n| n.as_ref().map(|n| n.name.clone())) {
+                        ui_sel.send(Message::SelectNode(name));
+                    }
+                })
+                .child(
+                    view()
                         .h_full()
-                        .flex_row()
-                        .items_center()
-                        .hover(move |v| v.bg(p.surface_hover))
-                        .on_press(Ui::get().action(Message::SelectNode(name)))
-                        .child(view().h_full().w(s.p(3.)).bg(if active {
-                            p.accent
-                        } else {
-                            p.window_bg
-                        }))
-                        .child(content);
-                    let fav_btn = button()
-                        .w(s.p(28.))
-                        .h_full()
-                        .mr(s.p(8.))
-                        .items_center()
-                        .justify_center()
-                        .accessibility_label(if is_fav { "取消收藏节点" } else { "收藏节点" })
-                        .hover(move |v| v.bg(p.surface_hover))
-                        .on_press(Ui::get().action(Message::ToggleFavoriteNode(fav_name)))
-                        .child(s.image(
-                            I::HeartDuotone,
-                            13.,
-                            if is_fav {
+                        .w(s.p(3.))
+                        .bg(move || if active.get() { p.accent } else { p.window_bg }),
+                )
+                .child(content);
+            let fav_btn = button()
+                .w(s.p(28.))
+                .h_full()
+                .mr(s.p(8.))
+                .items_center()
+                .justify_center()
+                .accessibility_label(move || {
+                    Some(SharedString::from(if is_fav.get() {
+                        "取消收藏节点"
+                    } else {
+                        "收藏节点"
+                    }))
+                })
+                .hover(move |v| v.bg(p.surface_hover))
+                .on_press(move || {
+                    if let Some(name) = row.with_untracked(|n| n.as_ref().map(|n| n.name.clone())) {
+                        ui_fav.send(Message::ToggleFavoriteNode(name));
+                    }
+                })
+                .child(
+                    s.image(I::HeartDuotone, 13., p.text_muted)
+                        .text_color(move || {
+                            if is_fav.get() {
                                 p.danger
                             } else {
                                 p.text_muted.opacity(0.45)
-                            },
-                        ));
-                    view()
-                        .h(row_height)
-                        .border_b(s.hairline())
-                        .border_b_color(p.border_subtle)
-                        .flex_row()
-                        .items_center()
-                        .bg(if active {
-                            p.row_selected_bg
-                        } else {
-                            p.window_bg
-                        })
-                        .child(select_btn)
-                        .child(fav_btn)
-                })
-            })
+                            }
+                        }),
+                );
+            view()
+                .h(row_height)
+                .border_b(s.hairline())
+                .border_b_color(p.border_subtle)
+                .flex_row()
+                .items_center()
+                .bg(move || if active.get() { p.row_selected_bg } else { p.window_bg })
+                .child(select_btn)
+                .child(fav_btn)
         },
     )
     .keys(move || {
         rows.with(|(all, order)| {
             order
                 .iter()
-                .map(|&i| all[i].name.clone())
+                .map(|&i| hash_key(&all[i].name))
                 .collect::<Vec<_>>()
         })
     });
@@ -2234,76 +2462,153 @@ pub fn diagnostics(s: Style) -> AnyElement {
             let item = computed(move || {
                 rows.with(|(all, idx)| idx.get(at.index()).map(|&i| all[i].clone()))
             });
-            dynamic(move || {
-                item.get().map(|c| {
-                    let (badge_fg, badge_bg) = if c.is_reject {
-                        (p.danger, p.danger_soft)
-                    } else if c.is_direct {
-                        (p.success, p.success_soft)
-                    } else {
-                        (p.accent, p.accent_soft)
-                    };
-                    let outbound_label = truncate_visual(&c.outbound, 12);
-                    let (traffic, traffic_ink) = if c.is_active {
-                        (
-                            format!(
-                                "↓{} ↑{}",
-                                format_bytes(c.download),
-                                format_bytes(c.upload)
-                            ),
-                            p.text_muted,
-                        )
-                    } else if c.is_reject {
-                        ("已拦截".to_string(), p.danger)
-                    } else {
-                        ("已结束".to_string(), p.text_muted)
-                    };
-                    view()
-                        .h(row_height)
-                        .px(s.p(14.))
-                        .justify_center()
-                        .gap(s.p(3.))
-                        .border_b(s.hairline())
-                        .border_b_color(p.border_subtle)
+            view()
+                .h(row_height)
+                .px(s.p(14.))
+                .justify_center()
+                .gap(s.p(3.))
+                .border_b(s.hairline())
+                .border_b_color(p.border_subtle)
+                .child(
+                    s.row(5.)
                         .child(
-                            s.row(5.)
+                            s.dyn_text(
+                                move || {
+                                    item.with(|c| {
+                                        c.as_ref()
+                                            .map(|c| SharedString::from(truncate_visual(&c.target, 38)))
+                                            .unwrap_or_default()
+                                    })
+                                },
+                                12.,
+                                p.text_primary,
+                                true,
+                            )
+                            .flex_1()
+                            .number_of_lines(1),
+                        )
+                        .child(
+                            view()
+                                .px(s.p(5.))
+                                .py(s.p(1.))
+                                .rounded(s.p(4.))
+                                .bg(p.pill_bg)
+                                .child(s.dyn_text(
+                                    move || {
+                                        item.with(|c| {
+                                            c.as_ref()
+                                                .map(|c| SharedString::from(c.network.clone()))
+                                                .unwrap_or_default()
+                                        })
+                                    },
+                                    10.,
+                                    p.text_muted,
+                                    false,
+                                )),
+                        )
+                        .child(
+                            view()
+                                .px(s.p(5.))
+                                .py(s.p(1.))
+                                .rounded(s.p(4.))
+                                .bg(move || {
+                                    item.with(|c| match c.as_ref() {
+                                        Some(c) if c.is_reject => p.danger_soft,
+                                        Some(c) if c.is_direct => p.success_soft,
+                                        _ => p.accent_soft,
+                                    })
+                                })
                                 .child(
-                                    s.text(truncate_visual(&c.target, 38), 12., p.text_primary, true)
-                                        .flex_1()
-                                        .number_of_lines(1),
-                                )
-                                .child(
-                                    view()
-                                        .px(s.p(5.))
-                                        .py(s.p(1.))
-                                        .rounded(s.p(4.))
-                                        .bg(p.pill_bg)
-                                        .child(s.text(c.network, 10., p.text_muted, false)),
-                                )
-                                .child(
-                                    view()
-                                        .px(s.p(5.))
-                                        .py(s.p(1.))
-                                        .rounded(s.p(4.))
-                                        .bg(badge_bg)
-                                        .child(s.text(outbound_label, 10., badge_fg, true)),
+                                    s.dyn_text(
+                                        move || {
+                                            item.with(|c| {
+                                                c.as_ref()
+                                                    .map(|c| {
+                                                        SharedString::from(truncate_visual(
+                                                            &c.outbound,
+                                                            12,
+                                                        ))
+                                                    })
+                                                    .unwrap_or_default()
+                                            })
+                                        },
+                                        10.,
+                                        p.accent,
+                                        true,
+                                    )
+                                    .text_color(move || {
+                                        item.with(|c| match c.as_ref() {
+                                            Some(c) if c.is_reject => p.danger,
+                                            Some(c) if c.is_direct => p.success,
+                                            _ => p.accent,
+                                        })
+                                    }),
                                 ),
+                        ),
+                )
+                .child(
+                    s.row(6.)
+                        .child(
+                            s.dyn_text(
+                                move || {
+                                    item.with(|c| {
+                                        c.as_ref()
+                                            .map(|c| SharedString::from(truncate_visual(&c.rule, 34)))
+                                            .unwrap_or_default()
+                                    })
+                                },
+                                11.,
+                                p.text_muted,
+                                false,
+                            )
+                            .flex_1()
+                            .number_of_lines(1),
                         )
                         .child(
-                            s.row(6.)
-                                .child(
-                                    s.text(truncate_visual(&c.rule, 34), 11., p.text_muted, false)
-                                        .flex_1()
-                                        .number_of_lines(1),
-                                )
-                                .child(s.text(traffic, 11., traffic_ink, !c.is_active && c.is_reject)),
-                        )
-                })
-            })
+                            s.dyn_text(
+                                move || {
+                                    item.with(|c| match c.as_ref() {
+                                        Some(c) if c.is_active => SharedString::from(format!(
+                                            "↓{} ↑{}",
+                                            format_bytes(c.download),
+                                            format_bytes(c.upload)
+                                        )),
+                                        Some(c) if c.is_reject => SharedString::from("已拦截"),
+                                        Some(_) => SharedString::from("已结束"),
+                                        None => SharedString::default(),
+                                    })
+                                },
+                                11.,
+                                p.text_muted,
+                                false,
+                            )
+                            .text_color(move || {
+                                item.with(|c| {
+                                    if c.as_ref().is_some_and(|c| !c.is_active && c.is_reject) {
+                                        p.danger
+                                    } else {
+                                        p.text_muted
+                                    }
+                                })
+                            })
+                            .style_when(
+                                move || {
+                                    item.with(|c| {
+                                        c.as_ref().is_some_and(|c| !c.is_active && c.is_reject)
+                                    })
+                                },
+                                |st| st.font_weight(FontWeight::BOLD),
+                            ),
+                        ),
+                )
         },
     )
     .keys(move || {
-        rows.with(|(all, idx)| idx.iter().map(|&i| all[i].id.clone()).collect::<Vec<_>>())
+        rows.with(|(all, idx)| {
+            idx.iter()
+                .map(|&i| hash_key(&all[i].id))
+                .collect::<Vec<_>>()
+        })
     })
     .estimated_item_size(row_height)
     .empty(dynamic(move || {
@@ -2344,17 +2649,19 @@ pub fn app_proxy(s: Style) -> AnyElement {
     let dirty = ui.observe(|a| a.app_proxy_dirty && a.is_connected());
     let query = ui.observe(|a| a.app_proxy_query.clone());
 
+    let chosen_set_memo = computed(move || {
+        selected_pkgs.with(|chosen| chosen.iter().cloned().collect::<HashSet<String>>())
+    });
+
     let rows = computed(move || {
         let all = apps.get();
-        let chosen = selected_pkgs.get();
+        let chosen = chosen_set_memo.get();
         let include_sys = show_sys.get();
         let q = query.with(|t| t.trim().to_lowercase());
-        let is_selected = |pkg: &str| chosen.binary_search_by(|p| p.as_str().cmp(pkg)).is_ok()
-            || chosen.iter().any(|p| p == pkg);
         let mut order: Vec<usize> = (0..all.len())
             .filter(|&i| {
                 let app = &all[i];
-                let sel = is_selected(&app.package_name);
+                let sel = chosen.contains(&app.package_name);
                 if !include_sys && app.is_system && !sel {
                     return false;
                 }
@@ -2364,7 +2671,7 @@ pub fn app_proxy(s: Style) -> AnyElement {
             })
             .collect();
         if q.is_empty() {
-            order.sort_by_key(|&i| (!is_selected(&all[i].package_name), all[i].is_system));
+            order.sort_by_cached_key(|&i| (!chosen.contains(&all[i].package_name), all[i].is_system));
         }
         (all, order)
     });
@@ -2507,77 +2814,109 @@ pub fn app_proxy(s: Style) -> AnyElement {
                     let item = computed(move || {
                         rows.with(|(all, order)| order.get(at.index()).map(|&i| all[i].clone()))
                     });
-                    dynamic(move || {
-                        item.get().map(|app| {
-                            let checked = selected_pkgs
-                                .with(|chosen| chosen.iter().any(|p| p == &app.package_name));
-                            let pkg = app.package_name.clone();
-                            button()
-                                .h(row_height)
-                                .px(s.p(12.))
-                                .flex_row()
-                                .items_center()
-                                .gap(s.p(8.))
-                                .border_b(s.p(1.))
-                                .border_b_color(p.border_subtle)
-                                .bg(if checked { p.row_selected_bg } else { p.window_bg })
-                                .selected(checked)
-                                .accessibility_label(format!("{} {}", app.label, app.package_name))
-                                .on_press(Ui::get().action(Message::ToggleAppProxyPackage(pkg)))
+                    let checked_m = computed(move || {
+                        item.with(|a| {
+                            a.as_ref().is_some_and(|app| {
+                                chosen_set_memo.with(|chosen| chosen.contains(&app.package_name))
+                            })
+                        })
+                    });
+                    let ui_app = Ui::get();
+                    button()
+                        .h(row_height)
+                        .px(s.p(12.))
+                        .flex_row()
+                        .items_center()
+                        .gap(s.p(8.))
+                        .border_b(s.p(1.))
+                        .border_b_color(p.border_subtle)
+                        .bg(move || if checked_m.get() { p.row_selected_bg } else { p.window_bg })
+                        .selected(move || checked_m.get())
+                        .accessibility_label(move || {
+                            item.with(|a| {
+                                a.as_ref().map(|app| {
+                                    SharedString::from(format!("{} {}", app.label, app.package_name))
+                                })
+                            })
+                        })
+                        .on_press(move || {
+                            if let Some(pkg) = item.with_untracked(|a| a.as_ref().map(|app| app.package_name.clone())) {
+                                ui_app.send(Message::ToggleAppProxyPackage(pkg));
+                            }
+                        })
+                        .child(
+                            view()
+                                .flex_1()
+                                .gap(s.p(2.))
                                 .child(
-                                    view()
-                                        .flex_1()
-                                        .gap(s.p(2.))
+                                    s.row(5.)
                                         .child(
-                                            s.row(5.)
-                                                .child(
-                                                    s.text(
-                                                        truncate_visual(&app.label, 24),
-                                                        13.,
-                                                        p.text_primary,
-                                                        checked,
-                                                    )
-                                                    .number_of_lines(1),
-                                                )
-                                                .child(app.is_system.then(|| {
-                                                    view()
-                                                        .px(s.p(4.))
-                                                        .py(s.p(1.))
-                                                        .rounded(s.p(4.))
-                                                        .bg(p.pill_bg)
-                                                        .child(s.text("系统", 10., p.text_muted, false))
-                                                })),
-                                        )
-                                        .child(
-                                            s.text(
-                                                truncate_visual(&app.package_name, 34),
-                                                11.,
-                                                p.text_muted,
+                                            s.dyn_text(
+                                                move || {
+                                                    item.with(|a| {
+                                                        a.as_ref()
+                                                            .map(|app| SharedString::from(truncate_visual(&app.label, 24)))
+                                                            .unwrap_or_default()
+                                                    })
+                                                },
+                                                13.,
+                                                p.text_primary,
                                                 false,
                                             )
+                                            .style_when(
+                                                move || checked_m.get(),
+                                                |st| st.font_weight(FontWeight::BOLD),
+                                            )
                                             .number_of_lines(1),
-                                        ),
+                                        )
+                                        .child(when(
+                                            move || item.with(|a| a.as_ref().is_some_and(|app| app.is_system)),
+                                            move || {
+                                                view()
+                                                    .px(s.p(4.))
+                                                    .py(s.p(1.))
+                                                    .rounded(s.p(4.))
+                                                    .bg(p.pill_bg)
+                                                    .child(s.text("系统", 10., p.text_muted, false))
+                                            },
+                                        )),
                                 )
-                                .child(if checked {
-                                    s.image(I::CheckCircleFill, 18., p.accent).into_element()
-                                } else {
-                                    view()
-                                        .w(s.p(16.))
-                                        .h(s.p(16.))
-                                        .rounded(s.p(8.))
-                                        .border(s.p(1.5))
-                                        .border_color(p.border)
-                                        .into_element()
-                                })
-                        })
-                    })
+                                .child(
+                                    s.dyn_text(
+                                        move || {
+                                            item.with(|a| {
+                                                a.as_ref()
+                                                    .map(|app| SharedString::from(truncate_visual(&app.package_name, 34)))
+                                                    .unwrap_or_default()
+                                            })
+                                        },
+                                        11.,
+                                        p.text_muted,
+                                        false,
+                                    )
+                                    .number_of_lines(1),
+                                ),
+                        )
+                        .child(dynamic(move || {
+                            if checked_m.get() {
+                                s.image(I::CheckCircleFill, 18., p.accent).into_element()
+                            } else {
+                                view()
+                                    .w(s.p(16.))
+                                    .h(s.p(16.))
+                                    .rounded(s.p(8.))
+                                    .border(s.p(1.5))
+                                    .border_color(p.border)
+                                    .into_element()
+                            }
+                        }))
                 },
             )
             .keys(move || {
                 rows.with(|(all, order)| {
                     order
                         .iter()
-                        .map(|&i| all[i].package_name.clone())
+                        .map(|&i| hash_key(&all[i].package_name))
                         .collect::<Vec<_>>()
                 })
             })

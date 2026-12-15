@@ -1,11 +1,23 @@
 use crate::global_rules::DEFAULT_GLOBAL_RULES_YAML;
 use serde_yaml_ng::{Mapping, Value};
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 const FILE: &str = "BundleMRS.7z";
 const ARCHIVE: &[u8] = include_bytes!("../rules/BundleMRS.7z");
 const SOURCE: &str = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/";
+
+fn bundled_urls() -> &'static HashSet<&'static str> {
+    static URLS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    URLS.get_or_init(|| {
+        DEFAULT_GLOBAL_RULES_YAML
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("url: "))
+            .collect()
+    })
+}
 
 /// Match the upstream URL, not the provider's editable name. Never supply Orbsi data
 /// for another source, or override an explicitly configured fallback.
@@ -13,6 +25,7 @@ pub(crate) fn attach(map: &mut Mapping) -> bool {
     let Some(Value::Mapping(providers)) = map.get_mut("rule-providers") else {
         return false;
     };
+    let known = bundled_urls();
     let mut attached = false;
     for provider in providers.values_mut() {
         let Some(p) = provider.as_mapping_mut() else {
@@ -36,11 +49,7 @@ pub(crate) fn attach(map: &mut Mapping) -> bool {
         } else {
             "domain"
         };
-        if p.get("behavior").and_then(Value::as_str) == Some(behavior)
-            && DEFAULT_GLOBAL_RULES_YAML
-                .lines()
-                .any(|l| l.trim().strip_prefix("url: ") == Some(url))
-        {
+        if p.get("behavior").and_then(Value::as_str) == Some(behavior) && known.contains(url) {
             p.insert("path-in-bundle".into(), path.to_owned().into());
             attached = true;
         }

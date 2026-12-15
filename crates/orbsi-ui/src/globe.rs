@@ -393,24 +393,32 @@ impl WorldMapCanvas {
         painter.0
     }
 
-    pub fn beacon(&self, width: f32, height: f32, scale: f32, phase: f32) -> Painter {
-        let mut painter = Frame(Painter::new().scale(scale, scale));
-        let beacon = &mut painter;
-        let (tc, tr) = region_grid_pos(&self.region_code);
+    /// Logical `(left, top, size)` bounding box for the pulsing beacon (~28x28 pt),
+    /// ~60x smaller than repainting the full hero map layer on every animation frame.
+    pub fn beacon_bounds(width: f32, height: f32, region_code: &str) -> (f32, f32, f32) {
+        let (tc, tr) = region_grid_pos(region_code);
         let (dx, dy) = map_spacing(width, height);
         let (bx, by) = (MAP_LEFT + tc * dx, MAP_TOP + tr * dy);
+        let size = 28.0_f32;
+        (bx - size * 0.5, by - size * 0.5, size)
+    }
+
+    pub fn beacon_local(&self, size: f32, scale: f32, phase: f32) -> Painter {
+        let mut painter = Frame(Painter::new().scale(scale, scale));
+        let beacon = &mut painter;
+        let c = size * 0.5;
         let pulse = (phase * 1.15).fract();
         let ring_r = 3.6 + pulse * 7.5;
         beacon.fill(
-            &Path::circle(Point::new(bx, by), ring_r),
+            &Path::circle(Point::new(c, c), ring_r),
             with_alpha(self.palette.map_hot, (1.0 - pulse) * 0.30),
         );
         beacon.fill(
-            &Path::circle(Point::new(bx, by), 4.6),
+            &Path::circle(Point::new(c, c), 4.6),
             with_alpha(self.palette.map_hot, 0.24),
         );
-        beacon.fill(&Path::circle(Point::new(bx, by), 2.2), self.palette.map_hot);
-        beacon.fill(&Path::circle(Point::new(bx, by), 0.9), white());
+        beacon.fill(&Path::circle(Point::new(c, c), 2.2), self.palette.map_hot);
+        beacon.fill(&Path::circle(Point::new(c, c), 0.9), white());
 
         painter.0
     }

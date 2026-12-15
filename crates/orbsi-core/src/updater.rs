@@ -640,10 +640,11 @@ where
             }
         };
 
-        let mut file = match File::create(&partial) {
+        let raw_file = match File::create(&partial) {
             Ok(f) => f,
             Err(e) => return Err(format!("无法创建临时下载文件: {e}")),
         };
+        let mut file = io::BufWriter::with_capacity(128 * 1024, raw_file);
         let mut hasher = Sha256::new();
         let mut received: u64 = 0;
         let mut resp = resp;
@@ -955,8 +956,9 @@ pub fn unpack_portable_zip(zip_path: &Path, stage_dir: &Path) -> Result<(), Stri
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(|err| format!("创建解压目录失败: {err}"))?;
         }
-        let mut out_file =
+        let raw_out =
             File::create(&dst).map_err(|err| format!("写入解压文件失败 {}: {err}", dst.display()))?;
+        let mut out_file = io::BufWriter::with_capacity(128 * 1024, raw_out);
 
         let written = match e.compression {
             0 => {
@@ -974,6 +976,9 @@ pub fn unpack_portable_zip(zip_path: &Path, stage_dir: &Path) -> Result<(), Stri
                 return Err(format!("不支持的 ZIP 压缩方式 ({other}): {}", e.name));
             }
         };
+        out_file
+            .flush()
+            .map_err(|err| format!("刷新解压文件失败 {}: {err}", dst.display()))?;
         if written != e.uncompressed_size {
             return Err(format!("解压文件大小校验失败: {}", e.name));
         }

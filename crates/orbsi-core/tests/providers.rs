@@ -321,9 +321,16 @@ fn runtime_and_delay_probes_use_one_node_list() {
             let rules = doc["rules"].as_sequence().unwrap();
             let i = rules
                 .iter()
-                .position(|v| v == "DOMAIN-SUFFIX,chatgpt.com,Orbsi")
+                .position(|v| v == "RULE-SET,orbsi_ai_domains,Orbsi")
                 .unwrap();
-            assert_eq!(rules[i + 1], "DOMAIN-SUFFIX,chatgpt.com,REJECT");
+            assert_eq!(
+                rules[i + 1],
+                "AND,((NETWORK,UDP),(RULE-SET,orbsi_ai_domains)),REJECT"
+            );
+            let ai_doms = doc["rule-providers"]["orbsi_ai_domains"]["payload"]
+                .as_sequence()
+                .unwrap();
+            assert!(ai_doms.iter().any(|v| v == "+.chatgpt.com"));
         } else {
             assert_eq!(doc["rules"][0], "MATCH,DIRECT");
         }

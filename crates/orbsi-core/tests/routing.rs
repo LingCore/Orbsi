@@ -319,7 +319,12 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
     }
     built.prepare_home(dir).unwrap();
     let mut cfg: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
-    assert!(cfg.get("sub-rules").is_none());
+    assert!(
+        cfg.get("sub-rules")
+            .and_then(|s| s.get("region"))
+            .is_none(),
+        "stale subscription sub-rules must be stripped"
+    );
     cfg["tun"] = json!({"enable":false});
     cfg["mixed-port"] = json!(mixed);
     cfg["log-level"] = json!("info");
@@ -331,8 +336,10 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
     });
     // Force remote failures, with both missing and corrupt caches. No external requests.
     for provider in cfg["rule-providers"].as_object_mut().unwrap().values_mut() {
-        provider["url"] = json!("http://127.0.0.1:1/unavailable");
-        provider["proxy"] = json!("DIRECT");
+        if provider.get("type").and_then(|v| v.as_str()) == Some("http") {
+            provider["url"] = json!("http://127.0.0.1:1/unavailable");
+            provider["proxy"] = json!("DIRECT");
+        }
     }
     fs::create_dir_all(dir.join("ruleset")).unwrap();
     fs::write(dir.join("ruleset/ads.mrs"), b"truncated").unwrap();
@@ -365,12 +372,16 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
         {
             let body: Value = res.json().await.unwrap();
             let all = body["providers"].as_object().unwrap();
-            if all.len() == 14
+            let http_count = all
+                .values()
+                .filter(|p| p["vehicleType"].as_str() != Some("Inline"))
+                .count();
+            if http_count == 14
                 && all
                     .values()
                     .all(|p| p["ruleCount"].as_u64().unwrap_or(0) > 0)
             {
-                eprintln!("14/14 offline providers ready");
+                eprintln!("14/14 offline + {} inline providers ready", all.len() - http_count);
                 break;
             }
         }
@@ -424,8 +435,8 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
             "REJECT"
         };
         for (host, port) in [
-            ("api.openai.com", 443),
-            ("chatgpt.com", 443),
+            ("api.openai.com", dest),
+            ("chatgpt.com", dest),
             ("google.cn", dest),
             ("api.anthropic.com", dest),
             ("unknown.example.org", dest),
@@ -436,6 +447,8 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
                 assert!(n > host.len());
             }
         }
+        check_udp(relay, "api.openai.com", 443, "REJECT");
+        check_udp(relay, "chatgpt.com", 443, "REJECT");
         check_udp(relay, "claude.ai", 443, "REJECT");
         check_udp(relay, "code.claude.com", 443, "REJECT");
         check_udp(relay, "js.stripe.com", 443, "REJECT");

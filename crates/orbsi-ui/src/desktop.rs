@@ -16,6 +16,7 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 pub struct Ui {
     model: Rc<RefCell<OrbsiApp>>,
     changed: Signal<u64>,
+    delays: Signal<u64>,
     traffic: Signal<u64>,
     tx: UnboundedSender<Message>,
 }
@@ -32,6 +33,20 @@ impl Ui {
         let ui = self.clone();
         computed(move || {
             ui.changed.get();
+            read(&ui.model.borrow())
+        })
+    }
+
+    /// Subscribes to both general state updates and high-frequency delay probe progress ticks
+    /// so unrelated views never re-evaluate during 2,500-node latency sweeps.
+    pub fn observe_delays<T: PartialEq + 'static>(
+        &self,
+        read: impl Fn(&OrbsiApp) -> T + 'static,
+    ) -> Memo<T> {
+        let ui = self.clone();
+        computed(move || {
+            ui.changed.get();
+            ui.delays.get();
             read(&ui.model.borrow())
         })
     }
@@ -82,23 +97,81 @@ pub fn Orbsi() -> impl IntoElement {
         model: Rc::new(RefCell::new(app)),
         tx,
         changed: signal(0),
+        delays: signal(0),
         traffic: signal(0),
     };
     provide_context(ui.clone());
     let dispatch = ui.clone();
     spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            let sample = matches!(
-                msg,
-                Message::MiniSpeedPollTick | Message::TrafficSampleReady(..)
-            );
-            let silent = matches!(msg, Message::TrafficPollTick | Message::Noop);
-            let connected = dispatch.model.borrow().is_connected();
-            dispatch.model.borrow_mut().update(msg);
-            if sample && connected == dispatch.model.borrow().is_connected() {
-                dispatch.traffic.update(|n| *n += 1);
-            } else if !silent {
-                dispatch.changed.update(|n| *n += 1);
+        let classify = |msg: &Message, model: &OrbsiApp| -> u8 {
+            // 0 = silent, 1 = traffic, 2 = delays, 3 = general changed
+            match msg {
+                Message::TrafficPollTick | Message::Noop | Message::FlushMiniStyleSave(_) => 0,
+                Message::MiniSpeedPollTick | Message::TrafficSampleReady(..) => 1,
+                Message::DelayProgress(..)
+                | Message::AiDelayProgress(..)
+                | Message::ActiveNodeProbeDone { .. } => 2,
+                #[cfg(not(target_os = "android"))]
+                Message::Network(crate::app::network::Action::Sample(..)) => {
+                    // Only wake general UI if the health sample actually transitions state.
+                    let _ = model;
+                    4
+                }
+                _ => 3,
+            }
+        };
+        while let Some(first) = rx.recv().await {
+            let mut dirty_changed = false;
+            let mut dirty_delays = false;
+            let mut dirty_traffic = false;
+            let mut cur = Some(first);
+            while let Some(msg) = cur {
+                let kind = classify(&msg, &dispatch.model.borrow());
+                let prev_connected = dispatch.model.borrow().is_connected();
+                let prev_banner = if kind == 4 {
+                    Some(dispatch.model.borrow().banner_msg.clone())
+                } else {
+                    None
+                };
+                dispatch.model.borrow_mut().update(msg);
+                let now_connected = dispatch.model.borrow().is_connected();
+                match kind {
+                    0 => {}
+                    1 => {
+                        if prev_connected == now_connected {
+                            dirty_traffic = true;
+                        } else {
+                            dirty_changed = true;
+                        }
+                    }
+                    2 => {
+                        dirty_delays = true;
+                    }
+                    4 => {
+                        if prev_connected != now_connected
+                            || prev_banner.as_ref() != Some(&dispatch.model.borrow().banner_msg)
+                        {
+                            dirty_changed = true;
+                        }
+                    }
+                    _ => {
+                        dirty_changed = true;
+                    }
+                }
+                cur = rx.try_recv().ok();
+            }
+            if dirty_changed || dirty_delays || dirty_traffic {
+                batch(|| {
+                    if dirty_changed {
+                        dispatch.changed.update(|n| *n += 1);
+                    }
+                    if dirty_delays {
+                        dispatch.delays.update(|n| *n += 1);
+                    }
+                    if dirty_traffic {
+                        dispatch.traffic.update(|n| *n += 1);
+                    }
+                });
             }
         }
     });

@@ -243,9 +243,11 @@ pub fn scroll_body(s: Style, body: View) -> View {
         .flex_1()
         .on_layout(move |b: &nsh_core::Bounds<Points>| height.set(b.size.height.0))
         .on_scroll(move |e: &nsh_core::element::ScrollEvent| {
-            height.set(e.size.height.0);
-            content.set(e.content_size.height.0);
-            offset.set(e.offset.y.0);
+            batch(|| {
+                height.set(e.size.height.0);
+                content.set(e.content_size.height.0);
+                offset.set(e.offset.y.0);
+            });
         })
         .child(body.on_layout(move |b: &nsh_core::Bounds<Points>| content.set(b.size.height.0)));
     let overlay = move |strength: Memo<f32>, upper: bool| {

@@ -1,5 +1,4 @@
-use sha2::{Digest, Sha256};
-use std::ffi::CStr;
+use std::ffi::{c_char, c_void, CStr};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -8,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use crate::core_binary::{sha256_file, MACOS_MIHOMO_SHA256};
+use crate::core_binary::{sha256_file, sha256_hex, MACOS_MIHOMO_SHA256};
 use crate::helper_proto::{
     HelperPingResponse, HelperStartRequest, HelperStartResponse, HelperStopResponse,
     HELPER_PROTOCOL_VERSION, MACOS_HELPER_INSTALL_DIR, MACOS_HELPER_LABEL,
@@ -200,7 +199,7 @@ pub fn install_helper_via_prompt(helper_exe: &Path, core_exe: &Path) -> Result<(
     }
     let helper_bytes =
         fs::read(helper_exe).map_err(|e| format!("读取 macOS TUN 服务程序失败: {e}"))?;
-    let helper_sha = format!("{:x}", Sha256::digest(&helper_bytes));
+    let helper_sha = sha256_hex(&helper_bytes);
 
     let base = dirs::data_local_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
     let allowed_root = base.join("Orbsi");
@@ -238,7 +237,7 @@ pub fn uninstall_helper_via_prompt(helper_exe: Option<&Path>) -> Result<(), Stri
         )
     } else if let Some(exe) = helper_exe.filter(|p| p.is_file()) {
         let bytes = fs::read(exe).map_err(|e| format!("读取服务程序失败: {e}"))?;
-        let sha = format!("{:x}", Sha256::digest(&bytes));
+        let sha = sha256_hex(&bytes);
         format!(
             r#"set -eu
 d=$(/usr/bin/mktemp -d /private/tmp/orbsi-uninstall.XXXXXXXX)
@@ -307,21 +306,212 @@ pub fn flush_dns_cache() {
         .status();
 }
 
-/// READ-ONLY check of macOS system proxy settings via `scutil --proxy`.
-/// Helps catch leftover HTTP/HTTPS/SOCKS/PAC proxies from FlClash or other proxy apps.
-pub fn detect_system_proxy_warning() -> Option<String> {
-    let out = Command::new("/usr/sbin/scutil")
-        .arg("--proxy")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_scutil_proxy_output(&text)
+#[link(name = "SystemConfiguration", kind = "framework")]
+unsafe extern "C" {
+    fn SCDynamicStoreCopyProxies(store: *const c_void) -> *const c_void;
 }
 
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: *const c_void);
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFStringCreateWithBytes(
+        alloc: *const c_void,
+        bytes: *const u8,
+        num_bytes: isize,
+        encoding: u32,
+        is_external_representation: u8,
+    ) -> *const c_void;
+    fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+    fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
+    fn CFStringGetCString(
+        the_string: *const c_void,
+        buffer: *mut c_char,
+        buffer_size: isize,
+        encoding: u32,
+    ) -> u8;
+    fn CFStringGetLength(the_string: *const c_void) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+}
+
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+
+struct CfOwned(*const c_void);
+
+impl Drop for CfOwned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+fn cf_dict_value(dict: *const c_void, key: &str) -> Option<*const c_void> {
+    let cf_key = CfOwned(unsafe {
+        CFStringCreateWithBytes(
+            std::ptr::null(),
+            key.as_ptr(),
+            key.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+            0,
+        )
+    });
+    if cf_key.0.is_null() {
+        return None;
+    }
+    let val = unsafe { CFDictionaryGetValue(dict, cf_key.0) };
+    (!val.is_null()).then_some(val)
+}
+
+fn cf_dict_i64(dict: *const c_void, key: &str) -> Option<i64> {
+    let val = cf_dict_value(dict, key)?;
+    if unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
+        return None;
+    }
+    let mut out: i64 = 0;
+    let ok = unsafe {
+        CFNumberGetValue(
+            val,
+            K_CF_NUMBER_SINT64_TYPE,
+            (&mut out as *mut i64).cast::<c_void>(),
+        )
+    };
+    (ok != 0).then_some(out)
+}
+
+fn cf_dict_string(dict: *const c_void, key: &str) -> Option<String> {
+    let val = cf_dict_value(dict, key)?;
+    if unsafe { CFGetTypeID(val) != CFStringGetTypeID() } {
+        return None;
+    }
+    let mut stack = [0 as c_char; 256];
+    if unsafe {
+        CFStringGetCString(
+            val,
+            stack.as_mut_ptr(),
+            stack.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+        )
+    } != 0
+    {
+        return Some(unsafe { CStr::from_ptr(stack.as_ptr()) }.to_string_lossy().into_owned());
+    }
+    let len = unsafe { CFStringGetLength(val) };
+    let max = unsafe { CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) };
+    if max <= 0 {
+        return None;
+    }
+    let mut buf = vec![0 as c_char; (max as usize).saturating_add(1)];
+    if unsafe {
+        CFStringGetCString(
+            val,
+            buf.as_mut_ptr(),
+            buf.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+        )
+    } != 0
+    {
+        Some(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
+fn cf_dict_port(dict: *const c_void, key: &str) -> String {
+    if let Some(port) = cf_dict_i64(dict, key).filter(|&p| p > 0) {
+        return port.to_string();
+    }
+    cf_dict_string(dict, key).unwrap_or_default()
+}
+
+/// READ-ONLY check of macOS system proxy settings via native `SCDynamicStoreCopyProxies`
+/// (in-process SystemConfiguration framework call — avoids spawning `/usr/sbin/scutil`).
+/// Helps catch leftover HTTP/HTTPS/SOCKS/PAC proxies from FlClash or other proxy apps.
+pub fn detect_system_proxy_warning() -> Option<String> {
+    let dict = CfOwned(unsafe { SCDynamicStoreCopyProxies(std::ptr::null()) });
+    if dict.0.is_null() {
+        return None;
+    }
+    let http_en = cf_dict_i64(dict.0, "HTTPEnable") == Some(1);
+    let http_host = cf_dict_string(dict.0, "HTTPProxy").unwrap_or_default();
+    let http_port = cf_dict_port(dict.0, "HTTPPort");
+    let https_en = cf_dict_i64(dict.0, "HTTPSEnable") == Some(1);
+    let https_host = cf_dict_string(dict.0, "HTTPSProxy").unwrap_or_default();
+    let https_port = cf_dict_port(dict.0, "HTTPSPort");
+    let socks_en = cf_dict_i64(dict.0, "SOCKSEnable") == Some(1);
+    let socks_host = cf_dict_string(dict.0, "SOCKSProxy").unwrap_or_default();
+    let socks_port = cf_dict_port(dict.0, "SOCKSPort");
+    let pac_en = cf_dict_i64(dict.0, "ProxyAutoConfigEnable") == Some(1);
+
+    format_system_proxy_warning(
+        http_en,
+        &http_host,
+        &http_port,
+        https_en,
+        &https_host,
+        &https_port,
+        socks_en,
+        &socks_host,
+        &socks_port,
+        pac_en,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_system_proxy_warning(
+    http_en: bool,
+    http_host: &str,
+    http_port: &str,
+    https_en: bool,
+    https_host: &str,
+    https_port: &str,
+    socks_en: bool,
+    socks_host: &str,
+    socks_port: &str,
+    pac_en: bool,
+) -> Option<String> {
+    let mut active = Vec::new();
+    if http_en {
+        if !http_host.is_empty() && !http_port.is_empty() {
+            active.push(format!("HTTP {http_host}:{http_port}"));
+        } else {
+            active.push("HTTP".to_string());
+        }
+    }
+    if https_en {
+        let same_as_http = http_en && https_host == http_host && https_port == http_port;
+        if !same_as_http {
+            if !https_host.is_empty() && !https_port.is_empty() {
+                active.push(format!("HTTPS {https_host}:{https_port}"));
+            } else {
+                active.push("HTTPS".to_string());
+            }
+        }
+    }
+    if socks_en {
+        if !socks_host.is_empty() && !socks_port.is_empty() {
+            active.push(format!("SOCKS {socks_host}:{socks_port}"));
+        } else {
+            active.push("SOCKS".to_string());
+        }
+    }
+    if pac_en {
+        active.push("PAC".to_string());
+    }
+
+    if active.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "检测到 macOS 系统代理已开启（{}），请关闭 FlClash 或其他代理软件的系统代理以免冲突",
+        active.join(" / ")
+    ))
+}
+
+#[cfg(test)]
 pub(crate) fn parse_scutil_proxy_output(raw: &str) -> Option<String> {
     let mut http_en = false;
     let mut http_host = String::new();
@@ -355,43 +545,18 @@ pub(crate) fn parse_scutil_proxy_output(raw: &str) -> Option<String> {
         }
     }
 
-    let mut active = Vec::new();
-    if http_en {
-        if !http_host.is_empty() && !http_port.is_empty() {
-            active.push(format!("HTTP {http_host}:{http_port}"));
-        } else {
-            active.push("HTTP".to_string());
-        }
-    }
-    if https_en {
-        let ep = format!("{https_host}:{https_port}");
-        let same_as_http = http_en && https_host == http_host && https_port == http_port;
-        if !same_as_http {
-            if !https_host.is_empty() && !https_port.is_empty() {
-                active.push(format!("HTTPS {ep}"));
-            } else {
-                active.push("HTTPS".to_string());
-            }
-        }
-    }
-    if socks_en {
-        if !socks_host.is_empty() && !socks_port.is_empty() {
-            active.push(format!("SOCKS {socks_host}:{socks_port}"));
-        } else {
-            active.push("SOCKS".to_string());
-        }
-    }
-    if pac_en {
-        active.push("PAC".to_string());
-    }
-
-    if active.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "检测到 macOS 系统代理已开启（{}），请关闭 FlClash 或其他代理软件的系统代理以免冲突",
-        active.join(" / ")
-    ))
+    format_system_proxy_warning(
+        http_en,
+        &http_host,
+        &http_port,
+        https_en,
+        &https_host,
+        &https_port,
+        socks_en,
+        &socks_host,
+        &socks_port,
+        pac_en,
+    )
 }
 
 /// Checks whether a live `utun*` interface with Orbsi's virtual TUN address (`198.18.0.1`)
@@ -606,5 +771,17 @@ mod tests {
 }"#;
         let pac_msg = parse_scutil_proxy_output(pac).expect("should detect PAC");
         assert!(pac_msg.contains("PAC"));
+    }
+
+    #[test]
+    fn native_system_configuration_matches_scutil_proxy() {
+        let out = Command::new("/usr/sbin/scutil")
+            .arg("--proxy")
+            .stdin(Stdio::null())
+            .output()
+            .expect("scutil --proxy runs on macOS");
+        assert!(out.status.success());
+        let expected = parse_scutil_proxy_output(&String::from_utf8_lossy(&out.stdout));
+        assert_eq!(detect_system_proxy_warning(), expected);
     }
 }

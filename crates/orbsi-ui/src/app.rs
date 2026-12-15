@@ -106,10 +106,33 @@ pub(super) enum UpdateStage {
 #[cfg(target_os = "android")]
 type PickedYaml = Option<(String, Result<String, String>)>;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NodeDelay {
+    pub ms: Option<u32>,
+    pub err: Option<DelayError>,
+}
+
+impl NodeDelay {
+    pub fn apply(&mut self, result: DelayResult) {
+        match result {
+            Ok(ms) => {
+                self.ms = Some(ms);
+                self.err = None;
+            }
+            Err(err) => {
+                self.ms = None;
+                self.err = Some(err);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Navigate(ActivePane),
     CoreLabelReady(String),
+    EnvStatusReady(HelperServiceState, Option<String>),
+    FlushMiniStyleSave(u64),
     OpenPane(ActivePane),
     ViewMenuRequested,
     Back,
@@ -367,6 +390,7 @@ pub struct OrbsiApp {
     pub(super) settings: AppSettings,
     pub(super) profiles: Vec<ProfileMeta>,
     pub(super) nodes: Arc<Vec<NodeItem>>,
+    pub(super) node_delays: Arc<Vec<NodeDelay>>,
     active_raw_yaml: Option<Arc<String>>,
     providers_due: Option<u64>,
     refresh_in_flight: bool,
@@ -403,10 +427,12 @@ pub struct OrbsiApp {
     pub(super) edit_profile_ua: String,
     pub(super) ai_picker_open: bool,
     pub(super) ai_nodes: Arc<Vec<NodeItem>>,
+    pub(super) ai_delays: Arc<Vec<NodeDelay>>,
     ai_raw_yaml: Option<Arc<String>>,
     ai_load_gen: u64,
     ai_node_switch: NodeSwitch,
     ai_batch_probe: BatchProbe,
+    mini_style_save_gen: u64,
     pub(super) node_query: String,
     pub(super) sort_by_delay: bool,
     pub(super) favorites_only: bool,
@@ -487,8 +513,8 @@ impl OrbsiApp {
         }
         let _ = paths.save_settings(&settings);
 
-        let helper_state = query_helper_state();
-        let system_proxy_warning = detect_system_proxy_warning();
+        let helper_state = HelperServiceState::NotInstalled;
+        let system_proxy_warning = None;
 
         let display_plan = display_plan(settings.ui_scale_percent);
         let tutorial_step =
@@ -540,10 +566,12 @@ impl OrbsiApp {
             edit_profile_ua: String::new(),
             ai_picker_open: false,
             ai_nodes: Arc::default(),
+            ai_delays: Arc::default(),
             ai_raw_yaml: None,
             ai_load_gen: 0,
             ai_node_switch: NodeSwitch::default(),
             ai_batch_probe: BatchProbe::default(),
+            mini_style_save_gen: 0,
             node_query: String::new(),
             sort_by_delay: false,
             favorites_only: false,
@@ -594,6 +622,7 @@ impl OrbsiApp {
             settings,
             profiles,
             nodes: Arc::default(),
+            node_delays: Arc::default(),
             active_raw_yaml: None,
             providers_due: None,
             refresh_in_flight: false,
@@ -642,6 +671,7 @@ impl OrbsiApp {
                     .await.unwrap_or_else(|_| Err("AI 专线配置加载未完成".into()))
             }, move |result| Message::AiProfileLoaded(0, ai_id, false, result));
         }
+        app.refresh_env_status();
         if !reconnect {
             app.perform(async move { engine.cleanup_orphan_helper_core().await }, |_| Message::Noop);
         }
@@ -698,14 +728,56 @@ impl OrbsiApp {
     }
 
     pub fn active_node(&self) -> Option<&NodeItem> {
+        self.active_node_index().and_then(|i| self.nodes.get(i))
+    }
+
+    pub fn active_node_index(&self) -> Option<usize> {
         let sel = self.settings.selected_node.as_deref();
-        sel.and_then(|name| self.nodes.iter().find(|n| n.name == name))
+        sel.and_then(|name| self.nodes.iter().position(|n| n.name == name))
             .or_else(|| {
                 self.nodes
                     .iter()
-                    .find(|n| !is_info_placeholder_node(&n.name))
+                    .position(|n| !is_info_placeholder_node(&n.name))
             })
-            .or_else(|| self.nodes.first())
+            .or_else(|| (!self.nodes.is_empty()).then_some(0))
+    }
+
+    pub fn active_node_delay(&self) -> NodeDelay {
+        self.active_node_index()
+            .and_then(|i| self.node_delays.get(i).copied())
+            .unwrap_or_default()
+    }
+
+    pub fn set_nodes(&mut self, nodes: Arc<Vec<NodeItem>>) {
+        let len = nodes.len();
+        self.nodes = nodes;
+        self.node_delays = Arc::new(vec![NodeDelay::default(); len]);
+    }
+
+    pub fn set_ai_nodes(&mut self, nodes: Arc<Vec<NodeItem>>) {
+        let len = nodes.len();
+        self.ai_nodes = nodes;
+        self.ai_delays = Arc::new(vec![NodeDelay::default(); len]);
+    }
+
+    pub fn set_node_delay_by_name(&mut self, node_name: &str, result: DelayResult) {
+        if let Some(idx) = self.nodes.iter().position(|n| n.name == node_name) {
+            let delays = Arc::make_mut(&mut self.node_delays);
+            if let Some(slot) = delays.get_mut(idx) {
+                slot.apply(result);
+            }
+        }
+    }
+
+    fn refresh_env_status(&self) {
+        self.perform(
+            async move {
+                tokio::task::spawn_blocking(|| (query_helper_state(), detect_system_proxy_warning()))
+                    .await
+                    .unwrap_or((HelperServiceState::NotInstalled, None))
+            },
+            |(helper, warning)| Message::EnvStatusReady(helper, warning),
+        );
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -722,15 +794,25 @@ impl OrbsiApp {
     }
 
     pub fn active_ai_node(&self) -> Option<&NodeItem> {
+        self.active_ai_node_index().and_then(|i| self.ai_nodes.get(i))
+    }
+
+    pub fn active_ai_node_index(&self) -> Option<usize> {
         self.settings.ai_profile_id.as_ref()?;
         let sel = self.settings.ai_selected_node.as_deref();
-        sel.and_then(|name| self.ai_nodes.iter().find(|n| n.name == name))
+        sel.and_then(|name| self.ai_nodes.iter().position(|n| n.name == name))
             .or_else(|| {
                 self.ai_nodes
                     .iter()
-                    .find(|n| !is_info_placeholder_node(&n.name))
+                    .position(|n| !is_info_placeholder_node(&n.name))
             })
-            .or_else(|| self.ai_nodes.first())
+            .or_else(|| (!self.ai_nodes.is_empty()).then_some(0))
+    }
+
+    pub fn active_ai_node_delay(&self) -> NodeDelay {
+        self.active_ai_node_index()
+            .and_then(|i| self.ai_delays.get(i).copied())
+            .unwrap_or_default()
     }
 
     pub(super) fn ai_delay_progress(&self) -> Option<(u64, usize)> {
@@ -870,8 +952,7 @@ impl OrbsiApp {
                     }, Message::CoreLabelReady);
                 }
                 if pane == ActivePane::Settings {
-                    self.helper_state = query_helper_state();
-                    self.system_proxy_warning = detect_system_proxy_warning();
+                    self.refresh_env_status();
                 }
                 if pane == ActivePane::Diagnostics {
                     self.refresh_diagnostics();
@@ -887,6 +968,15 @@ impl OrbsiApp {
                     self.core_version_label = Some(label);
                 }
             }
+            Message::EnvStatusReady(helper_state, system_proxy_warning) => {
+                self.helper_state = helper_state;
+                self.system_proxy_warning = system_proxy_warning;
+            }
+            Message::FlushMiniStyleSave(gen_id) => {
+                if gen_id == self.mini_style_save_gen {
+                    self.save_settings_quiet();
+                }
+            }
             Message::Back => {
                 if self.settings.disclaimer_accepted
                     && self.tutorial_step.is_none()
@@ -900,7 +990,12 @@ impl OrbsiApp {
             Message::ToggleMini => self.switch_window(!self.mini),
             Message::ToggleMiniStyle => {
                 self.settings.mini_style = self.settings.mini_style.toggled();
-                self.save_settings_quiet();
+                self.mini_style_save_gen = self.mini_style_save_gen.wrapping_add(1);
+                let gen_id = self.mini_style_save_gen;
+                self.perform(
+                    async move { tokio::time::sleep(Duration::from_millis(400)).await },
+                    move |_| Message::FlushMiniStyleSave(gen_id),
+                );
             }
             Message::ShowMain => self.switch_window(false),
             Message::ToggleVisible if self.mini => self.update(Message::ShowMain),
@@ -1074,7 +1169,7 @@ impl OrbsiApp {
                         // Restoring the view must not restart an existing Android VPN,
                         // navigate away from the user's current pane, or change their selection.
                         self.settings.selected_node = profile.selected;
-                        self.nodes = profile.nodes;
+                        self.set_nodes(profile.nodes);
                         self.active_raw_yaml = Some(profile.raw);
                         self.providers_due = profile.next_refresh;
                         self.save_settings_quiet();
@@ -1115,7 +1210,7 @@ impl OrbsiApp {
                 match result {
                     Ok(ver) => {
                         self.core_version_label = Some(format!("Mihomo {ver}"));
-                        self.helper_state = query_helper_state();
+                        self.refresh_env_status();
                         self.conn = ConnState::Connected { core_version: ver };
                         if !self.settings.last_connected {
                             self.settings.last_connected = true;
@@ -1143,7 +1238,7 @@ impl OrbsiApp {
                         }
                     }
                     Err(err) => {
-                        self.helper_state = query_helper_state();
+                        self.refresh_env_status();
                         self.banner_msg = Some((true, err.clone()));
                         self.conn = ConnState::Error(err);
                         if let Some(name) = self.node_switch.queued.take() {
@@ -1168,12 +1263,10 @@ impl OrbsiApp {
                 }
                 #[cfg(not(target_os = "android"))]
                 self.network.probed(delay);
-                if let Some(node) = Arc::make_mut(&mut self.nodes).iter_mut().find(|n| n.name == node_name) {
-                    node.set_delay(delay);
-                }
+                self.set_node_delay_by_name(&node_name, delay);
             }
             Message::DisconnectDone => {
-                self.helper_state = query_helper_state();
+                self.refresh_env_status();
             }
 
             Message::SelectMode(mode) => {
@@ -1318,11 +1411,11 @@ impl OrbsiApp {
             }
             Message::DelayProgress(generation, chunk) => {
                 if !self.batch_probe.accept(generation, chunk.len()) { return; }
-                let nodes = Arc::make_mut(&mut self.nodes);
+                let delays = Arc::make_mut(&mut self.node_delays);
                 for (index, delay) in chunk {
                     #[cfg(not(target_os = "android"))]
                     self.network.counts.add(delay);
-                    if let Some(node) = nodes.get_mut(index) { node.set_delay(delay); }
+                    if let Some(slot) = delays.get_mut(index) { slot.apply(delay); }
                 }
             }
             Message::DelaysDone(generation, result) => {
@@ -1506,7 +1599,7 @@ impl OrbsiApp {
                         self.ai_load_gen = self.ai_load_gen.wrapping_add(1);
                         self.ai_batch_probe.invalidate();
                         self.ai_node_switch = NodeSwitch::default();
-                        self.ai_nodes = Arc::default();
+                        self.set_ai_nodes(Arc::default());
                         self.ai_raw_yaml = None;
                         self.settings.ai_profile_id = None;
                         self.settings.ai_selected_node = None;
@@ -1544,7 +1637,7 @@ impl OrbsiApp {
                 match result {
                     Ok(profile) => {
                         self.ai_batch_probe.invalidate();
-                        self.ai_nodes = profile.nodes;
+                        self.set_ai_nodes(profile.nodes);
                         self.ai_raw_yaml = Some(profile.raw);
                         self.settings.ai_selected_node = profile.selected;
                         self.save_settings_quiet();
@@ -1657,10 +1750,10 @@ impl OrbsiApp {
                 if !self.ai_batch_probe.accept(generation, chunk.len()) {
                     return;
                 }
-                let nodes = Arc::make_mut(&mut self.ai_nodes);
+                let delays = Arc::make_mut(&mut self.ai_delays);
                 for (index, delay) in chunk {
-                    if let Some(node) = nodes.get_mut(index) {
-                        node.set_delay(delay);
+                    if let Some(slot) = delays.get_mut(index) {
+                        slot.apply(delay);
                     }
                 }
             }
@@ -2051,7 +2144,7 @@ impl OrbsiApp {
                         self.ai_load_gen = self.ai_load_gen.wrapping_add(1);
                         self.ai_batch_probe.invalidate();
                         self.ai_node_switch = NodeSwitch::default();
-                        self.ai_nodes = Arc::default();
+                        self.set_ai_nodes(Arc::default());
                         self.ai_raw_yaml = None;
                         self.settings.ai_profile_id = None;
                         self.settings.ai_selected_node = None;
@@ -2063,7 +2156,7 @@ impl OrbsiApp {
                         self.loading_initial = false;
                         self.active_raw_yaml = None;
                         self.providers_due = None;
-                        self.nodes = Arc::default();
+                        self.set_nodes(Arc::default());
                         self.settings.active_profile_id = None;
                         self.settings.selected_node = None;
                         self.save_settings_quiet();
@@ -2448,18 +2541,17 @@ impl OrbsiApp {
                 if self.helper_busy {
                     return;
                 }
-                let Ok(core) = locate_and_verify_core(&self.paths) else {
-                    self.banner_msg = Some((true, "未找到已校验的 Mihomo 内核".to_string()));
-                    return;
-                };
                 let Some(helper_exe) = locate_helper_exe() else {
                     self.banner_msg = Some((true, "未找到应用内嵌的 orbsi-helper 服务程序".to_string()));
                     return;
                 };
+                let paths = self.paths.clone();
                 self.helper_busy = true;
                 self.perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
+                            let core = locate_and_verify_core(&paths)
+                                .map_err(|_| "未找到已校验的 Mihomo 内核".to_string())?;
                             orbsi_core::macos::install_helper_via_prompt(&helper_exe, &core.path)
                                 .map(|()| "Orbsi TUN 服务已安装并启动，后续开关免输密码".to_string())
                         })
@@ -2496,18 +2588,17 @@ impl OrbsiApp {
                 if self.helper_busy {
                     return;
                 }
-                let Ok(core) = locate_and_verify_core(&self.paths) else {
-                    self.banner_msg = Some((true, "未找到已校验的 Mihomo 内核".to_string()));
-                    return;
-                };
                 let Some(helper_exe) = locate_helper_exe() else {
                     self.banner_msg = Some((true, "未找到同目录的 orbsi-helper.exe".to_string()));
                     return;
                 };
+                let paths = self.paths.clone();
                 self.helper_busy = true;
                 self.perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
+                            let core = locate_and_verify_core(&paths)
+                                .map_err(|_| "未找到已校验的 Mihomo 内核".to_string())?;
                             orbsi_core::win_net::install_helper_via_uac(&helper_exe, &core.path)
                                 .map(|()| "Orbsi TUN 服务已安装并启动，后续开关免弹窗".to_string())
                         })
@@ -2544,7 +2635,7 @@ impl OrbsiApp {
             }
             Message::HelperOpDone(res) => {
                 self.helper_busy = false;
-                self.helper_state = query_helper_state();
+                self.refresh_env_status();
                 match res {
                     Ok(msg) => self.banner_msg = Some((false, msg)),
                     Err(e) => self.banner_msg = Some((true, e)),
@@ -2900,7 +2991,7 @@ impl OrbsiApp {
         }
         if ai_changed {
             self.ai_batch_probe.invalidate();
-            self.ai_nodes = import.profile.nodes.clone();
+            self.set_ai_nodes(import.profile.nodes.clone());
             self.ai_raw_yaml = Some(import.profile.raw.clone());
             let kept = self
                 .settings
@@ -2925,7 +3016,7 @@ impl OrbsiApp {
         // Do not navigate, clear search or restart TUN on a scheduled update.
         self.batch_probe.invalidate();
         self.probe_id = self.probe_id.wrapping_add(1);
-        self.nodes = import.profile.nodes;
+        self.set_nodes(import.profile.nodes);
         self.settings.selected_node = import.profile.selected;
         self.active_raw_yaml = Some(import.profile.raw);
         self.save_settings_quiet();
@@ -2963,7 +3054,7 @@ impl OrbsiApp {
         self.loading_initial = false;
         self.settings.active_profile_id = Some(id);
         self.settings.selected_node = profile.selected;
-        self.nodes = profile.nodes;
+        self.set_nodes(profile.nodes);
         self.active_raw_yaml = Some(profile.raw.clone());
         self.providers_due = profile.next_refresh;
         self.node_query.clear();
@@ -3001,7 +3092,7 @@ impl OrbsiApp {
         let ai_yaml_changed = is_ai_profile && self.ai_raw_yaml.as_ref() != Some(&import.profile.raw);
         if is_ai_profile {
             self.ai_batch_probe.invalidate();
-            self.ai_nodes = import.profile.nodes.clone();
+            self.set_ai_nodes(import.profile.nodes.clone());
             self.ai_raw_yaml = Some(import.profile.raw.clone());
             let kept = self
                 .settings
@@ -3053,15 +3144,14 @@ impl OrbsiApp {
         if self.settings.mode == ProxyMode::Direct || self.testing_delays() {
             return None;
         }
-        let active = self.active_node()?;
-        let error = active.delay_error?;
+        let error = self.active_node_delay().err?;
         let total = self.nodes.len();
-        let alive = self.nodes.iter().filter(|n| n.delay_ms.is_some()).count();
+        let alive = self.node_delays.iter().filter(|d| d.ms.is_some()).count();
         let status = error.label_zh();
         if alive > 0 {
             Some(format!("{alive}/{total} 测速通过 · 当前节点测速{status}，可切换节点"))
-        } else if self.nodes.iter().all(|n| n.delay_error.is_some()) {
-            let all_timed_out = self.nodes.iter().all(|n| n.delay_error == Some(DelayError::TimedOut));
+        } else if !self.node_delays.is_empty() && self.node_delays.iter().all(|d| d.err.is_some()) {
+            let all_timed_out = self.node_delays.iter().all(|d| d.err == Some(DelayError::TimedOut));
             let status = if all_timed_out { "超时" } else { "失败" };
             #[cfg(not(target_os = "android"))]
             if self.network.session_checking() {

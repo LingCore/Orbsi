@@ -1,5 +1,7 @@
 use serde_yaml_ng::{Mapping, Value};
-use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
+
+use crate::core_binary::sha256_hex;
 
 /// The shared widget endpoint stays on one stable outlet across browser tabs.
 pub(crate) const CHALLENGE_HOST: &str = "challenges.cloudflare.com";
@@ -18,13 +20,14 @@ const PREVIOUS_DEFAULT_SHA256S: &[&str] = &[
     "1988d3649c23ea34e9aed7f45999c41d1cb7ae48212da42ea3820fa46992c986",
     // v0.2.5–v0.2.6, before `no-resolve` on `RULE-SET,cn_ip,DIRECT`.
     "f5f963cec8dc8ec53408a31cbd7059f4b4a3c719268cb7723f1623940f707616",
+    // v0.2.7–v0.2.9, before OpenAI/ChatGPT/Codex QUIC & Cloudflare NEL AI-outlet hardening.
+    "334ef58e5ed98dbe5dc9ce15f1970c3bc50aca31b44e1b6c6340e6d23ddc889f",
 ];
 
 /// Returns `true` if `existing` matches a previous unmodified built-in template (ignoring CRLF).
 pub fn is_previous_unmodified_default(existing: &str) -> bool {
     let normalized = existing.replace("\r\n", "\n");
-    let digest = Sha256::digest(normalized.as_bytes());
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = sha256_hex(normalized.as_bytes());
     PREVIOUS_DEFAULT_SHA256S.contains(&hex.as_str())
 }
 
@@ -158,7 +161,7 @@ rules:
   - IP-CIDR6,fe80::/10,DIRECT,no-resolve
   - IP-CIDR6,ff00::/8,DIRECT,no-resolve
 
-  # 2. 禁止 Claude 及风控/认证/支付域名走 UDP/QUIC（强制走 TCP，杜绝 QUIC 漏 IP 或出口漂移）
+  # 2. 禁止 Claude / OpenAI / ChatGPT 及风控/认证/支付域名走 UDP/QUIC（强制走 TCP，杜绝 QUIC 漏 IP 或出口漂移）
   - AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,anthropic)),REJECT
   - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.ai)),REJECT
   - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.com)),REJECT
@@ -170,6 +173,13 @@ rules:
   - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,sift.com)),REJECT
   - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,withpersona.com)),REJECT
   - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN,challenges.cloudflare.com)),REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN,a.nel.cloudflare.com)),REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,chatgpt.com)),REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,chatgpt.site)),REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,chatgpt-team.site)),REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,openai.com)),REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,oaistatic.com)),REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,oaiusercontent.com)),REJECT
   - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,hcaptcha.com)),REJECT
   - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,arkoselabs.com)),REJECT
   - AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,auth0.com)),REJECT
@@ -233,6 +243,7 @@ rules:
   - DOMAIN-SUFFIX,hcaptcha.com,AI
   - DOMAIN-SUFFIX,recaptcha.net,AI
   - DOMAIN,challenges.cloudflare.com,AI
+  - DOMAIN,a.nel.cloudflare.com,AI
   - DOMAIN-SUFFIX,auth0.com,AI
   - DOMAIN-SUFFIX,workos.com,AI
   - DOMAIN-SUFFIX,stripe.com,AI
@@ -273,6 +284,8 @@ rules:
   - DOMAIN-SUFFIX,openaimerge.com,AI
   - DOMAIN-SUFFIX,openai.auth0.com,AI
   - DOMAIN-SUFFIX,chatgpt.com,AI
+  - DOMAIN-SUFFIX,chatgpt.site,AI
+  - DOMAIN-SUFFIX,chatgpt-team.site,AI
   - DOMAIN-SUFFIX,chat.com,AI
   - DOMAIN-SUFFIX,sora.com,AI
   - DOMAIN-SUFFIX,oaistatic.com,AI
@@ -306,6 +319,8 @@ rules:
   - PROCESS-NAME,ChatGPT,AI
   - PROCESS-NAME,ChatGPT Helper,AI
   - PROCESS-NAME,ChatGPT.exe,AI
+  - PROCESS-NAME,codex,AI
+  - PROCESS-NAME,codex.exe,AI
   - PROCESS-NAME,Claude,AI
   - PROCESS-NAME,Claude Helper,AI
   - PROCESS-NAME,Claude.exe,AI
@@ -351,6 +366,18 @@ pub fn apply_global_rules_to_mapping(
     apply_global_rules_with_ai_to_mapping(map, global_rules_yaml, primary_group, None)
 }
 
+fn cached_default_rules_doc() -> &'static Mapping {
+    static DOC: OnceLock<Mapping> = OnceLock::new();
+    DOC.get_or_init(|| {
+        let root: Value = serde_yaml_ng::from_str(DEFAULT_GLOBAL_RULES_YAML.trim())
+            .expect("built-in DEFAULT_GLOBAL_RULES_YAML must be valid YAML");
+        match root {
+            Value::Mapping(m) => m,
+            _ => panic!("built-in DEFAULT_GLOBAL_RULES_YAML root must be a mapping"),
+        }
+    })
+}
+
 /// Applies a global rules YAML document (`rule-providers` + `rules`) onto a Mihomo runtime config
 /// mapping, rewriting `PROXY` to `primary_group` and `AI` to `ai_group.unwrap_or(primary_group)`.
 pub fn apply_global_rules_with_ai_to_mapping(
@@ -363,10 +390,17 @@ pub fn apply_global_rules_with_ai_to_mapping(
     if trimmed.is_empty() {
         return Err("全局规则文件 global-rules.yaml 为空，请检查或在设置中恢复默认".to_string());
     }
-    let root: Value = serde_yaml_ng::from_str(trimmed)
-        .map_err(|e| format!("全局规则文件 global-rules.yaml 语法错误: {e}"))?;
-    let Value::Mapping(rules_doc) = root else {
-        return Err("全局规则文件 global-rules.yaml 根节点必须是 YAML 映射".to_string());
+    let owned_doc: Mapping;
+    let rules_doc: &Mapping = if trimmed == DEFAULT_GLOBAL_RULES_YAML.trim() {
+        cached_default_rules_doc()
+    } else {
+        let root: Value = serde_yaml_ng::from_str(trimmed)
+            .map_err(|e| format!("全局规则文件 global-rules.yaml 语法错误: {e}"))?;
+        let Value::Mapping(doc) = root else {
+            return Err("全局规则文件 global-rules.yaml 根节点必须是 YAML 映射".to_string());
+        };
+        owned_doc = doc;
+        &owned_doc
     };
 
     let raw_rules = rules_doc
@@ -383,13 +417,29 @@ pub fn apply_global_rules_with_ai_to_mapping(
         );
     }
 
-    let rewritten_rules = compile_rules(raw_rules, primary_group, ai_group)?;
+    let rp_key = Value::String("rule-providers".into());
+    let mut providers = match rules_doc.get(&rp_key) {
+        Some(Value::Mapping(m)) => m.clone(),
+        Some(_) => {
+            return Err(
+                "全局规则文件 global-rules.yaml 的 rule-providers 必须是 YAML 映射".to_string(),
+            );
+        }
+        None => Mapping::new(),
+    };
 
     // Mihomo validates every sub-rule, including ones no longer reachable from rules.
-    // Keep only the sub-rules belonging to the replacement document.
+    // Keep only the sub-rules belonging to the replacement document (plus compiler-generated ones).
     let sub_key = Value::String("sub-rules".into());
+    let mut compiled_sub_rules = Mapping::new();
+    let mut compiler = RuleCompiler {
+        primary_group,
+        ai_group,
+        providers: &mut providers,
+        sub_rules: &mut compiled_sub_rules,
+    };
+
     if let Some(sub) = rules_doc.get(&sub_key) {
-        let mut compiled = Mapping::new();
         let groups = sub
             .as_mapping()
             .ok_or("全局规则文件 global-rules.yaml 的 sub-rules 必须是 YAML 映射")?;
@@ -397,23 +447,21 @@ pub fn apply_global_rules_with_ai_to_mapping(
             let seq = rules
                 .as_sequence()
                 .ok_or("全局规则文件 global-rules.yaml 的子规则必须是列表")?;
-            compiled.insert(
-                key.clone(),
-                Value::Sequence(compile_rules(seq, primary_group, ai_group)?),
-            );
+            let compiled = compiler.compile_list(seq, false)?;
+            compiler.sub_rules.insert(key.clone(), Value::Sequence(compiled));
         }
-        map.insert(sub_key, Value::Mapping(compiled));
-    } else {
-        map.remove(sub_key);
     }
 
-    let rp_key = Value::String("rule-providers".into());
-    if let Some(rp_val) = rules_doc.get(&rp_key) {
-        if rp_val.is_mapping() {
-            map.insert(rp_key, rp_val.clone());
-        } else {
-            return Err("全局规则文件 global-rules.yaml 的 rule-providers 必须是 YAML 映射".to_string());
-        }
+    let rewritten_rules = compiler.compile_list(raw_rules, true)?;
+
+    if !compiled_sub_rules.is_empty() {
+        map.insert(sub_key, Value::Mapping(compiled_sub_rules));
+    } else {
+        map.remove(&sub_key);
+    }
+
+    if !providers.is_empty() {
+        map.insert(rp_key, Value::Mapping(providers));
     } else {
         map.remove(&rp_key);
     }
@@ -428,32 +476,411 @@ enum RuleOutlet {
     Ai,
 }
 
-fn compile_rules(
-    rules: &[Value],
-    primary_group: &str,
-    ai_group: Option<&str>,
-) -> Result<Vec<Value>, String> {
-    let ai_target = ai_group.unwrap_or(primary_group);
-    let mut compiled = Vec::with_capacity(rules.len() * 2);
-    for (idx, item) in rules.iter().enumerate() {
-        let rule = item.as_str().ok_or_else(|| {
-            format!("全局规则文件 global-rules.yaml 第 {} 条规则不是有效字符串", idx + 1)
-        })?;
-        let Some((prefix, outlet, flags)) = outlet_action(rule) else {
-            compiled.push(Value::String(rule.trim().to_owned()));
-            continue;
-        };
-        let target = match outlet {
-            RuleOutlet::Proxy => primary_group,
-            RuleOutlet::Ai => ai_target,
-        };
-        compiled.push(Value::String(format!("{prefix},{target}{flags}")));
-        // Mihomo skips a matched adapter without UDP support and ultimately defaults to
-        // DIRECT. Guard the same predicate before any subsequent CN/IP direct rule.
-        // This also works across live node switches, even if the group is named PROXY/AI.
-        compiled.push(Value::String(format!("{prefix},REJECT{flags}")));
+const MIN_INLINE_RUN: usize = 4;
+
+const BUILTIN_DESKTOP_AI_PROCS: &[&str] = &[
+    "ChatGPT",
+    "ChatGPT Helper",
+    "ChatGPT.exe",
+    "codex",
+    "codex.exe",
+    "Claude",
+    "Claude Helper",
+    "Claude.exe",
+    "claude",
+    "claude.exe",
+];
+
+struct RuleCompiler<'a> {
+    primary_group: &'a str,
+    ai_group: Option<&'a str>,
+    providers: &'a mut Mapping,
+    sub_rules: &'a mut Mapping,
+}
+
+impl<'a> RuleCompiler<'a> {
+    fn resolve_target(&self, raw_target: &str) -> (&'a str, Option<RuleOutlet>) {
+        match raw_target.trim() {
+            "PROXY" => (self.primary_group, Some(RuleOutlet::Proxy)),
+            "AI" => (self.ai_group.unwrap_or(self.primary_group), Some(RuleOutlet::Ai)),
+            _ => ("", None),
+        }
     }
-    Ok(compiled)
+
+    fn alloc_unique_provider(&mut self, base: &str, behavior: &str, payload: Vec<String>) -> String {
+        let name = next_unique_key(self.providers, base);
+        let mut entry = Mapping::new();
+        entry.insert(Value::String("type".into()), Value::String("inline".into()));
+        entry.insert(
+            Value::String("behavior".into()),
+            Value::String(behavior.to_string()),
+        );
+        entry.insert(
+            Value::String("payload".into()),
+            Value::Sequence(payload.into_iter().map(Value::String).collect()),
+        );
+        self.providers
+            .insert(Value::String(name.clone()), Value::Mapping(entry));
+        name
+    }
+
+    fn compile_list(
+        &mut self,
+        rules: &[Value],
+        allow_quic_subrule: bool,
+    ) -> Result<Vec<Value>, String> {
+        let mut raw_strs = Vec::with_capacity(rules.len());
+        for (idx, item) in rules.iter().enumerate() {
+            let rule = item.as_str().ok_or_else(|| {
+                format!("全局规则文件 global-rules.yaml 第 {} 条规则不是有效字符串", idx + 1)
+            })?;
+            raw_strs.push(rule.trim());
+        }
+
+        let has_dedicated_ai = self.ai_group.is_some();
+        let mut compiled = Vec::with_capacity(raw_strs.len());
+        let mut i = 0;
+
+        while i < raw_strs.len() {
+            let rule = raw_strs[i];
+            if should_skip_process_rule(rule, has_dedicated_ai) {
+                i += 1;
+                continue;
+            }
+
+            // 1. Collapse contiguous UDP/443 QUIC REJECT `AND` rules into a single SUB-RULE
+            //    so TCP and non-443 UDP traffic skip all QUIC checks in O(1).
+            if allow_quic_subrule && extract_quic_udp443_reject(rule).is_some() {
+                let mut j = i;
+                let mut inner_rules = Vec::new();
+                while j < raw_strs.len() {
+                    if let Some(inner) = extract_quic_udp443_reject(raw_strs[j]) {
+                        inner_rules.push(Value::String(attach_reject_action(inner)));
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if inner_rules.len() >= MIN_INLINE_RUN {
+                    let sub_compiled = self.compile_list(&inner_rules, false)?;
+                    if !sub_compiled.is_empty() {
+                        let sub_name = next_unique_key(self.sub_rules, "orbsi_quic");
+                        self.sub_rules.insert(
+                            Value::String(sub_name.clone()),
+                            Value::Sequence(sub_compiled),
+                        );
+                        compiled.push(Value::String(format!(
+                            "SUB-RULE,(AND,((NETWORK,UDP),(DST-PORT,443))),{sub_name}"
+                        )));
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+
+            // 2. Collapse contiguous DOMAIN / DOMAIN-SUFFIX runs with the same target into an
+            //    O(1) succinct domain radix trie (`type: inline`, `behavior: domain`).
+            if let Some((first_entry, first_target)) = parse_domain_rule(rule) {
+                let mut j = i + 1;
+                let mut entries = vec![first_entry];
+                while j < raw_strs.len() {
+                    if let Some((entry, target)) = parse_domain_rule(raw_strs[j])
+                        && target == first_target
+                    {
+                        entries.push(entry);
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if entries.len() >= MIN_INLINE_RUN {
+                    let base = if !allow_quic_subrule && first_target == "REJECT" {
+                        "orbsi_quic_domains"
+                    } else if first_target == "AI" {
+                        "orbsi_ai_domains"
+                    } else {
+                        "orbsi_domains"
+                    };
+                    let prov_name = self.alloc_unique_provider(base, "domain", entries);
+                    let (resolved, outlet) = self.resolve_target(first_target);
+                    let target = if outlet.is_some() { resolved } else { first_target };
+                    let prefix = format!("RULE-SET,{prov_name}");
+                    compiled.push(Value::String(format!("{prefix},{target}")));
+                    if outlet.is_some() {
+                        compiled.push(Value::String(udp_fail_closed_guard(&prefix, "")));
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+
+            // 3. Collapse contiguous IP-CIDR / IP-CIDR6 runs with the same target & flags into
+            //    an O(1) inline `ipcidr` radix trie.
+            if let Some((first_cidr, first_target, first_flags)) = parse_cidr_rule(rule) {
+                let mut j = i + 1;
+                let mut cidrs = vec![first_cidr.to_string()];
+                while j < raw_strs.len() {
+                    if let Some((cidr, target, flags)) = parse_cidr_rule(raw_strs[j])
+                        && target == first_target
+                        && flags == first_flags
+                    {
+                        cidrs.push(cidr.to_string());
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if cidrs.len() >= MIN_INLINE_RUN {
+                    let base = if first_target == "DIRECT" {
+                        "orbsi_private_cidr"
+                    } else if first_target == "AI" {
+                        "orbsi_ai_cidr"
+                    } else {
+                        "orbsi_cidr"
+                    };
+                    let prov_name = self.alloc_unique_provider(base, "ipcidr", cidrs);
+                    let (resolved, outlet) = self.resolve_target(first_target);
+                    let target = if outlet.is_some() { resolved } else { first_target };
+                    let prefix = format!("RULE-SET,{prov_name}");
+                    compiled.push(Value::String(format!("{prefix},{target}{first_flags}")));
+                    if outlet.is_some() {
+                        compiled.push(Value::String(udp_fail_closed_guard(&prefix, first_flags)));
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+
+            // 4. Single rule compilation with optional DOMAIN-REGEX suffix pre-filter and
+            //    UDP-only fail-closed guard (TCP skips the guard in O(1)).
+            let Some((prefix, outlet, flags)) = outlet_action(rule) else {
+                compiled.push(Value::String(rule.to_owned()));
+                i += 1;
+                continue;
+            };
+            let target = match outlet {
+                RuleOutlet::Proxy => self.primary_group,
+                RuleOutlet::Ai => self.ai_group.unwrap_or(self.primary_group),
+            };
+            let opt_prefix = prefilter_domain_regex(prefix);
+            let eff_prefix = opt_prefix.as_deref().unwrap_or(prefix);
+            compiled.push(Value::String(format!("{eff_prefix},{target}{flags}")));
+            // Mihomo skips a matched adapter without UDP support and ultimately defaults to
+            // DIRECT. Guard the same predicate for UDP before any subsequent CN/IP direct rule.
+            // Guarding with (NETWORK,UDP) avoids duplicate RULE-SET / regex evaluation on TCP.
+            compiled.push(Value::String(udp_fail_closed_guard(eff_prefix, flags)));
+            i += 1;
+        }
+        Ok(compiled)
+    }
+}
+
+fn next_unique_key(map: &Mapping, base: &str) -> String {
+    if !map.contains_key(Value::String(base.to_string())) {
+        return base.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}_{n}");
+        if !map.contains_key(Value::String(candidate.clone())) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn strip_no_resolve_suffix(s: &str) -> Option<&str> {
+    let (head, tail) = s.rsplit_once(',')?;
+    if tail.trim().eq_ignore_ascii_case("no-resolve") {
+        Some(head.trim_end())
+    } else {
+        None
+    }
+}
+
+fn attach_reject_action(inner: &str) -> String {
+    if let Some(head) = strip_no_resolve_suffix(inner) {
+        format!("{head},REJECT,no-resolve")
+    } else {
+        format!("{inner},REJECT")
+    }
+}
+
+fn extract_quic_udp443_reject(rule: &str) -> Option<&str> {
+    let rest = rule.strip_prefix("AND,((NETWORK,UDP),(DST-PORT,443),(")?;
+    let inner = rest.strip_suffix(")),REJECT")?;
+    // Ensure balanced parens so we never mis-parse complex nested rules.
+    let mut depth = 0i32;
+    for b in inner.bytes() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    (depth == 0 && !inner.is_empty()).then_some(inner)
+}
+
+fn parse_domain_rule(rule: &str) -> Option<(String, &str)> {
+    let (kind, rest) = rule.split_once(',')?;
+    let (host, target) = rest.split_once(',')?;
+    // Only collapse plain 3-field domain rules without extra flags or commas.
+    if target.contains(',') {
+        return None;
+    }
+    let host = host.trim();
+    let target = target.trim();
+    if host.is_empty() || target.is_empty() || host.contains(char::is_whitespace) {
+        return None;
+    }
+    if kind.trim().eq_ignore_ascii_case("DOMAIN-SUFFIX") {
+        Some((format!("+.{host}"), target))
+    } else if kind.trim().eq_ignore_ascii_case("DOMAIN") {
+        Some((host.to_string(), target))
+    } else {
+        None
+    }
+}
+
+fn parse_cidr_rule(rule: &str) -> Option<(&str, &str, &str)> {
+    let (kind, rest) = rule.split_once(',')?;
+    let k = kind.trim();
+    if !k.eq_ignore_ascii_case("IP-CIDR") && !k.eq_ignore_ascii_case("IP-CIDR6") {
+        return None;
+    }
+    let (body, flags) = if let Some((head, tail)) = rest.rsplit_once(',')
+        && tail.trim().eq_ignore_ascii_case("no-resolve")
+    {
+        (head, &rest[head.len()..])
+    } else {
+        (rest, "")
+    };
+    let (cidr, target) = body.split_once(',')?;
+    if target.contains(',') {
+        return None;
+    }
+    let cidr = cidr.trim();
+    let target = target.trim();
+    if cidr.is_empty() || target.is_empty() {
+        return None;
+    }
+    Some((cidr, target, flags))
+}
+
+/// If a `DOMAIN-REGEX` ends with a literal escaped domain suffix like `\.webpubsub\.azure\.com$`
+/// (without top-level `|` alternation), guard it with a fast O(1) `DOMAIN-SUFFIX` pre-filter so
+/// Mihomo never invokes the regex engine on unrelated hosts.
+fn prefilter_domain_regex(prefix: &str) -> Option<String> {
+    let (kind, pattern) = prefix.split_once(',')?;
+    if !kind.trim().eq_ignore_ascii_case("DOMAIN-REGEX") {
+        return None;
+    }
+    let pat = pattern.trim();
+    if pat.contains('|') || pat.contains(',') {
+        return None;
+    }
+    let core = pat.strip_suffix('$')?;
+    // Walk backwards extracting `\.label` segments (ASCII hostname labels).
+    let mut labels = Vec::new();
+    let mut rem = core;
+    loop {
+        let Some(pos) = rem.rfind("\\.") else {
+            break;
+        };
+        let label = &rem[pos + 2..];
+        if !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            labels.push(label);
+            rem = &rem[..pos];
+        } else {
+            break;
+        }
+    }
+    if labels.len() < 2 {
+        return None;
+    }
+    labels.reverse();
+    let suffix = labels.join(".");
+    Some(format!(
+        "AND,((DOMAIN-SUFFIX,{suffix}),(DOMAIN-REGEX,{pat}))"
+    ))
+}
+
+fn udp_fail_closed_guard(prefix: &str, flags: &str) -> String {
+    if prefix.eq_ignore_ascii_case("MATCH")
+        || prefix.contains("(NETWORK,UDP)")
+        || prefix.eq_ignore_ascii_case("NETWORK,UDP")
+    {
+        return format!("{prefix},REJECT{flags}");
+    }
+    if let Some(inner) = prefix.strip_prefix("AND,(").and_then(|s| s.strip_suffix(')'))
+        && flags.is_empty()
+    {
+        return format!("AND,((NETWORK,UDP),{inner}),REJECT");
+    }
+    format!("AND,((NETWORK,UDP),({prefix}{flags})),REJECT")
+}
+
+fn is_os_unreachable_process(proc_name: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if proc_name.len() > 4 && proc_name[proc_name.len() - 4..].eq_ignore_ascii_case(".exe") {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if matches!(
+            proc_name,
+            "ChatGPT" | "ChatGPT Helper" | "codex" | "Claude" | "Claude Helper" | "claude"
+        ) {
+            return true;
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        if BUILTIN_DESKTOP_AI_PROCS.contains(&proc_name) {
+            return true;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "android")))]
+    let _ = proc_name;
+    false
+}
+
+fn should_skip_process_rule(rule: &str, has_dedicated_ai: bool) -> bool {
+    let Some((kind, rest)) = rule.split_once(',') else {
+        return false;
+    };
+    if !kind.trim().eq_ignore_ascii_case("PROCESS-NAME") {
+        return false;
+    }
+    let Some((proc_name, target)) = rest.split_once(',') else {
+        return false;
+    };
+    let proc_name = proc_name.trim();
+    if is_os_unreachable_process(proc_name) {
+        return true;
+    }
+    // In single-outlet mode (`AI == primary_group`), built-in AI desktop process rules sitting
+    // above ads/cn_domain force an OS socket-table scan (~1.2 ms/conn) on every non-AI TCP
+    // connection even though all explicit AI/telemetry domains and overseas fallback already
+    // route to the same primary_group. Keep them whenever a dedicated AI outlet is active.
+    if !has_dedicated_ai
+        && target.trim() == "AI"
+        && BUILTIN_DESKTOP_AI_PROCS.contains(&proc_name)
+    {
+        return true;
+    }
+    false
 }
 
 /// Split from the right so nested logic and regex commas stay intact. A SUB-RULE
@@ -536,6 +963,17 @@ mod tests {
         );
     }
 
+    fn inline_payload<'a>(map: &'a Mapping, provider: &str) -> Vec<&'a str> {
+        map.get(Value::String("rule-providers".into()))
+            .and_then(|v| v.get(provider))
+            .and_then(|p| p.get("payload"))
+            .and_then(|v| v.as_sequence())
+            .expect("inline provider payload")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect()
+    }
+
     #[test]
     fn default_global_rules_yaml_parses_and_rewrites_cleanly() {
         let mut map = Mapping::new();
@@ -546,27 +984,35 @@ mod tests {
             .get(Value::String("rules".into()))
             .and_then(|v| v.as_sequence())
             .expect("rules sequence");
-        assert!(rules.len() > 100);
-        assert!(rules.iter().any(|v| v.as_str() == Some("DOMAIN-SUFFIX,claude.ai,节点选择")));
-        assert!(rules.iter().any(|v| v.as_str() == Some("IP-CIDR,160.79.104.0/21,节点选择,no-resolve")));
+        // Compact compiled rule list (inline domain/CIDR radix tries + QUIC SUB-RULE)
+        assert!(rules.len() < 45, "compiled rules should stay compact: {}", rules.len());
+        assert!(rules.iter().any(|v| v.as_str() == Some("RULE-SET,orbsi_ai_domains,节点选择")));
+        assert!(rules
+            .iter()
+            .any(|v| v.as_str() == Some("RULE-SET,orbsi_ai_cidr,节点选择,no-resolve")));
+        assert!(rules
+            .iter()
+            .any(|v| v.as_str() == Some("RULE-SET,orbsi_private_cidr,DIRECT,no-resolve")));
+        assert!(rules.iter().any(|v| {
+            v.as_str() == Some("SUB-RULE,(AND,((NETWORK,UDP),(DST-PORT,443))),orbsi_quic")
+        }));
         assert!(rules.iter().any(|v| v.as_str() == Some("MATCH,节点选择")));
         assert!(rules.iter().any(|v| v.as_str() == Some("RULE-SET,ads,REJECT")));
         assert!(rules.iter().any(|v| v.as_str() == Some("RULE-SET,cn_domain,DIRECT")));
         assert!(rules
             .iter()
             .any(|v| v.as_str() == Some("RULE-SET,cn_ip,DIRECT,no-resolve")));
-        assert!(rules
-            .iter()
-            .any(|v| v.as_str() == Some("IP-CIDR,255.255.255.255/32,DIRECT,no-resolve")));
-        assert!(rules
-            .iter()
-            .any(|v| v.as_str() == Some("IP-CIDR,240.0.0.0/4,DIRECT,no-resolve")));
-        assert!(rules
-            .iter()
-            .any(|v| v.as_str() == Some("IP-CIDR,224.0.0.0/4,DIRECT,no-resolve")));
-        assert!(rules
-            .iter()
-            .any(|v| v.as_str() == Some("IP-CIDR6,ff00::/8,DIRECT,no-resolve")));
+
+        let ai_doms = inline_payload(&map, "orbsi_ai_domains");
+        assert!(ai_doms.contains(&"+.claude.ai"));
+        assert!(ai_doms.contains(&"+.openai.com"));
+        let ai_cidrs = inline_payload(&map, "orbsi_ai_cidr");
+        assert!(ai_cidrs.contains(&"160.79.104.0/21"));
+        let priv_cidrs = inline_payload(&map, "orbsi_private_cidr");
+        assert!(priv_cidrs.contains(&"255.255.255.255/32"));
+        assert!(priv_cidrs.contains(&"240.0.0.0/4"));
+        assert!(priv_cidrs.contains(&"224.0.0.0/4"));
+        assert!(priv_cidrs.contains(&"ff00::/8"));
         assert!(!is_previous_unmodified_default(DEFAULT_GLOBAL_RULES_YAML));
         assert!(!is_previous_unmodified_default("rules:\n  - MATCH,PROXY\n"));
 
@@ -588,14 +1034,21 @@ mod tests {
             let rule = rule.as_str().unwrap();
             assert!(!rule.starts_with("DOMAIN-KEYWORD,"));
             if rule.ends_with(",PROXY") || rule.ends_with(",PROXY,no-resolve") {
-                assert_eq!(
-                    compiled[i + 1].as_str().unwrap(),
-                    rule.replace(",PROXY", ",REJECT")
+                let next = compiled[i + 1].as_str().unwrap();
+                assert!(
+                    next.ends_with(",REJECT") || next.ends_with(",REJECT,no-resolve"),
+                    "missing UDP fail-closed REJECT guard after {rule}: got {next}"
                 );
+                if rule != "MATCH,PROXY" {
+                    assert!(
+                        next.starts_with("AND,((NETWORK,UDP),"),
+                        "TCP traffic should skip UDP guard in O(1): {next}"
+                    );
+                }
                 protected += 1;
             }
         }
-        assert!(protected > 80);
+        assert!(protected >= 10);
         assert_eq!(compiled.last().unwrap().as_str(), Some("MATCH,REJECT"));
     }
 
@@ -633,21 +1086,42 @@ sub-rules:
         .expect("dual-outlet global rules should parse cleanly");
 
         let compiled = map["rules"].as_sequence().unwrap();
-        let claude_idx = compiled
+        let ai_idx = compiled
             .iter()
-            .position(|v| v.as_str() == Some("DOMAIN-SUFFIX,claude.ai,Orbsi-AI"))
-            .expect("claude.ai should route to Orbsi-AI");
+            .position(|v| v.as_str() == Some("RULE-SET,orbsi_ai_domains,Orbsi-AI"))
+            .expect("orbsi_ai_domains should route to Orbsi-AI");
         assert_eq!(
-            compiled[claude_idx + 1].as_str(),
-            Some("DOMAIN-SUFFIX,claude.ai,REJECT"),
+            compiled[ai_idx + 1].as_str(),
+            Some("AND,((NETWORK,UDP),(RULE-SET,orbsi_ai_domains)),REJECT"),
             "AI rule must keep UDP fail-closed REJECT guard"
         );
-        assert!(compiled
+        let ai_doms = inline_payload(&map, "orbsi_ai_domains");
+        assert!(ai_doms.contains(&"+.claude.ai"));
+        assert!(ai_doms.contains(&"+.stripe.com"));
+        assert!(ai_doms.contains(&"a.nel.cloudflare.com"));
+        assert!(ai_doms.contains(&"+.chatgpt.site"));
+        assert!(ai_doms.contains(&"+.chatgpt-team.site"));
+        assert!(ai_doms.contains(&"+.gemini.google.com"));
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let expected_codex = if cfg!(windows) {
+                "PROCESS-NAME,codex.exe,Orbsi-AI"
+            } else {
+                "PROCESS-NAME,codex,Orbsi-AI"
+            };
+            assert!(compiled.iter().any(|v| v.as_str() == Some(expected_codex)));
+        }
+
+        let quic_doms = inline_payload(&map, "orbsi_quic_domains");
+        assert!(quic_doms.contains(&"+.chatgpt.com"));
+        assert!(quic_doms.contains(&"+.openai.com"));
+        assert!(quic_doms.contains(&"a.nel.cloudflare.com"));
+        let quic_sub = map["sub-rules"]["orbsi_quic"].as_sequence().unwrap();
+        assert!(quic_sub
             .iter()
-            .any(|v| v.as_str() == Some("DOMAIN-SUFFIX,stripe.com,Orbsi-AI")));
-        assert!(compiled
-            .iter()
-            .any(|v| v.as_str() == Some("DOMAIN-SUFFIX,gemini.google.com,Orbsi-AI")));
+            .any(|v| v.as_str() == Some("RULE-SET,orbsi_quic_domains,REJECT")));
+
         assert!(compiled
             .iter()
             .any(|v| v.as_str() == Some("RULE-SET,google,日常节点")));

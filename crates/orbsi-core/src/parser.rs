@@ -76,18 +76,112 @@ pub fn parse_subscription_content(raw: &str) -> Result<ParsedProfile, String> {
     parse_mapping(subscription_mapping(raw)?)
 }
 
+pub(crate) fn serialize_yaml_or_json(val: &Value) -> Result<String, String> {
+    serde_json::to_string(val)
+        .or_else(|_| serde_yaml_ng::to_string(val))
+        .map_err(|e| format!("序列化配置失败: {e}"))
+}
+
+pub(crate) fn parse_value_fast(trimmed: &str) -> Result<Value, ()> {
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            return Ok(val);
+        }
+    }
+    serde_yaml_ng::from_str::<Value>(trimmed).map_err(|_| ())
+}
+
+#[derive(serde::Deserialize)]
+struct LightProxy {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct LightNodesDoc {
+    #[serde(default)]
+    proxies: Vec<LightProxy>,
+    #[serde(rename = "proxy-providers", default)]
+    proxy_providers: Option<serde::de::IgnoredAny>,
+}
+
+fn nodes_from_light_doc(doc: LightNodesDoc) -> Option<Vec<NodeItem>> {
+    if doc.proxy_providers.is_some() || doc.proxies.is_empty() {
+        return None;
+    }
+    let mut seen = HashSet::with_capacity(doc.proxies.len());
+    let mut nodes = Vec::with_capacity(doc.proxies.len());
+    for item in doc.proxies {
+        let Some(name) = item.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !seen.insert(name.to_string()) {
+            continue;
+        }
+        let raw_type = item.kind.as_deref().unwrap_or("proxy");
+        if matches!(raw_type.trim().to_ascii_lowercase().as_str(), "direct" | "pass") {
+            continue;
+        }
+        nodes.push(NodeItem {
+            name: name.to_string(),
+            protocol: short_protocol_badge(raw_type),
+            region_code: infer_region_code(name),
+            delay_ms: None,
+            delay_error: None,
+        });
+    }
+    (!nodes.is_empty()).then_some(nodes)
+}
+
 pub(crate) fn parse_mapping(map: Mapping) -> Result<ParsedProfile, String> {
     let (map, nodes, primary_group) = normalize(map)?;
-    let normalized_yaml = serde_yaml_ng::to_string(&map)
-        .map_err(|e| format!("生成规范 YAML 失败: {e}"))?;
+    let normalized_yaml = serialize_yaml_or_json(&Value::Mapping(map))
+        .map_err(|e| format!("生成规范配置失败: {e}"))?;
     Ok(ParsedProfile { normalized_yaml, nodes, primary_group })
 }
 
 /// Loading an existing profile into the list only needs its nodes.
 pub fn subscription_nodes(raw: &str) -> Result<Vec<NodeItem>, String> {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}');
+    if trimmed.is_empty() {
+        return Err("订阅内容为空，请检查链接或 YAML 文件".to_string());
+    }
+    // Fast path: deserialize only `proxies: [{name, type}]`, skipping large `rules:` /
+    // `proxy-groups:` blocks completely when no `proxy-providers` or YAML merge anchors exist.
+    if trimmed.starts_with('{') {
+        if let Ok(doc) = serde_json::from_str::<LightNodesDoc>(trimmed) {
+            if let Some(nodes) = nodes_from_light_doc(doc) {
+                return Ok(nodes);
+            }
+        }
+    } else if !looks_like_proxy_uri_list(trimmed)
+        && !trimmed.contains("proxy-providers")
+        && !trimmed.contains("<<:")
+    {
+        if let Ok(doc) = serde_yaml_ng::from_str::<LightNodesDoc>(trimmed) {
+            if let Some(nodes) = nodes_from_light_doc(doc) {
+                return Ok(nodes);
+            }
+        }
+    }
     let mut map = subscription_mapping(raw)?;
     crate::providers::expand(&mut map)?;
     checked_nodes(&map)
+}
+
+/// Builds a minimal 3-key validation config (`proxies`, `proxy-groups`, `rules: [MATCH,DIRECT]`)
+/// in a single pass for `mihomo -t`, avoiding a redundant full serialize + re-parse round-trip.
+pub fn build_validation_config(raw_yaml: &str) -> Result<String, String> {
+    let (mut map, _, primary_group) = normalized_mapping(raw_yaml)?;
+    neutralize_auto_switch_groups(&mut map, &primary_group);
+    map.retain(|key, _| matches!(key.as_str(), Some("proxies" | "proxy-groups")));
+    map.insert(
+        Value::String("rules".into()),
+        Value::Sequence(vec![Value::String("MATCH,DIRECT".into())]),
+    );
+    serialize_yaml_or_json(&Value::Mapping(map)).map_err(|_| "无法生成校验配置".to_string())
 }
 
 pub(crate) fn subscription_mapping(raw: &str) -> Result<Mapping, String> {
@@ -96,25 +190,30 @@ pub(crate) fn subscription_mapping(raw: &str) -> Result<Mapping, String> {
         return Err("订阅内容为空，请检查链接或 YAML 文件".to_string());
     }
 
-    // 1. Try parsing directly as Clash/Mihomo YAML
-    if let Ok(Value::Mapping(mut map)) = serde_yaml_ng::from_str::<Value>(trimmed) {
-        if map.contains_key(Value::String("proxies".into()))
-            || map.contains_key(Value::String("proxy-providers".into()))
-        {
-            apply_provider_merges(&mut map)?;
-            return Ok(map);
+    // 1. Check plain proxy URI list before invoking YAML parser on non-YAML input.
+    if !looks_like_proxy_uri_list(trimmed) {
+        if let Ok(Value::Mapping(mut map)) = parse_value_fast(trimmed) {
+            if map.contains_key(Value::String("proxies".into()))
+                || map.contains_key(Value::String("proxy-providers".into()))
+            {
+                apply_provider_merges(&mut map)?;
+                return Ok(map);
+            }
         }
     }
 
-    // 2. Try plain URI lines or Base64-decoded URI lines
+    // 2. Try plain URI lines or Base64-decoded URI lines / YAML
     let decoded_text = if looks_like_proxy_uri_list(trimmed) {
         trimmed.to_string()
     } else if let Some(decoded) = try_decode_base64_text(trimmed) {
-        // Sometimes subscriptions base64-encode a full YAML!
-        if let Ok(Value::Mapping(mut map)) = serde_yaml_ng::from_str::<Value>(&decoded) {
-            if map.contains_key("proxies") || map.contains_key("proxy-providers") {
-                apply_provider_merges(&mut map)?;
-                return Ok(map);
+        // Sometimes subscriptions base64-encode a full YAML or JSON config!
+        let dec_trimmed = decoded.trim().trim_start_matches('\u{feff}');
+        if !looks_like_proxy_uri_list(dec_trimmed) {
+            if let Ok(Value::Mapping(mut map)) = parse_value_fast(dec_trimmed) {
+                if map.contains_key("proxies") || map.contains_key("proxy-providers") {
+                    apply_provider_merges(&mut map)?;
+                    return Ok(map);
+                }
             }
         }
         decoded
@@ -358,7 +457,7 @@ pub fn build_runtime_config(
         build_tun_value(opts.tun_enable, opts.ipv6),
     );
 
-    let yaml = serde_yaml_ng::to_string(&Value::Mapping(map))
+    let yaml = serialize_yaml_or_json(&Value::Mapping(map))
         .map_err(|e| format!("序列化运行配置失败: {e}"))?;
 
     Ok(RuntimeConfigResult {
@@ -429,18 +528,23 @@ fn inject_ai_outlet(
             .cloned()
             .or_else(|| pick_default_node(daily_nodes))
     } else {
-        let (ai_map, ai_nodes, _) = normalized_mapping(&ai_cfg.raw_yaml)
+        let mut ai_map = subscription_mapping(&ai_cfg.raw_yaml)
             .map_err(|e| format!("AI 专线订阅解析失败: {e}"))?;
-        let ai_raw_proxies = ai_map
-            .get("proxies")
-            .and_then(Value::as_sequence)
-            .cloned()
-            .unwrap_or_default();
+        crate::providers::expand(&mut ai_map)
+            .map_err(|e| format!("AI 专线订阅解析失败: {e}"))?;
+        let ai_nodes = checked_nodes(&ai_map)
+            .map_err(|e| format!("AI 专线订阅解析失败: {e}"))?;
+        let ai_raw_proxies = match ai_map.remove("proxies") {
+            Some(Value::Sequence(v)) => v,
+            _ => Vec::new(),
+        };
 
-        // Pass 1: allocate conflict-free runtime names for every proxy in the AI subscription.
+        // Pass 1: allocate conflict-free runtime names for every proxy in the AI subscription,
+        // moving owned proxy mappings instead of deep-cloning them.
         let mut renamed: Vec<(String, Mapping)> = Vec::with_capacity(ai_raw_proxies.len());
+        let mut dedup_next: HashMap<String, usize> = HashMap::new();
         for entry in ai_raw_proxies {
-            let Some(pm) = entry.as_mapping() else { continue };
+            let Value::Mapping(pm) = entry else { continue };
             let orig = pm
                 .get("name")
                 .and_then(Value::as_str)
@@ -450,13 +554,13 @@ fn inject_ai_outlet(
                 continue;
             }
             let runtime_name = if used.contains(orig) {
-                deduplicate_name(&format!("{orig} [AI]"), &mut used)
+                deduplicate_name_indexed(&format!("{orig} [AI]"), &mut used, &mut dedup_next)
             } else {
                 used.insert(orig.to_owned());
                 orig.to_owned()
             };
             node_map.entry(orig.to_owned()).or_insert_with(|| runtime_name.clone());
-            renamed.push((runtime_name, pm.clone()));
+            renamed.push((runtime_name, pm));
         }
         if renamed.is_empty() {
             return Err("AI 专线订阅中没有可用节点".to_string());
@@ -804,7 +908,6 @@ fn harden_imported_dns(
     ai_group: Option<&str>,
     active_providers: &HashSet<String>,
 ) {
-    let valid_targets = collect_valid_dns_proxy_targets(map);
     let key = Value::String("dns".into());
     let needs_replacement = match map.get(&key) {
         Some(Value::Mapping(dns_map)) => {
@@ -877,6 +980,7 @@ fn harden_imported_dns(
         return;
     }
 
+    let valid_targets = collect_valid_dns_proxy_targets(map);
     let encoded_primary = encode_dns_proxy_tag(primary_group);
     if let Some(Value::Mapping(dns_map)) = map.get_mut(&key) {
         dns_map.insert(Value::String("enable".into()), Value::Bool(true));
@@ -1055,6 +1159,8 @@ fn insert_ai_dns_policies(policy: &mut Mapping, ai_group: &str) {
         "+.openai.com",
         "+.openai.org",
         "+.chatgpt.com",
+        "+.chatgpt.site",
+        "+.chatgpt-team.site",
         "+.chat.com",
         "+.sora.com",
         "+.oaistatic.com",
@@ -1095,6 +1201,7 @@ fn insert_ai_dns_policies(policy: &mut Mapping, ai_group: &str) {
         "openai.auth0.com",
         "anthropic.auth0.com",
         crate::global_rules::CHALLENGE_HOST,
+        "a.nel.cloudflare.com",
         "servd-anthropic-website.b-cdn.net",
         "openaiapi-site.azureedge.net",
         "openaiassets.blob.core.windows.net",
@@ -1716,14 +1823,34 @@ fn harden_rule_providers(map: &mut Mapping, primary_group: &str) {
     }
 }
 
-fn rules_use_process_matching(map: &Mapping) -> bool {
-    let Some(Value::Sequence(rules)) = map.get(Value::String("rules".into())) else {
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
         return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn rules_use_process_matching(map: &Mapping) -> bool {
+    let has_proc = |seq: &[Value]| {
+        seq.iter()
+            .any(|r| r.as_str().is_some_and(|s| contains_ascii_ignore_case(s, "PROCESS-")))
     };
-    rules.iter().any(|r| {
-        r.as_str()
-            .is_some_and(|s| s.to_ascii_uppercase().contains("PROCESS-"))
-    })
+    if map
+        .get(Value::String("rules".into()))
+        .and_then(Value::as_sequence)
+        .is_some_and(|seq| has_proc(seq))
+    {
+        return true;
+    }
+    if let Some(Value::Mapping(sub_rules)) = map.get(Value::String("sub-rules".into())) {
+        return sub_rules
+            .values()
+            .filter_map(Value::as_sequence)
+            .any(|seq| has_proc(seq));
+    }
+    false
 }
 
 fn extract_nodes_from_mapping(map: &Mapping) -> Vec<NodeItem> {
@@ -2103,29 +2230,180 @@ const STRONG_INFO_NODE_MARKERS: &[&str] = &[
     "到期提醒",
 ];
 
+const fn ascii_letter_mask(s: &str) -> u32 {
+    let bytes = s.as_bytes();
+    let mut mask = 0u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= b'a' && b <= b'z' {
+            mask |= 1u32 << (b - b'a');
+        }
+        i += 1;
+    }
+    mask
+}
+
 /// Infers an ISO-like region code from a node name so the compact World Map can place a live beacon.
 pub fn infer_region_code(name: &str) -> String {
-    let lower = name.to_lowercase();
-    if STRONG_INFO_NODE_MARKERS.iter().any(|m| lower.contains(m)) {
+    // Lowercase ASCII bytes onto the stack for typical node names (<= 128 B) to avoid heap allocs,
+    // and compute an ASCII letter bitmask + non-ASCII flag in a single pass.
+    let mut stack_buf = [0u8; 128];
+    let mut heap_buf = Vec::new();
+    let bytes = name.as_bytes();
+    let mut letter_mask = 0u32;
+    let mut has_non_ascii = false;
+    let lower_bytes: &[u8] = if bytes.len() <= stack_buf.len() {
+        for (dst, &b) in stack_buf.iter_mut().zip(bytes.iter()) {
+            let lb = b.to_ascii_lowercase();
+            *dst = lb;
+            if lb >= b'a' && lb <= b'z' {
+                letter_mask |= 1u32 << (lb - b'a');
+            } else if lb >= 0x80 {
+                has_non_ascii = true;
+            }
+        }
+        &stack_buf[..bytes.len()]
+    } else {
+        heap_buf.reserve(bytes.len());
+        for &b in bytes {
+            let lb = b.to_ascii_lowercase();
+            heap_buf.push(lb);
+            if lb >= b'a' && lb <= b'z' {
+                letter_mask |= 1u32 << (lb - b'a');
+            } else if lb >= 0x80 {
+                has_non_ascii = true;
+            }
+        }
+        &heap_buf
+    };
+    // Lowercasing ASCII bytes preserves UTF-8 validity.
+    let lower = unsafe { std::str::from_utf8_unchecked(lower_bytes) };
+
+    if has_non_ascii && STRONG_INFO_NODE_MARKERS.iter().any(|m| lower.contains(m)) {
         return "GLOBAL".to_string();
     }
-    let checks: &[(&str, &[&str])] = &[
-        ("JP", &["日本", "东京", "大阪", "tokyo", "osaka", "japan", "🇯🇵"]),
-        ("SG", &["新加坡", "狮城", "singapore", "🇸🇬"]),
-        ("HK", &["香港", "hong kong", "hongkong", "🇭🇰"]),
-        ("TW", &["台湾", "台北", "高雄", "taiwan", "taipei", "🇹🇼"]),
-        ("KR", &["韩国", "首尔", "korea", "seoul", "🇰🇷"]),
-        ("US", &["美国", "硅谷", "洛杉矶", "西雅图", "纽约", "圣何塞", "芝加哥", "达拉斯", "united states", "usa", "silicon", "los angeles", "seattle", "new york", "san jose", "🇺🇸"]),
-        ("UK", &["英国", "伦敦", "london", "united kingdom", "britain", "🇬🇧"]),
-        ("DE", &["德国", "法兰克福", "germany", "frankfurt", "🇩🇪"]),
-        ("FR", &["法国", "巴黎", "france", "paris", "🇫🇷"]),
-        ("NL", &["荷兰", "阿姆斯特丹", "netherlands", "amsterdam", "🇳🇱"]),
-        ("CA", &["加拿大", "多伦多", "温哥华", "canada", "toronto", "🇨🇦"]),
-        ("AU", &["澳大利亚", "澳洲", "悉尼", "墨尔本", "australia", "sydney", "🇦🇺"]),
-        ("IN", &["印度", "孟买", "india", "mumbai", "🇮🇳"]),
+
+    const CHECKS: &[(&str, &[&str], &[(&str, u32)])] = &[
+        (
+            "JP",
+            &["日本", "东京", "大阪", "🇯🇵"],
+            &[
+                ("tokyo", ascii_letter_mask("tokyo")),
+                ("osaka", ascii_letter_mask("osaka")),
+                ("japan", ascii_letter_mask("japan")),
+            ],
+        ),
+        (
+            "SG",
+            &["新加坡", "狮城", "🇸🇬"],
+            &[("singapore", ascii_letter_mask("singapore"))],
+        ),
+        (
+            "HK",
+            &["香港", "🇭🇰"],
+            &[
+                ("hong kong", ascii_letter_mask("hong kong")),
+                ("hongkong", ascii_letter_mask("hongkong")),
+            ],
+        ),
+        (
+            "TW",
+            &["台湾", "台北", "高雄", "🇹🇼"],
+            &[
+                ("taiwan", ascii_letter_mask("taiwan")),
+                ("taipei", ascii_letter_mask("taipei")),
+            ],
+        ),
+        (
+            "KR",
+            &["韩国", "首尔", "🇰🇷"],
+            &[
+                ("korea", ascii_letter_mask("korea")),
+                ("seoul", ascii_letter_mask("seoul")),
+            ],
+        ),
+        (
+            "US",
+            &["美国", "硅谷", "洛杉矶", "西雅图", "纽约", "圣何塞", "芝加哥", "达拉斯", "🇺🇸"],
+            &[
+                ("united states", ascii_letter_mask("united states")),
+                ("usa", ascii_letter_mask("usa")),
+                ("silicon", ascii_letter_mask("silicon")),
+                ("los angeles", ascii_letter_mask("los angeles")),
+                ("seattle", ascii_letter_mask("seattle")),
+                ("new york", ascii_letter_mask("new york")),
+                ("san jose", ascii_letter_mask("san jose")),
+            ],
+        ),
+        (
+            "UK",
+            &["英国", "伦敦", "🇬🇧"],
+            &[
+                ("london", ascii_letter_mask("london")),
+                ("united kingdom", ascii_letter_mask("united kingdom")),
+                ("britain", ascii_letter_mask("britain")),
+            ],
+        ),
+        (
+            "DE",
+            &["德国", "法兰克福", "🇩🇪"],
+            &[
+                ("germany", ascii_letter_mask("germany")),
+                ("frankfurt", ascii_letter_mask("frankfurt")),
+            ],
+        ),
+        (
+            "FR",
+            &["法国", "巴黎", "🇫🇷"],
+            &[
+                ("france", ascii_letter_mask("france")),
+                ("paris", ascii_letter_mask("paris")),
+            ],
+        ),
+        (
+            "NL",
+            &["荷兰", "阿姆斯特丹", "🇳🇱"],
+            &[
+                ("netherlands", ascii_letter_mask("netherlands")),
+                ("amsterdam", ascii_letter_mask("amsterdam")),
+            ],
+        ),
+        (
+            "CA",
+            &["加拿大", "多伦多", "温哥华", "🇨🇦"],
+            &[
+                ("canada", ascii_letter_mask("canada")),
+                ("toronto", ascii_letter_mask("toronto")),
+                ("vancouver", ascii_letter_mask("vancouver")),
+            ],
+        ),
+        (
+            "AU",
+            &["澳大利亚", "澳洲", "悉尼", "墨尔本", "🇦🇺"],
+            &[
+                ("australia", ascii_letter_mask("australia")),
+                ("sydney", ascii_letter_mask("sydney")),
+                ("melbourne", ascii_letter_mask("melbourne")),
+            ],
+        ),
+        (
+            "IN",
+            &["印度", "孟买", "🇮🇳"],
+            &[
+                ("india", ascii_letter_mask("india")),
+                ("mumbai", ascii_letter_mask("mumbai")),
+            ],
+        ),
     ];
-    for &(code, kws) in checks {
-        if kws.iter().any(|k| lower.contains(k)) {
+    for &(code, non_ascii_kws, ascii_kws) in CHECKS {
+        if has_non_ascii && non_ascii_kws.iter().any(|k| lower.contains(k)) {
+            return code.to_string();
+        }
+        if ascii_kws
+            .iter()
+            .any(|&(k, req)| (letter_mask & req) == req && lower.contains(k))
+        {
             return code.to_string();
         }
     }
@@ -2153,7 +2431,7 @@ pub fn infer_region_code(name: &str) -> String {
             "in" => return "IN".into(),
             _ => {}
         }
-        prev_ends_with_digit = token.chars().last().is_some_and(|c| c.is_ascii_digit());
+        prev_ends_with_digit = token.as_bytes().last().is_some_and(u8::is_ascii_digit);
     }
     "GLOBAL".to_string()
 }
@@ -2230,22 +2508,50 @@ pub fn decode_base64_utf8(input: &str) -> Option<String> {
 }
 
 fn try_decode_base64_text(input: &str) -> Option<String> {
-    let compact: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut compact = Vec::with_capacity(input.len());
+    let mut url_safe = false;
+    let mut has_pad = false;
+    for &b in input.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'-' || b == b'_' {
+            url_safe = true;
+        } else if b == b'=' {
+            has_pad = true;
+        }
+        compact.push(b);
+    }
     if compact.len() < 8 {
         return None;
     }
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(&compact)
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&compact))
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&compact))
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&compact))
-        .ok()?;
+    let decoded = if url_safe {
+        if has_pad {
+            base64::engine::general_purpose::URL_SAFE
+                .decode(&compact)
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&compact))
+        } else {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(&compact)
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&compact))
+        }
+    } else if has_pad {
+        base64::engine::general_purpose::STANDARD
+            .decode(&compact)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&compact))
+    } else {
+        base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(&compact)
+            .or_else(|_| base64::engine::general_purpose::STANDARD.decode(&compact))
+    }
+    .ok()?;
     String::from_utf8(decoded).ok()
 }
 
 fn parse_uri_lines(text: &str) -> Vec<Value> {
     let mut out = Vec::new();
     let mut used_names = HashSet::new();
+    let mut next_suffix = HashMap::new();
     let mut idx = 1usize;
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -2258,7 +2564,7 @@ fn parse_uri_lines(text: &str) -> Vec<Value> {
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
             {
-                let unique = deduplicate_name(&base_name, &mut used_names);
+                let unique = deduplicate_name_indexed(&base_name, &mut used_names, &mut next_suffix);
                 if unique != base_name {
                     node.insert("name".into(), unique.into());
                 }
@@ -2270,9 +2576,32 @@ fn parse_uri_lines(text: &str) -> Vec<Value> {
     out
 }
 
+pub(crate) fn deduplicate_name_indexed(
+    base: &str,
+    used: &mut HashSet<String>,
+    next_suffix: &mut HashMap<String, usize>,
+) -> String {
+    if !used.contains(base) {
+        let owned = base.to_string();
+        used.insert(owned.clone());
+        return owned;
+    }
+    let mut n = next_suffix.get(base).copied().unwrap_or(2);
+    loop {
+        let cand = format!("{base} ({n})");
+        n += 1;
+        if used.insert(cand.clone()) {
+            next_suffix.insert(base.to_string(), n);
+            return cand;
+        }
+    }
+}
+
 pub(crate) fn deduplicate_name(base: &str, used: &mut HashSet<String>) -> String {
-    if used.insert(base.to_string()) {
-        return base.to_string();
+    if !used.contains(base) {
+        let owned = base.to_string();
+        used.insert(owned.clone());
+        return owned;
     }
     let mut n = 2usize;
     loop {
@@ -3730,13 +4059,27 @@ proxies:
         assert_eq!(ai_grp["proxies"][1].as_str(), Some("SharedNode [AI]"));
 
         let rules = doc["rules"].as_sequence().unwrap();
-        assert!(rules.iter().any(|r| r.as_str() == Some("DOMAIN-SUFFIX,claude.ai,Orbsi-AI")));
-        assert!(rules.iter().any(|r| r.as_str() == Some("DOMAIN-SUFFIX,stripe.com,Orbsi-AI")));
+        assert!(rules
+            .iter()
+            .any(|r| r.as_str() == Some("RULE-SET,orbsi_ai_domains,Orbsi-AI")));
+        let ai_doms = doc["rule-providers"]["orbsi_ai_domains"]["payload"]
+            .as_sequence()
+            .unwrap();
+        assert!(ai_doms.iter().any(|v| v.as_str() == Some("+.claude.ai")));
+        assert!(ai_doms.iter().any(|v| v.as_str() == Some("+.stripe.com")));
         assert!(rules.iter().any(|r| r.as_str() == Some("RULE-SET,google,Daily")));
         assert!(rules.iter().any(|r| r.as_str() == Some("MATCH,Daily")));
 
         assert_eq!(
             doc["dns"]["nameserver-policy"]["+.claude.ai"][0].as_str(),
+            Some("tcp://8.8.8.8#Orbsi-AI")
+        );
+        assert_eq!(
+            doc["dns"]["nameserver-policy"]["+.chatgpt.site"][0].as_str(),
+            Some("tcp://8.8.8.8#Orbsi-AI")
+        );
+        assert_eq!(
+            doc["dns"]["nameserver-policy"]["a.nel.cloudflare.com"][0].as_str(),
             Some("tcp://8.8.8.8#Orbsi-AI")
         );
     }

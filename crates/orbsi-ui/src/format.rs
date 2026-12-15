@@ -95,23 +95,41 @@ pub fn subscription_expiry(expires: Option<u64>, now: u64) -> Option<(String, bo
 /// `max_units` keeps the familiar half-CJK scale (e.g. `20` ≈ 10 CJK, ~15 uppercase, ~20 lowercase).
 pub fn truncate_visual(s: &str, max_units: usize) -> String {
     let limit = max_units * 10;
-    let total: usize = s.chars().map(char_visual_tenths).sum();
-    if total <= limit {
-        return s.to_string();
-    }
     let budget = limit.saturating_sub(14);
-    let mut used = 0usize;
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
+    let mut total = 0usize;
+    let mut cut_byte = 0usize;
+    let mut cut_locked = false;
+    for (idx, ch) in s.char_indices() {
         let w = char_visual_tenths(ch);
-        if used + w > budget {
-            break;
+        if !cut_locked {
+            if total + w <= budget {
+                cut_byte = idx + ch.len_utf8();
+            } else {
+                cut_locked = true;
+            }
         }
-        out.push(ch);
-        used += w;
+        total += w;
+        if total > limit {
+            let mut out = String::with_capacity(cut_byte + 3);
+            out.push_str(&s[..cut_byte]);
+            out.push('…');
+            return out;
+        }
     }
-    out.push('…');
-    out
+    s.to_string()
+}
+
+/// Zero-allocation check for whether `truncate_visual(s, max_units)` would elide text.
+pub fn is_visually_truncated(s: &str, max_units: usize) -> bool {
+    let limit = max_units * 10;
+    let mut total = 0usize;
+    for ch in s.chars() {
+        total += char_visual_tenths(ch);
+        if total > limit {
+            return true;
+        }
+    }
+    false
 }
 
 fn char_visual_tenths(ch: char) -> usize {

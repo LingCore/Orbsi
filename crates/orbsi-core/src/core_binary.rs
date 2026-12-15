@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::File;
+use std::collections::HashMap;
+use std::fs::{File, Metadata};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use crate::config::AppPaths;
 
@@ -21,11 +24,68 @@ pub struct LocatedCore {
     pub sha256: String,
 }
 
-/// Computes lowercase hex SHA-256 of a file.
-pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|e| format!("无法打开内核文件 {}: {e}", path.display()))?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    mtime_nanos: u128,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileFingerprint {
+    fn from_metadata(meta: &Metadata) -> Option<Self> {
+        let mtime_nanos = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: meta.len(),
+                mtime_nanos,
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                len: meta.len(),
+                mtime_nanos,
+            })
+        }
+    }
+}
+
+fn sha256_cache() -> &'static Mutex<HashMap<PathBuf, (FileFingerprint, String)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileFingerprint, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Computes lowercase hex SHA-256 of an in-memory byte slice.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest_to_hex(&digest)
+}
+
+fn digest_to_hex(digest: &[u8]) -> String {
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn hash_open_file(file: &mut File) -> Result<String, String> {
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 128 * 1024];
     loop {
         let n = file.read(&mut buf).map_err(|e| format!("读取内核文件失败: {e}"))?;
         if n == 0 {
@@ -34,10 +94,38 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
         hasher.update(&buf[..n]);
     }
     let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
+    Ok(digest_to_hex(&digest))
+}
+
+/// Computes lowercase hex SHA-256 of a file (always reads the full file).
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| format!("无法打开内核文件 {}: {e}", path.display()))?;
+    hash_open_file(&mut file)
+}
+
+/// Computes lowercase hex SHA-256 of a file with an in-process `(path, size, mtime, inode/ctime)`
+/// cache so repeated core verification within the same app session avoids re-hashing ~56 MB.
+pub fn sha256_file_cached(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| format!("无法打开内核文件 {}: {e}", path.display()))?;
+    let fp = file.metadata().ok().and_then(|m| FileFingerprint::from_metadata(&m));
+    let key = path.to_path_buf();
+    if let Some(ref fp) = fp {
+        if let Ok(guard) = sha256_cache().lock() {
+            if let Some((cached_fp, hex)) = guard.get(&key) {
+                if cached_fp == fp {
+                    return Ok(hex.clone());
+                }
+            }
+        }
+    }
+    let hex = hash_open_file(&mut file)?;
+    if let Some(fp) = fp {
+        if let Ok(mut guard) = sha256_cache().lock() {
+            if guard.len() >= 16 && !guard.contains_key(&key) {
+                guard.clear();
+            }
+            guard.insert(key, (fp, hex.clone()));
+        }
     }
     Ok(hex)
 }
@@ -64,7 +152,7 @@ pub fn locate_and_verify_core(paths: &AppPaths) -> Result<LocatedCore, String> {
         if !candidate.is_file() {
             continue;
         }
-        let actual_sha = sha256_file(&candidate)?;
+        let actual_sha = sha256_file_cached(&candidate)?;
         let manifest_path = candidate
             .parent()
             .map(|p| p.join("core-manifest.json"));
@@ -136,7 +224,7 @@ pub fn locate_and_verify_core(_: &AppPaths) -> Result<LocatedCore, String> {
     #[cfg(target_os = "android")]
     let (path, checksum) = (crate::android::native_library_dir()?.join("libmihomo.so"),
         include_str!("../../../core/android-arm64.sha256").trim());
-    let sha256 = sha256_file(&path)?;
+    let sha256 = sha256_file_cached(&path)?;
     if sha256 != checksum { return Err("应用内的 Mihomo 内核校验失败".into()); }
     Ok(LocatedCore { path, sha256, version: "v1.19.34".into() })
 }

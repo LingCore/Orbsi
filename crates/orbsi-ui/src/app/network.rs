@@ -307,12 +307,8 @@ impl OrbsiApp {
                     result,
                     physical_up: link_up,
                 });
-                if let Some(name) = self.active_node().map(|n| n.name.clone())
-                    && let Some(node) = std::sync::Arc::make_mut(&mut self.nodes)
-                        .iter_mut()
-                        .find(|n| n.name == name)
-                {
-                    node.set_delay(result);
+                if let Some(name) = self.active_node().map(|n| n.name.clone()) {
+                    self.set_node_delay_by_name(&name, result);
                 }
                 if result.is_ok() {
                     self.network.recovery.awaiting_success = false;
