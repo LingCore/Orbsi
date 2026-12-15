@@ -28,7 +28,7 @@
 
 ## 下载与更新
 
-[下载 Orbsi v0.2.9](https://github.com/LingCore/Orbsi/releases/tag/v0.2.9) · [查看更新记录](CHANGELOG.md)
+[下载 Orbsi v0.3.0](https://github.com/LingCore/Orbsi/releases/tag/v0.3.0) · [查看更新记录](CHANGELOG.md)
 
 | 平台 | 版本 | 安装说明 |
 | --- | --- | --- |
@@ -44,10 +44,11 @@
 ## 核心特性
 
 - **纯 TUN 虚拟网卡 · 零系统代理侵入**：Windows 采用 LocalSystem 服务（`orbsi-helper.exe`），macOS 采用常驻 LaunchDaemon（`dev.lingcore.orbsi.helper`），首次开启 TUN 仅触发一次管理员授权安装，后续开关、重连与开机自启零弹窗；严格校验调用方身份（Windows SID / macOS `getpeereid` + `LOCAL_PEERPID`）与数据目录边界；主程序退出或崩溃后由 Job Object / `kqueue` 自动销毁内核与虚拟网卡，macOS 采用 `SCDynamicStoreAddTemporaryValue` 临时注册 DNS，异常退出零残留。
-- **内置全局分流与原生「AI 专线出口」**：用户只需导入订阅节点即可生效；首次启动自动生成 `global-rules.yaml`（基于 MetaCubeX `.mrs` 规则集），内置国内直连、海外代理、去广告及 Claude / OpenAI / Gemini 防风控与防 QUIC 漏 IP 规则；支持指定独立 AI 订阅/节点（双订阅自动分流 + 在线毫秒热切换），高级用户可用外部编辑器修改并支持设置内一键恢复默认。
-- **原生桌面界面与高分屏适配**：节点列表按可见区域创建行，网速变化独立刷新，输入框支持系统输入法；Windows 与 macOS 均支持自由拖拽调整窗口大小，自动对齐系统 DPI 并提供 `85%–125%` 五档界面缩放，避免系统文本缩放叠加导致文字溢出。
+- **内置全局分流、自定义规则与原生「AI 专线出口」**：用户只需导入订阅节点即可生效；首次启动自动生成 `global-rules.yaml`（基于 MetaCubeX `.mrs` 规则集），内置国内直连、海外代理、可热开关的去广告及 Claude / OpenAI / Gemini 防风控与防 QUIC 漏 IP 规则；支持结构化自定义规则（高于全局规则且不影响规则升级）、交互式「连接与分流」实时一键加规则、独立 AI 订阅/节点双出口分流及日常 / AI 出口 IP 按需核验。
+- **智能故障切换与零断流热重载**：当前节点断流或无响应时自动探测并无感切至最快可用节点；切换订阅、更新 AI 专线、调整规则 / 模式 / DNS 或开启可选本地混合代理端口（默认关闭）均优先在线热重载，不重建 TUN 虚拟网卡。
+- **原生桌面界面与高分屏适配**：四标签直达导航与快捷系统托盘菜单（含节点 / AI 专线二级切换），节点列表按可见区域虚拟滚动，网速变化独立刷新，输入框支持系统输入法；Windows 与 macOS 均支持自由拖拽调整窗口大小，自动对齐系统 DPI 并提供 `85%–125%` 五档界面缩放，避免系统文本缩放叠加导致文字溢出。
 - **昼夜双主题与悬浮网速条**：内置「瓷白 · 浅色」与「赤曜 · 暗色」双主题、交互式 3D 地球连接开关以及双形态悬浮网速条（紧凑单行 / 仪表卡，滚轮切换，自动回收工作集内存）。
-- **订阅导入与测速管理**：支持远程 URL 订阅、本地 `.yaml` / `.yml` 与常见节点 URI（VLESS REALITY / WS / gRPC、VMess、Trojan、Hysteria2、TUIC v5、AnyTLS、Shadowsocks）；支持全局与单订阅自定义 User-Agent、已有订阅在线改名 / 修改订阅链接 / 设置自动更新间隔与 UA、节点收藏置顶、一键测速、延迟色阶标示、按延迟排序与快速筛选。
+- **订阅导入与测速管理**：支持远程 URL 订阅、本地 `.yaml` / `.yml`（桌面端支持拖拽导入）、剪贴板一键导入、`clash://` 与 `orbsi://` 协议链接及常见节点 URI（VLESS REALITY / WS / gRPC、VMess、Trojan、Hysteria2、TUIC v5、AnyTLS、Shadowsocks）；支持全局与单订阅自定义 User-Agent、已有订阅在线改名 / 修改链接 / 自动更新间隔、地区筛选、隐藏超时节点、节点收藏置顶、单节点即点测速与一键智能选优。
 
 ## 桌面端连接排障
 
