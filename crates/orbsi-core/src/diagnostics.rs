@@ -44,6 +44,8 @@ pub struct Errors {
     pub tls: u32,
     pub other: u32,
     pub proxy_timeouts: u32,
+    #[serde(default)]
+    pub proxy_failures: u32,
     pub proxy_routes: u32,
     pub direct_routes: u32,
 }
@@ -73,12 +75,25 @@ impl Errors {
             let timeout = line.contains("timeout")
                 || line.contains("deadline exceeded")
                 || line.contains("timed out");
-            if timeout
-                && line.contains("[tcp] dial ")
+            let is_proxy_dial = line.contains("[tcp] dial ")
                 && !line.contains("dial direct ")
-                && !line.contains("dial reject")
-            {
-                counts.proxy_timeouts += 1;
+                && !line.contains("dial reject");
+            if is_proxy_dial {
+                if timeout {
+                    counts.proxy_timeouts += 1;
+                    counts.proxy_failures += 1;
+                } else if line.contains("refused")
+                    || line.contains("reset by peer")
+                    || line.contains("eof")
+                    || line.contains("tls")
+                    || line.contains("handshake")
+                    || line.contains("unreachable")
+                    || line.contains("no route")
+                    || line.contains("broken pipe")
+                    || line.contains("connect failed")
+                {
+                    counts.proxy_failures += 1;
+                }
             }
             if line.contains("dns") || line.contains("resolve") || line.contains("no such host") {
                 counts.dns += 1;
@@ -388,6 +403,7 @@ mod tests {
             counts,
             Errors {
                 proxy_timeouts: 1,
+                proxy_failures: 1,
                 timeout: 2,
                 dns: 1,
                 tls: 1,

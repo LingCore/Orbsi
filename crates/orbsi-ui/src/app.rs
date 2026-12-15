@@ -4,9 +4,10 @@ pub(crate) mod network;
 use orbsi_core::diagnostics::{Event, Reason};
 use crate::profile_work::{self, ImportInput, LoadedProfile, PreparedImport, Refresh, RefreshKind};
 use orbsi_core::config::{
-    AppPaths, AppSettings, DelayError, DelayResult, NodeItem, ProfileMeta, ProfileSource, ProxyMode, ThemeMode,
-    effective_user_agent, normalize_profile_name, normalize_subscription_url, normalize_user_agent,
-    now_epoch_secs,
+    AppPaths, AppSettings, DelayError, DelayResult, NodeItem, ProfileMeta, ProfileSource,
+    ProxyMode, ThemeMode, UserRule, UserRuleAction, UserRuleKind, effective_user_agent,
+    extract_target_host, normalize_profile_name, normalize_subscription_url, normalize_user_agent,
+    now_epoch_secs, parse_deep_link_subscription_url,
 };
 #[cfg(target_os = "android")]
 use orbsi_core::android::InstalledApp;
@@ -15,9 +16,11 @@ use orbsi_core::config::{AppProxyMode, normalize_package_list};
 use orbsi_core::core_binary::locate_and_verify_core;
 #[cfg(any(windows, target_os = "macos"))]
 use orbsi_core::core_binary::locate_helper_exe;
-use orbsi_core::mihomo::{ConnectionTrace, FetchedSubscription, ProxyEngine, TrafficSample};
+use orbsi_core::mihomo::{
+    ConnectionTrace, FetchedSubscription, OutletVerification, ProxyEngine, TrafficSample,
+};
 use orbsi_core::parser::{
-    is_info_placeholder_node, looks_like_proxy_uri_list,
+    is_info_placeholder_node, looks_like_inline_subscription_text,
 };
 use orbsi_core::updater::{
     CheckOutcome, InstallKind, ReleaseAsset, ReleaseInfo, UpdateState, check_for_update,
@@ -62,11 +65,18 @@ impl ActivePane {
             Self::Import => "订阅",
             Self::Settings => "设置",
             Self::About => "关于",
-            Self::Diagnostics => "诊断",
+            Self::Diagnostics => "连接",
             #[cfg(target_os = "android")]
             Self::AppProxy => "分应用",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BannerKind {
+    Info,
+    Success,
+    Error,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -168,6 +178,36 @@ pub enum Message {
         node_name: String,
         delay: DelayResult,
     },
+    ActiveAiProbeDone {
+        gen_id: u64,
+        node_name: String,
+        delay: DelayResult,
+    },
+    PingSingleNode(String),
+    SingleNodePingDone {
+        gen_id: u64,
+        node_name: String,
+        delay: DelayResult,
+    },
+    SelectFastestNode,
+    FailoverDone {
+        gen_id: u64,
+        failover_gen: u64,
+        #[cfg(not(target_os = "android"))]
+        fallback_reason: Option<Reason>,
+        reason_label: &'static str,
+        best: Option<(String, u32)>,
+        probed: Vec<(String, DelayResult)>,
+    },
+    ConfigReloaded {
+        gen_id: u64,
+        reload_gen: u64,
+        ok_banner: Option<String>,
+        fallback_raw: Arc<String>,
+        result: Result<(), String>,
+    },
+    VerifyOutlets,
+    OutletsVerified(u64, OutletVerification),
     DisconnectDone,
     SelectMode(ProxyMode),
     ModeApplied { generation: u64, mode: ProxyMode, result: Result<(), String> },
@@ -182,10 +222,44 @@ pub enum Message {
     DelaysDone(u64, Result<(), String>),
     NodeSearchChanged(String),
     ClearNodeSearch,
+    SetRegionFilter(Option<String>),
+    ToggleHideDeadNodes,
     ToggleSortByDelay,
     ToggleFavoriteNode(String),
     ToggleFavoritesOnly,
     DismissBanner,
+    ImportFromClipboard,
+    ClipboardReadDone(String),
+    FileDragHover(bool),
+    FileDropped(Vec<String>),
+    RequestDeleteProfile(String),
+    CancelDeleteProfile,
+    AiNodeSearchChanged(String),
+    ClearAiNodeSearch,
+    ToggleAiSortByDelay,
+    ToggleDiagPause,
+    SelectDiagRow(Option<String>),
+    CloseDiagConnection(String),
+    DiagConnectionClosed(Result<(), String>),
+    CopyDiagHost(String),
+    QuickRouteRule {
+        kind: UserRuleKind,
+        value: String,
+        action: UserRuleAction,
+    },
+    RemoveUserRule(usize),
+    OpenUserRules,
+    ToggleUserRulesDrawer,
+    UserRuleDraftChanged(String),
+    UserRuleKindChanged(UserRuleKind),
+    UserRuleActionChanged(UserRuleAction),
+    SubmitUserRule,
+    ReloadGlobalRules,
+    ToggleAutoFailover,
+    ToggleBlockAds,
+    ToggleLocalProxy,
+    ToggleAllowLan,
+    CopyTerminalProxyCmd,
     UrlInputChanged(String),
     ToggleImportUa,
     ImportUaChanged(String),
@@ -239,6 +313,7 @@ pub enum Message {
     SubmitUrlImport,
     UrlImportDone {
         url: String,
+        explicit_name: Option<String>,
         user_agent: Option<String>,
         result: Result<FetchedSubscription, String>,
     },
@@ -361,6 +436,62 @@ impl NodeSwitch {
     }
 }
 
+fn select_failover_candidates(
+    nodes: &[NodeItem],
+    delays: &[NodeDelay],
+    favorites: &[String],
+    exclude: &str,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(12);
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(exclude.to_string());
+    let active_region = nodes
+        .iter()
+        .find(|n| n.name == exclude)
+        .map(|n| n.region_code.as_str());
+
+    let mut push_if_valid = |name: &str| -> bool {
+        if out.len() < 12 && !is_info_placeholder_node(name) && seen.insert(name.to_string()) {
+            out.push(name.to_string());
+        }
+        out.len() >= 12
+    };
+
+    // 1. Previously measured alive nodes sorted by lowest latency
+    let mut alive: Vec<(u32, &str)> = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| delays.get(i).and_then(|d| d.ms).map(|ms| (ms, n.name.as_str())))
+        .collect();
+    alive.sort_by_key(|(ms, _)| *ms);
+    for (_, name) in alive {
+        if push_if_valid(name) {
+            break;
+        }
+    }
+    // 2. Favorite nodes
+    for fav in favorites {
+        if nodes.iter().any(|n| &n.name == fav) && push_if_valid(fav) {
+            break;
+        }
+    }
+    // 3. Same-region peers
+    if let Some(reg) = active_region {
+        for n in nodes {
+            if n.region_code == reg && push_if_valid(&n.name) {
+                break;
+            }
+        }
+    }
+    // 4. Diverse fallback across remaining real nodes
+    for n in nodes {
+        if push_if_valid(&n.name) {
+            break;
+        }
+    }
+    out
+}
+
 fn missed_health_check(misses: &mut u32, healthy: bool) -> bool {
     *misses = if healthy { 0 } else { misses.saturating_add(1) };
     *misses >= 3
@@ -415,7 +546,7 @@ pub struct OrbsiApp {
     import_epoch: u64,
     pub(super) importing_busy: bool,
     pub(super) helper_busy: bool,
-    pub(super) banner_msg: Option<(bool, String)>,
+    pub(super) banner_msg: Option<(BannerKind, String)>,
     pub(super) url_draft: String,
     pub(super) import_ua_open: bool,
     pub(super) import_ua_draft: String,
@@ -425,22 +556,43 @@ pub struct OrbsiApp {
     pub(super) edit_profile_url: String,
     pub(super) edit_profile_auto_hours: Option<u64>,
     pub(super) edit_profile_ua: String,
+    pub(super) confirm_delete_profile_id: Option<String>,
     pub(super) ai_picker_open: bool,
     pub(super) ai_nodes: Arc<Vec<NodeItem>>,
     pub(super) ai_delays: Arc<Vec<NodeDelay>>,
+    pub(super) ai_node_query: String,
+    pub(super) ai_sort_by_delay: bool,
     ai_raw_yaml: Option<Arc<String>>,
     ai_load_gen: u64,
     ai_node_switch: NodeSwitch,
     ai_batch_probe: BatchProbe,
     mini_style_save_gen: u64,
     pub(super) node_query: String,
+    pub(super) region_filter: Option<String>,
+    pub(super) hide_dead_nodes: bool,
     pub(super) sort_by_delay: bool,
     pub(super) favorites_only: bool,
+    pub(super) scroll_to_active_tick: u64,
+    pub(super) batch_total: usize,
+    auto_pick_after_batch: bool,
+    failover_in_flight: bool,
+    failover_gen: u64,
+    reload_gen: u64,
+    pub(super) outlet_checking: bool,
+    pub(super) outlet_result: Option<OutletVerification>,
+    outlet_check_gen: u64,
+    pub(super) file_drag_hover: bool,
     pub(super) diag_connections: Arc<Vec<ConnectionTrace>>,
     pub(super) diag_loading: bool,
     pub(super) diag_error: Option<String>,
     pub(super) diag_filter: DiagFilter,
     pub(super) diag_query: String,
+    pub(super) diag_paused: bool,
+    pub(super) diag_selected_id: Option<String>,
+    pub(super) user_rules_open: bool,
+    pub(super) user_rule_draft: String,
+    pub(super) user_rule_kind: UserRuleKind,
+    pub(super) user_rule_action: UserRuleAction,
     diag_gen: u64,
     diag_tick: u32,
     #[cfg(target_os = "android")]
@@ -520,13 +672,22 @@ impl OrbsiApp {
         let tutorial_step =
             (settings.disclaimer_accepted && !settings.onboarding_done).then_some(0);
         let install_kind = detect_install_kind(&paths);
-        let startup_banner =
-            startup_post_update_check(&paths, APP_VERSION).map(|n| (n.is_error, n.message));
+        let startup_banner = startup_post_update_check(&paths, APP_VERSION).map(|n| {
+            (
+                if n.is_error {
+                    BannerKind::Error
+                } else {
+                    BannerKind::Success
+                },
+                n.message,
+            )
+        });
         let update_state = UpdateState::load(&paths);
         let auto_updates = settings.auto_check_updates;
         let default_ua_draft = settings.subscription_user_agent.clone().unwrap_or_default();
         let _ = paths.ensure_global_rules_file();
-        let app = Self {
+        #[cfg_attr(target_os = "android", allow(unused_mut))]
+        let mut app = Self {
             #[cfg(not(target_os = "android"))]
             network: network::Monitor::new(paths.root.clone()),
             tx,
@@ -564,22 +725,43 @@ impl OrbsiApp {
             edit_profile_url: String::new(),
             edit_profile_auto_hours: None,
             edit_profile_ua: String::new(),
+            confirm_delete_profile_id: None,
             ai_picker_open: false,
             ai_nodes: Arc::default(),
             ai_delays: Arc::default(),
+            ai_node_query: String::new(),
+            ai_sort_by_delay: false,
             ai_raw_yaml: None,
             ai_load_gen: 0,
             ai_node_switch: NodeSwitch::default(),
             ai_batch_probe: BatchProbe::default(),
             mini_style_save_gen: 0,
             node_query: String::new(),
+            region_filter: None,
+            hide_dead_nodes: false,
             sort_by_delay: false,
             favorites_only: false,
+            scroll_to_active_tick: 0,
+            batch_total: 0,
+            auto_pick_after_batch: false,
+            failover_in_flight: false,
+            failover_gen: 0,
+            reload_gen: 0,
+            outlet_checking: false,
+            outlet_result: None,
+            outlet_check_gen: 0,
+            file_drag_hover: false,
             diag_connections: Arc::default(),
             diag_loading: false,
             diag_error: None,
             diag_filter: DiagFilter::All,
             diag_query: String::new(),
+            diag_paused: false,
+            diag_selected_id: None,
+            user_rules_open: false,
+            user_rule_draft: String::new(),
+            user_rule_kind: UserRuleKind::DomainSuffix,
+            user_rule_action: UserRuleAction::Direct,
             diag_gen: 0,
             diag_tick: 0,
             #[cfg(target_os = "android")]
@@ -685,6 +867,17 @@ impl OrbsiApp {
                 Message::CheckForUpdates(false)
             });
         }
+        #[cfg(not(target_os = "android"))]
+        if let Some(uri) = std::env::args()
+            .skip(1)
+            .find(|arg| parse_deep_link_subscription_url(arg).is_some())
+        {
+            if app.settings.disclaimer_accepted {
+                let _ = app.tx.send(Message::ClipboardReadDone(uri));
+            } else {
+                app.url_draft = uri;
+            }
+        }
         Ok(app)
     }
     fn perform<F, T>(&self, job: F, finish: impl FnOnce(T) -> Message + 'static)
@@ -748,16 +941,48 @@ impl OrbsiApp {
             .unwrap_or_default()
     }
 
+    pub(super) fn set_banner_info(&mut self, msg: impl Into<String>) {
+        self.banner_msg = Some((BannerKind::Info, msg.into()));
+    }
+
+    pub(super) fn set_banner_ok(&mut self, msg: impl Into<String>) {
+        self.banner_msg = Some((BannerKind::Success, msg.into()));
+    }
+
+    pub(super) fn set_banner_err(&mut self, msg: impl Into<String>) {
+        self.banner_msg = Some((BannerKind::Error, msg.into()));
+    }
+
     pub fn set_nodes(&mut self, nodes: Arc<Vec<NodeItem>>) {
-        let len = nodes.len();
+        let prev: std::collections::HashMap<&str, NodeDelay> = self
+            .nodes
+            .iter()
+            .zip(self.node_delays.iter())
+            .filter(|(_, d)| d.ms.is_some() || d.err.is_some())
+            .map(|(n, d)| (n.name.as_str(), *d))
+            .collect();
+        let next_delays: Vec<NodeDelay> = nodes
+            .iter()
+            .map(|n| prev.get(n.name.as_str()).copied().unwrap_or_default())
+            .collect();
         self.nodes = nodes;
-        self.node_delays = Arc::new(vec![NodeDelay::default(); len]);
+        self.node_delays = Arc::new(next_delays);
     }
 
     pub fn set_ai_nodes(&mut self, nodes: Arc<Vec<NodeItem>>) {
-        let len = nodes.len();
+        let prev: std::collections::HashMap<&str, NodeDelay> = self
+            .ai_nodes
+            .iter()
+            .zip(self.ai_delays.iter())
+            .filter(|(_, d)| d.ms.is_some() || d.err.is_some())
+            .map(|(n, d)| (n.name.as_str(), *d))
+            .collect();
+        let next_delays: Vec<NodeDelay> = nodes
+            .iter()
+            .map(|n| prev.get(n.name.as_str()).copied().unwrap_or_default())
+            .collect();
         self.ai_nodes = nodes;
-        self.ai_delays = Arc::new(vec![NodeDelay::default(); len]);
+        self.ai_delays = Arc::new(next_delays);
     }
 
     pub fn set_node_delay_by_name(&mut self, node_name: &str, result: DelayResult) {
@@ -767,6 +992,193 @@ impl OrbsiApp {
                 slot.apply(result);
             }
         }
+    }
+
+    pub fn set_ai_node_delay_by_name(&mut self, node_name: &str, result: DelayResult) {
+        if let Some(idx) = self.ai_nodes.iter().position(|n| n.name == node_name) {
+            let delays = Arc::make_mut(&mut self.ai_delays);
+            if let Some(slot) = delays.get_mut(idx) {
+                slot.apply(result);
+            }
+        }
+    }
+
+    /// Computes ordered indices of currently visible nodes matching search, region filter,
+    /// favorites-only, hide-dead, and delay sort — shared by `StepNode`, filtered speedtest,
+    /// and `SelectFastestNode`.
+    pub fn visible_node_indices(&self) -> Vec<usize> {
+        let q = self.node_query.trim().to_lowercase();
+        let fav_set: std::collections::HashSet<&str> = self
+            .settings
+            .favorite_nodes
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let reg = self.region_filter.as_deref();
+        let mut order: Vec<usize> = (0..self.nodes.len())
+            .filter(|&i| {
+                let n = &self.nodes[i];
+                if self.favorites_only && !fav_set.contains(n.name.as_str()) {
+                    return false;
+                }
+                if let Some(r) = reg
+                    && n.region_code != r
+                {
+                    return false;
+                }
+                if self.hide_dead_nodes
+                    && self
+                        .node_delays
+                        .get(i)
+                        .is_some_and(|d| d.err.is_some())
+                    && self.settings.selected_node.as_deref() != Some(n.name.as_str())
+                {
+                    return false;
+                }
+                q.is_empty()
+                    || n.name.to_lowercase().contains(&q)
+                    || n.region_code.to_lowercase().contains(&q)
+                    || n.protocol.to_lowercase().contains(&q)
+            })
+            .collect();
+        if self.sort_by_delay {
+            order.sort_by_cached_key(|&i| {
+                let pinned = fav_set.contains(self.nodes[i].name.as_str());
+                let nd = self.node_delays.get(i).copied().unwrap_or_default();
+                (!pinned, nd.ms.is_none(), nd.err.is_some(), nd.ms)
+            });
+        } else if !fav_set.is_empty() {
+            let (mut pinned, rest): (Vec<_>, Vec<_>) = order
+                .into_iter()
+                .partition(|&i| fav_set.contains(self.nodes[i].name.as_str()));
+            pinned.extend(rest);
+            order = pinned;
+        }
+        order
+    }
+
+    /// Selects up to 12 diverse, non-placeholder backup candidate nodes for event-driven failover.
+    pub(super) fn has_dedicated_ai_outlet(&self) -> bool {
+        self.settings.ai_profile_id.is_some() && !self.ai_nodes.is_empty()
+    }
+
+    pub(super) fn failover_candidates(&self, exclude: &str) -> Vec<String> {
+        select_failover_candidates(
+            &self.nodes,
+            &self.node_delays,
+            &self.settings.favorite_nodes,
+            exclude,
+        )
+    }
+
+    pub(super) fn trigger_auto_failover(
+        &mut self,
+        #[cfg(not(target_os = "android"))] fallback_reason: Option<Reason>,
+        reason_label: &'static str,
+    ) -> bool {
+        if self.failover_in_flight || !self.is_connected() || self.nodes.len() <= 1 {
+            return false;
+        }
+        let current = self
+            .active_node()
+            .map(|n| n.name.clone())
+            .unwrap_or_default();
+        let candidates = self.failover_candidates(&current);
+        if candidates.is_empty() {
+            return false;
+        }
+        self.failover_in_flight = true;
+        self.failover_gen = self.failover_gen.wrapping_add(1);
+        let failover_gen = self.failover_gen;
+        let gen_id = self.connect_gen;
+        let engine = self.engine.clone();
+        let operation = engine.current_operation();
+        self.set_banner_info(format!("{reason_label}，正在探测备用节点…"));
+        self.perform(
+            async move { engine.find_best_failover_node(operation, &candidates).await },
+            move |res| {
+                let (best, probed) = match res {
+                    Some((name, ms, list)) => (Some((name, ms)), list),
+                    None => (None, Vec::new()),
+                };
+                Message::FailoverDone {
+                    gen_id,
+                    failover_gen,
+                    #[cfg(not(target_os = "android"))]
+                    fallback_reason,
+                    reason_label,
+                    best,
+                    probed,
+                }
+            },
+        );
+        true
+    }
+
+    pub(super) fn hot_reload_or_reconnect(
+        &mut self,
+        close_host: Option<String>,
+        ok_banner: Option<String>,
+        force_restart: bool,
+    ) {
+        let Some(raw) = self.active_raw_yaml.clone() else {
+            return;
+        };
+        if !self.is_connected() {
+            if self.is_connecting() {
+                self.start_connect(raw);
+            }
+            return;
+        }
+        if force_restart {
+            self.start_connect(raw);
+            return;
+        }
+        self.reload_gen = self.reload_gen.wrapping_add(1);
+        let reload_gen = self.reload_gen;
+        let gen_id = self.connect_gen;
+        self.applying_providers = true;
+        let engine = self.engine.clone();
+        let settings = self.settings.clone();
+        let operation = engine.current_operation();
+        let fallback_raw = raw.clone();
+        self.perform(
+            async move {
+                engine
+                    .reload_session_config(operation, &raw, &settings, close_host.as_deref())
+                    .await
+            },
+            move |result| Message::ConfigReloaded {
+                gen_id,
+                reload_gen,
+                ok_banner,
+                fallback_raw,
+                result,
+            },
+        );
+    }
+
+    fn probe_active_ai_node(&mut self) {
+        if self.settings.mode == ProxyMode::Direct || self.testing_ai_delays() {
+            return;
+        }
+        let Some(ai_node) = self.active_ai_node().map(|n| n.name.clone()) else {
+            return;
+        };
+        let gen_id = self.connect_gen;
+        let engine = self.engine.clone();
+        let operation = engine.current_operation();
+        self.perform(
+            async move {
+                let delay = engine.test_single_ai_node_delay(operation, &ai_node).await;
+                (ai_node, delay)
+            },
+            move |(node_name, delay)| Message::ActiveAiProbeDone {
+                gen_id,
+                node_name,
+                delay,
+            },
+        );
     }
 
     fn refresh_env_status(&self) {
@@ -1003,10 +1415,13 @@ impl OrbsiApp {
                 self.visible = !self.visible;
             }
             Message::CloseWindow if self.mini => self.update(Message::ShowMain),
-            Message::CloseWindow if cfg!(target_os = "macos") || self.is_connected() => {
+            Message::CloseWindow => {
+                // Always hide to tray/menu bar on desktop X button instead of unexpectedly
+                // terminating the app (especially while disconnected or mid-connecting).
+                // Explicit quit remains available in Tray -> "退出 Orbsi" and macOS Cmd+Q.
                 self.visible = false;
             }
-            Message::CloseWindow | Message::ForceQuit => {
+            Message::ForceQuit => {
                 if self.quitting {
                     return;
                 }
@@ -1022,7 +1437,7 @@ impl OrbsiApp {
             }
             Message::GracefulExitDone => {
                 #[cfg(target_os = "android")]
-                if let Err(error) = orbsi_core::finish_activity() { self.banner_msg = Some((true, error)); }
+                if let Err(error) = orbsi_core::finish_activity() { self.set_banner_err(error); }
                 #[cfg(not(target_os = "android"))]
                 nsh_core::element::desktop::quit();
             }
@@ -1150,11 +1565,10 @@ impl OrbsiApp {
                 }
                 if self.loading_initial { return; }
                 let Some(raw_yaml) = self.active_raw_yaml.clone() else {
+                    self.visible = true;
+                    self.mini = false;
                     self.pane = ActivePane::Import;
-                    self.banner_msg = Some((
-                        true,
-                        "请先导入订阅链接或本地 YAML 配置文件，再点击地球连接".to_string(),
-                    ));
+                    self.set_banner_err("请先导入订阅链接或本地 YAML 配置文件，再点击地球连接");
                     return;
                 };
                 self.start_connect(raw_yaml)
@@ -1179,7 +1593,7 @@ impl OrbsiApp {
                         }
                     }
                     Err(err) => {
-                        self.banner_msg = Some((true, err));
+                        self.set_banner_err(err);
                         if reconnect {
                             let engine = self.engine.clone();
                             self.perform(async move { engine.cleanup_orphan_helper_core().await }, |_| Message::Noop);
@@ -1219,11 +1633,12 @@ impl OrbsiApp {
                         self.banner_msg = self
                             .system_proxy_warning
                             .clone()
-                            .map(|w| (true, w));
+                            .map(|w| (BannerKind::Error, w));
                         self.traffic_miss_count = 0;
                         self.last_poll_mono = Some(Instant::now());
                         self.last_poll_wall = Some(SystemTime::now());
                         self.wake_recovering = false;
+                        self.outlet_result = None;
                         if let Some(mode) = self.queued_mode.take() {
                             self.update(Message::SelectMode(mode));
                         }
@@ -1235,11 +1650,14 @@ impl OrbsiApp {
                         }
                         if let Some(ai_name) = self.ai_node_switch.queued.take() {
                             self.update(Message::SelectAiNode(ai_name));
+                        } else {
+                            self.probe_active_ai_node();
                         }
                     }
                     Err(err) => {
                         self.refresh_env_status();
-                        self.banner_msg = Some((true, err.clone()));
+                        self.visible = true;
+                        self.set_banner_err(err.clone());
                         self.conn = ConnState::Error(err);
                         if let Some(name) = self.node_switch.queued.take() {
                             self.update(Message::SelectNode(name));
@@ -1264,6 +1682,175 @@ impl OrbsiApp {
                 #[cfg(not(target_os = "android"))]
                 self.network.probed(delay);
                 self.set_node_delay_by_name(&node_name, delay);
+                if delay.is_err()
+                    && self.settings.auto_failover
+                    && self.settings.mode != ProxyMode::Direct
+                {
+                    let _ = self.trigger_auto_failover(
+                        #[cfg(not(target_os = "android"))]
+                        None,
+                        "当前节点不可用",
+                    );
+                }
+            }
+            Message::ActiveAiProbeDone {
+                gen_id,
+                node_name,
+                delay,
+            } => {
+                if gen_id != self.connect_gen || !self.is_connected() {
+                    return;
+                }
+                self.set_ai_node_delay_by_name(&node_name, delay);
+            }
+            Message::PingSingleNode(node_name) => {
+                if !self.is_connected() || is_info_placeholder_node(&node_name) {
+                    return;
+                }
+                let gen_id = self.connect_gen;
+                let engine = self.engine.clone();
+                let operation = engine.current_operation();
+                self.perform(
+                    async move {
+                        let delay = engine.test_single_node_delay(operation, &node_name).await;
+                        (node_name, delay)
+                    },
+                    move |(node_name, delay)| Message::SingleNodePingDone {
+                        gen_id,
+                        node_name,
+                        delay,
+                    },
+                );
+            }
+            Message::SingleNodePingDone {
+                gen_id,
+                node_name,
+                delay,
+            } => {
+                if gen_id != self.connect_gen || !self.is_connected() {
+                    return;
+                }
+                self.set_node_delay_by_name(&node_name, delay);
+            }
+            Message::SelectFastestNode => {
+                let visible = self.visible_node_indices();
+                let pool: Vec<usize> = visible
+                    .into_iter()
+                    .filter(|&i| !is_info_placeholder_node(&self.nodes[i].name))
+                    .collect();
+                let best_known = pool
+                    .iter()
+                    .filter_map(|&i| {
+                        self.node_delays
+                            .get(i)
+                            .and_then(|d| d.ms)
+                            .map(|ms| (ms, self.nodes[i].name.clone()))
+                    })
+                    .min_by_key(|(ms, _)| *ms);
+                if let Some((ms, name)) = best_known {
+                    self.update(Message::SelectNode(name.clone()));
+                    self.set_banner_ok(format!("已切换至最快节点：{name} ({ms}ms)"));
+                    return;
+                }
+                if self.is_connected() {
+                    if !self.trigger_auto_failover(
+                        #[cfg(not(target_os = "android"))]
+                        None,
+                        "正在智能选优",
+                    ) {
+                        self.set_banner_info("暂无可切换的其他节点");
+                    }
+                } else if !self.nodes.is_empty() {
+                    self.auto_pick_after_batch = true;
+                    self.set_banner_info("正在测速并自动选择最快节点…");
+                    self.update(Message::StartDelayTest);
+                }
+            }
+            Message::FailoverDone {
+                gen_id,
+                failover_gen,
+                #[cfg(not(target_os = "android"))]
+                fallback_reason,
+                reason_label,
+                best,
+                probed,
+            } => {
+                if gen_id != self.connect_gen || failover_gen != self.failover_gen {
+                    return;
+                }
+                self.failover_in_flight = false;
+                for (name, delay) in probed {
+                    self.set_node_delay_by_name(&name, delay);
+                }
+                if let Some((best_name, best_ms)) = best {
+                    self.set_banner_ok(format!(
+                        "{reason_label}，已切换至 {best_name} ({best_ms}ms)"
+                    ));
+                    self.update(Message::SelectNode(best_name));
+                } else {
+                    #[cfg(not(target_os = "android"))]
+                    if let Some(reason) = fallback_reason {
+                        self.restart_network(reason);
+                        return;
+                    }
+                    self.set_banner_err("探测的候选节点均不可达，请检查网络或更新订阅");
+                }
+            }
+            Message::ConfigReloaded {
+                gen_id,
+                reload_gen,
+                ok_banner,
+                fallback_raw,
+                result,
+            } => {
+                if gen_id != self.connect_gen || reload_gen != self.reload_gen || self.quitting {
+                    return;
+                }
+                self.applying_providers = false;
+                match result {
+                    Ok(()) => {
+                        self.outlet_result = None;
+                        if let Some(msg) = ok_banner {
+                            self.set_banner_ok(msg);
+                        }
+                        if let Some(mode) = self.queued_mode.take() {
+                            self.update(Message::SelectMode(mode));
+                        }
+                        if let Some(node) = self.node_switch.queued.take() {
+                            self.update(Message::SelectNode(node));
+                        }
+                        if let Some(ai_node) = self.ai_node_switch.queued.take() {
+                            self.update(Message::SelectAiNode(ai_node));
+                        } else {
+                            self.probe_active_ai_node();
+                        }
+                    }
+                    Err(_) => {
+                        // Graceful fallback to full TUN reconnect only if live config swap fails.
+                        self.set_banner_info("热重载未完成，正在平滑重连…");
+                        self.start_connect(fallback_raw);
+                    }
+                }
+            }
+            Message::VerifyOutlets => {
+                if !self.is_connected() || self.outlet_checking {
+                    return;
+                }
+                self.outlet_checking = true;
+                self.outlet_check_gen = self.outlet_check_gen.wrapping_add(1);
+                let check_gen = self.outlet_check_gen;
+                let engine = self.engine.clone();
+                self.perform(
+                    async move { engine.verify_outlets().await },
+                    move |res| Message::OutletsVerified(check_gen, res),
+                );
+            }
+            Message::OutletsVerified(check_gen, res) => {
+                if check_gen != self.outlet_check_gen {
+                    return;
+                }
+                self.outlet_checking = false;
+                self.outlet_result = Some(res);
             }
             Message::DisconnectDone => {
                 self.refresh_env_status();
@@ -1277,8 +1864,23 @@ impl OrbsiApp {
                 if self.settings.mode == mode {
                     return;
                 }
+                let prev_mode = self.settings.mode;
                 if self.is_connected() {
                     self.probe_id = self.probe_id.wrapping_add(1);
+                    self.outlet_result = None;
+                    // Switching between Rule <-> Global changes DNS `fake-ip-filter` &
+                    // `nameserver-policy` for domestic domains. Hot-reload via `PUT /configs?force=false`
+                    // so DNS never desyncs (and fall back cleanly if unavailable).
+                    let needs_dns_reload = (prev_mode == ProxyMode::Global) != (mode == ProxyMode::Global)
+                        && self.active_raw_yaml.is_some();
+                    if needs_dns_reload {
+                        self.settings.mode = mode;
+                        #[cfg(not(target_os = "android"))]
+                        self.network.record(Event::Mode { mode });
+                        self.save_settings_quiet();
+                        self.hot_reload_or_reconnect(None, None, false);
+                        return;
+                    }
                     self.mode_request = Some(mode);
                     let generation = self.connect_gen;
                     let engine = self.engine.clone();
@@ -1303,7 +1905,7 @@ impl OrbsiApp {
                         self.network.record(Event::Mode { mode });
                         self.save_settings_quiet();
                     }
-                    Err(error) => self.banner_msg = Some((true, error)),
+                    Err(error) => self.set_banner_err(error),
                 }
                 if let Some(latest) = self.queued_mode.take() && latest != mode {
                     self.update(Message::SelectMode(latest));
@@ -1321,16 +1923,34 @@ impl OrbsiApp {
                 if self.pane != ActivePane::Nodes || self.nodes.is_empty() {
                     return;
                 }
-                let cur = self.node_switch.desired().or(self.settings.selected_node.as_deref())
-                    .and_then(|name| self.nodes.iter().position(|n| n.name == name))
+                let visible: Vec<usize> = self
+                    .visible_node_indices()
+                    .into_iter()
+                    .filter(|&i| !is_info_placeholder_node(&self.nodes[i].name))
+                    .collect();
+                if visible.is_empty() {
+                    return;
+                }
+                let desired = self
+                    .node_switch
+                    .desired()
+                    .or(self.settings.selected_node.as_deref());
+                let cur_pos = desired
+                    .and_then(|name| visible.iter().position(|&i| self.nodes[i].name == name))
                     .unwrap_or(0);
-                let len = self.nodes.len() as i32;
-                let next_idx = ((cur as i32 + delta).rem_euclid(len)) as usize;
-                let next_name = self.nodes[next_idx].name.clone();
+                let len = visible.len() as i32;
+                let next_pos = ((cur_pos as i32 + delta).rem_euclid(len)) as usize;
+                let next_name = self.nodes[visible[next_pos]].name.clone();
                 self.update(Message::SelectNode(next_name))
             }
             Message::SelectNode(name) => {
                 if !self.nodes.iter().any(|n| n.name == name) { return; }
+                if is_info_placeholder_node(&name)
+                    && self.nodes.iter().any(|n| !is_info_placeholder_node(&n.name))
+                {
+                    return;
+                }
+                self.scroll_to_active_tick = self.scroll_to_active_tick.wrapping_add(1);
                 let previous = self.active_node().map(|n| n.name.clone()).unwrap_or_default();
                 if !self.is_connected() && !self.is_connecting() {
                     if previous != name {
@@ -1342,6 +1962,7 @@ impl OrbsiApp {
                 let connecting = self.is_connecting() || self.applying_providers;
                 if !self.node_switch.request(&name, &previous, connecting) { return; }
                 self.probe_id = self.probe_id.wrapping_add(1);
+                self.outlet_result = None;
                 let engine = self.engine.clone();
                 let operation = engine.current_operation();
                 let gen_id = self.connect_gen;
@@ -1365,28 +1986,42 @@ impl OrbsiApp {
                     return self.update(Message::SelectNode(next));
                 }
                 if let Err(err) = result {
-                    self.banner_msg = Some((true, err));
+                    self.set_banner_err(err);
                 } else {
                     self.probe_active_node();
                 }
             }
-            Message::ModeSyncErr(e) => self.banner_msg = Some((true, e)),
+            Message::ModeSyncErr(e) => self.set_banner_err(e),
 
             Message::StartDelayTest => {
                 if self.testing_delays() || self.nodes.is_empty() {
                     return;
                 }
                 let Some(raw_yaml) = self.active_raw_yaml.clone() else { return };
+                let filtered: Vec<usize> = self
+                    .visible_node_indices()
+                    .into_iter()
+                    .filter(|&i| !is_info_placeholder_node(&self.nodes[i].name))
+                    .collect();
+                let target_indices: Vec<usize> = if filtered.is_empty() {
+                    (0..self.nodes.len()).collect()
+                } else {
+                    filtered
+                };
+                let subset: Vec<NodeItem> = target_indices
+                    .iter()
+                    .map(|&i| self.nodes[i].clone())
+                    .collect();
                 let Some((generation, cancelled)) = self.batch_probe.start() else { return };
+                self.batch_total = subset.len();
                 let engine = self.engine.clone();
                 let settings = self.settings.clone();
-                let nodes = self.nodes.clone();
                 let live = self.is_connected();
                 #[cfg(not(target_os = "android"))]
                 {
                     self.network.batch_live = live;
                     self.network.counts = Default::default();
-                    self.network.record(Event::BatchStart { live, nodes: nodes.len() });
+                    self.network.record(Event::BatchStart { live, nodes: subset.len() });
                 }
                 self.probe_id = self.probe_id.wrapping_add(1);
                 let tx = self.tx.clone();
@@ -1395,8 +2030,14 @@ impl OrbsiApp {
                         tokio::select! {
                             biased;
                             _ = cancelled => None,
-                            res = engine.test_nodes_delay(&raw_yaml, &settings, &nodes, live, move |chunk| {
-                                let _ = tx.send(Message::DelayProgress(generation, chunk));
+                            res = engine.test_nodes_delay(&raw_yaml, &settings, &subset, live, move |chunk| {
+                                let remapped: Vec<(usize, DelayResult)> = chunk
+                                    .into_iter()
+                                    .filter_map(|(sub_i, r)| target_indices.get(sub_i).copied().map(|orig| (orig, r)))
+                                    .collect();
+                                if !remapped.is_empty() {
+                                    let _ = tx.send(Message::DelayProgress(generation, remapped));
+                                }
                             }) => Some(res),
                         }
                     },
@@ -1404,6 +2045,7 @@ impl OrbsiApp {
                 )
             }
             Message::CancelDelayTest(generation) => {
+                self.auto_pick_after_batch = false;
                 if self.batch_probe.finish(generation) {
                     #[cfg(not(target_os = "android"))]
                     self.finish_batch(false);
@@ -1420,10 +2062,37 @@ impl OrbsiApp {
             }
             Message::DelaysDone(generation, result) => {
                 if !self.batch_probe.finish(generation) { return; }
+                let auto_pick = std::mem::take(&mut self.auto_pick_after_batch);
                 #[cfg(not(target_os = "android"))]
                 self.finish_batch(result.is_ok());
                 if let Err(err) = result {
-                    self.banner_msg = Some((true, err));
+                    self.set_banner_err(err);
+                } else {
+                    let best = self
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, n)| !is_info_placeholder_node(&n.name))
+                        .filter_map(|(i, n)| {
+                            self.node_delays
+                                .get(i)
+                                .and_then(|d| d.ms)
+                                .map(|ms| (ms, n.name.clone()))
+                        })
+                        .min_by_key(|(ms, _)| *ms);
+                    let alive_cnt = self.node_delays.iter().filter(|d| d.ms.is_some()).count();
+                    if auto_pick {
+                        if let Some((ms, name)) = best {
+                            self.update(Message::SelectNode(name.clone()));
+                            self.set_banner_ok(format!("已自动选择最快节点：{name} ({ms}ms)"));
+                        } else {
+                            self.set_banner_err("测速完成，未发现可用节点");
+                        }
+                    } else if let Some((ms, name)) = best {
+                        self.set_banner_ok(format!(
+                            "测速完成：{alive_cnt} 个可用 · 最快 {name} ({ms}ms)"
+                        ));
+                    }
                 }
             }
             Message::NodeSearchChanged(q) => {
@@ -1431,6 +2100,12 @@ impl OrbsiApp {
             }
             Message::ClearNodeSearch => {
                 self.node_query.clear();
+            }
+            Message::SetRegionFilter(reg) => {
+                self.region_filter = if self.region_filter == reg { None } else { reg };
+            }
+            Message::ToggleHideDeadNodes => {
+                self.hide_dead_nodes = !self.hide_dead_nodes;
             }
             Message::ToggleSortByDelay => {
                 self.sort_by_delay = !self.sort_by_delay;
@@ -1453,6 +2128,245 @@ impl OrbsiApp {
             Message::DismissBanner => {
                 self.banner_msg = None;
             }
+            Message::ImportFromClipboard => {
+                if self.importing_busy {
+                    return;
+                }
+                let tx = self.tx.clone();
+                spawn(async move {
+                    let clip = nsh_core::element::clipboard_string().await;
+                    let _ = tx.send(Message::ClipboardReadDone(clip));
+                });
+            }
+            Message::ClipboardReadDone(raw) => {
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() {
+                    self.set_banner_err("剪贴板为空，请先复制订阅链接或节点内容");
+                    return;
+                }
+                self.url_draft = trimmed;
+                self.pane = ActivePane::Import;
+                self.update(Message::SubmitUrlImport);
+            }
+            Message::FileDragHover(hovering) => {
+                self.file_drag_hover = hovering;
+            }
+            Message::FileDropped(uris) => {
+                self.file_drag_hover = false;
+                if self.importing_busy {
+                    return;
+                }
+                let picked = uris.into_iter().find_map(|raw| {
+                    let path = url::Url::parse(&raw)
+                        .ok()
+                        .and_then(|u| u.to_file_path().ok())
+                        .unwrap_or_else(|| PathBuf::from(&raw));
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase());
+                    matches!(ext.as_deref(), Some("yaml" | "yml" | "txt")).then_some(path)
+                });
+                if let Some(path) = picked {
+                    self.begin_import();
+                    self.update(Message::LocalFilePicked(Some(path)));
+                } else {
+                    self.set_banner_err("请拖入 .yaml / .yml 配置文件");
+                }
+            }
+            Message::RequestDeleteProfile(id) => {
+                self.confirm_delete_profile_id = Some(id);
+            }
+            Message::CancelDeleteProfile => {
+                self.confirm_delete_profile_id = None;
+            }
+            Message::AiNodeSearchChanged(q) => {
+                self.ai_node_query = q;
+            }
+            Message::ClearAiNodeSearch => {
+                self.ai_node_query.clear();
+            }
+            Message::ToggleAiSortByDelay => {
+                self.ai_sort_by_delay = !self.ai_sort_by_delay;
+            }
+            Message::ToggleDiagPause => {
+                self.diag_paused = !self.diag_paused;
+                if !self.diag_paused && self.pane == ActivePane::Diagnostics {
+                    self.refresh_diagnostics();
+                }
+            }
+            Message::SelectDiagRow(id) => {
+                self.diag_selected_id = if self.diag_selected_id == id { None } else { id };
+            }
+            Message::CloseDiagConnection(id) => {
+                let engine = self.engine.clone();
+                self.perform(
+                    async move { engine.close_connection(&id).await },
+                    Message::DiagConnectionClosed,
+                );
+            }
+            Message::DiagConnectionClosed(res) => match res {
+                Ok(()) => {
+                    self.diag_selected_id = None;
+                    self.set_banner_ok("已断开该连接");
+                    self.refresh_diagnostics();
+                }
+                Err(e) => self.set_banner_err(e),
+            },
+            Message::CopyDiagHost(host) => {
+                let _ = nsh_core::element::set_clipboard(host.clone());
+                self.set_banner_ok(format!("已复制：{host}"));
+            }
+            Message::QuickRouteRule {
+                kind,
+                value,
+                action,
+            } => {
+                let cleaned = if matches!(kind, UserRuleKind::DomainSuffix | UserRuleKind::Domain) {
+                    extract_target_host(&value)
+                } else {
+                    value
+                };
+                match UserRule::new(kind, &cleaned, action) {
+                    Ok(rule) => {
+                        let summary = format!(
+                            "已设置「{}」→ {}（热生效）",
+                            rule.value,
+                            rule.action.label_zh()
+                        );
+                        let close_host = matches!(
+                            rule.kind,
+                            UserRuleKind::DomainSuffix | UserRuleKind::Domain
+                        )
+                        .then(|| rule.value.clone());
+                        self.settings.upsert_user_rule(rule);
+                        self.save_settings_quiet();
+                        self.diag_selected_id = None;
+                        if self.is_connected() {
+                            self.set_banner_info("正在热应用自定义分流规则…");
+                            self.hot_reload_or_reconnect(close_host, Some(summary), false);
+                        } else {
+                            self.set_banner_ok(summary);
+                        }
+                    }
+                    Err(e) => self.set_banner_err(e),
+                }
+            }
+            Message::RemoveUserRule(idx) => {
+                if let Some(removed) = self.settings.remove_user_rule(idx) {
+                    self.save_settings_quiet();
+                    let close_host = matches!(
+                        removed.kind,
+                        UserRuleKind::DomainSuffix | UserRuleKind::Domain
+                    )
+                    .then_some(removed.value.clone());
+                    let msg = format!("已移除自定义规则「{}」", removed.value);
+                    if self.is_connected() {
+                        self.hot_reload_or_reconnect(close_host, Some(msg), false);
+                    } else {
+                        self.set_banner_ok(msg);
+                    }
+                }
+            }
+            Message::OpenUserRules => {
+                self.user_rules_open = true;
+                self.update(Message::Navigate(ActivePane::Diagnostics));
+            }
+            Message::ToggleUserRulesDrawer => {
+                self.user_rules_open = !self.user_rules_open;
+            }
+            Message::UserRuleDraftChanged(v) => {
+                self.user_rule_draft = v;
+            }
+            Message::UserRuleKindChanged(k) => {
+                self.user_rule_kind = k;
+            }
+            Message::UserRuleActionChanged(a) => {
+                self.user_rule_action = a;
+            }
+            Message::SubmitUserRule => {
+                let draft = self.user_rule_draft.trim().to_string();
+                if draft.is_empty() {
+                    self.set_banner_err("请输入域名、进程名或 IP 网段");
+                    return;
+                }
+                let kind = self.user_rule_kind;
+                let action = self.user_rule_action;
+                self.user_rule_draft.clear();
+                self.update(Message::QuickRouteRule {
+                    kind,
+                    value: draft,
+                    action,
+                });
+            }
+            Message::ReloadGlobalRules => {
+                if self.is_connected() {
+                    self.set_banner_info("正在热重载全局分流规则…");
+                    self.hot_reload_or_reconnect(None, Some("已热重载全局分流规则".into()), false);
+                } else {
+                    self.set_banner_ok("全局分流规则将在下次连接时生效");
+                }
+            }
+            Message::ToggleAutoFailover => {
+                self.settings.auto_failover = !self.settings.auto_failover;
+                self.save_settings_quiet();
+            }
+            Message::ToggleBlockAds => {
+                self.settings.block_ads = !self.settings.block_ads;
+                self.save_settings_quiet();
+                let msg = if self.settings.block_ads {
+                    "已开启内置去广告规则"
+                } else {
+                    "已关闭内置去广告规则"
+                };
+                if self.is_connected() && self.settings.use_global_rules {
+                    self.hot_reload_or_reconnect(None, Some(msg.into()), false);
+                } else {
+                    self.set_banner_ok(msg);
+                }
+            }
+            Message::ToggleLocalProxy => {
+                self.settings.local_proxy_port = if self.settings.local_proxy_port.is_some() {
+                    None
+                } else {
+                    Some(7897)
+                };
+                self.save_settings_quiet();
+                let msg = match self.settings.local_proxy_port {
+                    Some(p) => format!("已开启本地混合代理端口 127.0.0.1:{p}"),
+                    None => "已关闭本地混合代理端口（仅纯 TUN）".to_string(),
+                };
+                if self.is_connected() {
+                    self.hot_reload_or_reconnect(None, Some(msg), false);
+                } else {
+                    self.set_banner_ok(msg);
+                }
+            }
+            Message::ToggleAllowLan => {
+                self.settings.allow_lan = !self.settings.allow_lan;
+                self.save_settings_quiet();
+                if self.is_connected() && self.settings.local_proxy_port.is_some() {
+                    let msg = if self.settings.allow_lan {
+                        "已允许局域网设备通过本地端口共享代理"
+                    } else {
+                        "已限制本地代理仅本机访问"
+                    };
+                    self.hot_reload_or_reconnect(None, Some(msg.into()), false);
+                }
+            }
+            Message::CopyTerminalProxyCmd => {
+                let port = self.settings.local_proxy_port.unwrap_or(7897);
+                #[cfg(windows)]
+                let cmd = format!(
+                    "$env:HTTP_PROXY=\"http://127.0.0.1:{port}\"; $env:HTTPS_PROXY=\"http://127.0.0.1:{port}\"; $env:ALL_PROXY=\"socks5://127.0.0.1:{port}\""
+                );
+                #[cfg(not(windows))]
+                let cmd = format!(
+                    "export https_proxy=http://127.0.0.1:{port} http_proxy=http://127.0.0.1:{port} all_proxy=socks5://127.0.0.1:{port}"
+                );
+                let _ = nsh_core::element::set_clipboard(cmd);
+                self.set_banner_ok(format!("已复制终端代理命令（端口 {port}）"));
+            }
 
             Message::UrlInputChanged(val) => {
                 self.url_draft = val;
@@ -1474,30 +2388,22 @@ impl OrbsiApp {
                     self.default_ua_draft = ua.clone().unwrap_or_default();
                     self.settings.subscription_user_agent = ua.clone();
                     self.save_settings_quiet();
-                    self.banner_msg = Some((
-                        false,
-                        match ua {
-                            Some(val) => format!("已保存默认订阅 UA：{val}"),
-                            None => "已恢复内置默认订阅 UA".to_string(),
-                        },
-                    ));
+                    self.set_banner_ok(match ua {
+                        Some(val) => format!("已保存默认订阅 UA：{val}"),
+                        None => "已恢复内置默认订阅 UA".to_string(),
+                    });
                 }
-                Err(e) => {
-                    self.banner_msg = Some((true, e));
-                }
+                Err(e) => self.set_banner_err(e),
             },
             Message::ApplyDefaultUaPreset(preset) => {
                 let ua = preset.map(str::to_string);
                 self.default_ua_draft = ua.clone().unwrap_or_default();
                 self.settings.subscription_user_agent = ua.clone();
                 self.save_settings_quiet();
-                self.banner_msg = Some((
-                    false,
-                    match ua {
-                        Some(val) => format!("已切换默认订阅 UA：{val}"),
-                        None => "已恢复内置默认订阅 UA".to_string(),
-                    },
-                ));
+                self.set_banner_ok(match ua {
+                    Some(val) => format!("已切换默认订阅 UA：{val}"),
+                    None => "已恢复内置默认订阅 UA".to_string(),
+                });
             }
             Message::StartEditProfile(id) => {
                 if self.editing_profile_id.as_deref() == Some(id.as_str()) {
@@ -1545,7 +2451,7 @@ impl OrbsiApp {
                 let new_name = match normalize_profile_name(&self.edit_profile_name) {
                     Ok(n) => n,
                     Err(e) => {
-                        self.banner_msg = Some((true, e));
+                        self.set_banner_err(e);
                         return;
                     }
                 };
@@ -1558,14 +2464,14 @@ impl OrbsiApp {
                     let new_url = match normalize_subscription_url(&self.edit_profile_url) {
                         Ok(u) => u,
                         Err(e) => {
-                            self.banner_msg = Some((true, e));
+                            self.set_banner_err(e);
                             return;
                         }
                     };
                     let new_ua = match normalize_user_agent(Some(&self.edit_profile_ua)) {
                         Ok(ua) => ua,
                         Err(e) => {
-                            self.banner_msg = Some((true, e));
+                            self.set_banner_err(e);
                             return;
                         }
                     };
@@ -1579,7 +2485,7 @@ impl OrbsiApp {
                     slot.custom_name = true;
                 }
                 if let Err(e) = self.paths.save_profiles_index(&self.profiles) {
-                    self.banner_msg = Some((true, e));
+                    self.set_banner_err(e);
                     return;
                 }
                 self.subscription_retry.remove(&id);
@@ -1587,7 +2493,7 @@ impl OrbsiApp {
                 if should_refresh && !self.importing_busy {
                     return self.update(Message::RefreshUrlProfile(id));
                 }
-                self.banner_msg = Some((false, format!("已保存「{new_name}」的订阅设置")));
+                self.set_banner_ok(format!("已保存「{new_name}」的订阅设置"));
             }
             Message::ToggleAiPicker => {
                 self.ai_picker_open = !self.ai_picker_open;
@@ -1599,17 +2505,21 @@ impl OrbsiApp {
                         self.ai_load_gen = self.ai_load_gen.wrapping_add(1);
                         self.ai_batch_probe.invalidate();
                         self.ai_node_switch = NodeSwitch::default();
+                        self.ai_node_query.clear();
+                        self.ai_sort_by_delay = false;
                         self.set_ai_nodes(Arc::default());
                         self.ai_raw_yaml = None;
                         self.settings.ai_profile_id = None;
                         self.settings.ai_selected_node = None;
                         self.save_settings_quiet();
                         if was_set {
-                            self.banner_msg = Some((false, "已关闭独立 AI 专线，AI 流量将跟随日常主节点".into()));
-                            if (self.is_connected() || self.is_connecting())
-                                && let Some(raw) = self.active_raw_yaml.clone()
-                            {
-                                return self.start_connect(raw);
+                            let msg = "已关闭独立 AI 专线，AI 流量将跟随日常主节点";
+                            if self.is_connected() || self.is_connecting() {
+                                self.set_banner_info("正在热切换 AI 出口…");
+                                self.hot_reload_or_reconnect(None, Some(msg.into()), false);
+                                return;
+                            } else {
+                                self.set_banner_ok(msg);
                             }
                         }
                     }
@@ -1624,6 +2534,8 @@ impl OrbsiApp {
                         self.settings.ai_profile_id = Some(id.clone());
                         if changed {
                             self.settings.ai_selected_node = None;
+                            self.ai_node_query.clear();
+                            self.ai_sort_by_delay = false;
                         }
                         self.save_settings_quiet();
                         self.load_ai_profile(id, true);
@@ -1642,31 +2554,31 @@ impl OrbsiApp {
                         self.settings.ai_selected_node = profile.selected;
                         self.save_settings_quiet();
                         if reload_if_connected {
-                            let prof_name = self.ai_profile().map(|p| p.name.as_str()).unwrap_or("AI 订阅");
-                            let node_name = self.active_ai_node().map(|n| n.name.as_str()).unwrap_or("");
+                            let prof_name = self.ai_profile().map(|p| p.name.as_str()).unwrap_or("AI 订阅").to_string();
+                            let node_name = self.active_ai_node().map(|n| n.name.as_str()).unwrap_or("").to_string();
                             if self.is_connected() || self.is_connecting() {
-                                self.banner_msg = Some((
+                                self.set_banner_info(format!("正在热加载 AI 专线（{prof_name} · {node_name}）…"));
+                                self.hot_reload_or_reconnect(
+                                    None,
+                                    Some(format!("已启用 AI 专线：{prof_name} · {node_name}")),
                                     false,
-                                    format!("已启用 AI 专线（{prof_name} · {node_name}），正在重载分流…"),
-                                ));
-                                if let Some(raw) = self.active_raw_yaml.clone() {
-                                    return self.start_connect(raw);
-                                }
+                                );
+                                return;
                             } else {
-                                self.banner_msg = Some((
-                                    false,
-                                    format!("已设置 AI 专线：{prof_name} · {node_name}"),
-                                ));
+                                self.set_banner_ok(format!("已设置 AI 专线：{prof_name} · {node_name}"));
                             }
                         }
                     }
-                    Err(e) => {
-                        self.banner_msg = Some((true, format!("加载 AI 专线订阅失败: {e}")));
-                    }
+                    Err(e) => self.set_banner_err(format!("加载 AI 专线订阅失败: {e}")),
                 }
             }
             Message::SelectAiNode(name) => {
                 if !self.ai_nodes.iter().any(|n| n.name == name) {
+                    return;
+                }
+                if is_info_placeholder_node(&name)
+                    && self.ai_nodes.iter().any(|n| !is_info_placeholder_node(&n.name))
+                {
                     return;
                 }
                 let previous = self.active_ai_node().map(|n| n.name.clone()).unwrap_or_default();
@@ -1681,6 +2593,7 @@ impl OrbsiApp {
                 if !self.ai_node_switch.request(&name, &previous, connecting) {
                     return;
                 }
+                self.outlet_result = None;
                 let engine = self.engine.clone();
                 let operation = engine.current_operation();
                 let gen_id = self.connect_gen;
@@ -1710,7 +2623,9 @@ impl OrbsiApp {
                     return self.update(Message::SelectAiNode(next));
                 }
                 if let Err(err) = result {
-                    self.banner_msg = Some((true, err));
+                    self.set_banner_err(err);
+                } else {
+                    self.probe_active_ai_node();
                 }
             }
             Message::StartAiDelayTest => {
@@ -1761,7 +2676,7 @@ impl OrbsiApp {
                 if self.ai_batch_probe.finish(generation)
                     && let Err(err) = result
                 {
-                    self.banner_msg = Some((true, err));
+                    self.set_banner_err(err);
                 }
             }
             Message::RefreshDiagnostics => {
@@ -1804,10 +2719,7 @@ impl OrbsiApp {
                     &self.diag_connections,
                 );
                 let _ = nsh_core::element::set_clipboard(summary);
-                self.banner_msg = Some((
-                    false,
-                    "已复制脱敏诊断摘要到剪贴板（不含订阅地址与节点凭据）".to_string(),
-                ));
+                self.set_banner_ok("已复制脱敏诊断摘要到剪贴板（不含订阅地址与节点凭据）");
             }
             #[cfg(target_os = "android")]
             Message::LoadInstalledApps => {
@@ -1818,7 +2730,7 @@ impl OrbsiApp {
                 self.installed_apps_loading = false;
                 match result {
                     Ok(apps) => self.installed_apps = Arc::new(apps),
-                    Err(e) => self.banner_msg = Some((true, format!("读取已安装应用失败: {e}"))),
+                    Err(e) => self.set_banner_err(format!("读取已安装应用失败: {e}")),
                 }
             }
             #[cfg(target_os = "android")]
@@ -1885,20 +2797,28 @@ impl OrbsiApp {
                 }
                 let raw_input = self.url_draft.trim().to_string();
                 if raw_input.is_empty() {
-                    self.banner_msg = Some((true, "请先粘贴订阅链接或节点 URI".to_string()));
+                    self.set_banner_err("请先粘贴订阅链接、节点 URI 或 Clash YAML");
                     return;
                 }
-                // Direct URI / YAML paste, including AnyTLS shares.
-                if looks_like_proxy_uri_list(&raw_input) || raw_input.contains("proxy-providers:") && !raw_input.starts_with("http") {
+                // Accept direct URI lists, raw Clash/Mihomo YAML (with or without proxy-providers),
+                // and raw Base64 subscription payloads pasted directly into the input box.
+                if looks_like_inline_subscription_text(&raw_input) {
                     self.begin_import();
                     return self.prepare_import(None, None, ProfileSource::LocalFile {
                         original_path: "剪贴板粘贴".to_owned(),
                     }, ImportInput::Text(raw_input));
                 }
+                // Unwrap clash:// / orbsi:// / clash-verge:// one-click install deep links!
+                let (fetch_url, explicit_name) =
+                    if let Some((unwrapped, name)) = parse_deep_link_subscription_url(&raw_input) {
+                        (unwrapped, name)
+                    } else {
+                        (raw_input, None)
+                    };
                 let custom_ua = match normalize_user_agent(Some(&self.import_ua_draft)) {
                     Ok(ua) => ua,
                     Err(e) => {
-                        self.banner_msg = Some((true, e));
+                        self.set_banner_err(e);
                         return;
                     }
                 };
@@ -1908,17 +2828,18 @@ impl OrbsiApp {
                 )
                 .to_string();
                 self.begin_import();
-                self.banner_msg = Some((false, "正在拉取并解析订阅配置…".to_string()));
+                self.set_banner_info("正在拉取并解析订阅配置…");
                 let engine = self.engine.clone();
                 self.perform(
                     async move {
                         let result = engine
-                            .fetch_subscription_url_with_ua(&raw_input, Some(&fetch_ua))
+                            .fetch_subscription_url_with_ua(&fetch_url, Some(&fetch_ua))
                             .await;
-                        (raw_input, custom_ua, result)
+                        (fetch_url, explicit_name, custom_ua, result)
                     },
-                    |(url, user_agent, result)| Message::UrlImportDone {
+                    |(url, explicit_name, user_agent, result)| Message::UrlImportDone {
                         url,
+                        explicit_name,
                         user_agent,
                         result,
                     },
@@ -1926,13 +2847,14 @@ impl OrbsiApp {
             }
             Message::UrlImportDone {
                 url,
+                explicit_name,
                 user_agent,
                 result,
             } => {
                 match result {
                     Ok(fetched) => {
-                        let name = fetched
-                            .suggested_name.clone()
+                        let name = explicit_name
+                            .or_else(|| fetched.suggested_name.clone())
                             .unwrap_or_else(|| infer_name_from_url(&url));
                         return self.prepare_import(
                             None,
@@ -2020,7 +2942,7 @@ impl OrbsiApp {
                         if self.active_raw_yaml.is_none() && (self.is_connected() || self.is_connecting()) {
                             self.start_disconnect();
                         }
-                        self.banner_msg = Some((true, err));
+                        self.set_banner_err(err);
                     }
                 }
             }
@@ -2092,7 +3014,7 @@ impl OrbsiApp {
                 )
                 .to_string();
                 self.begin_import();
-                self.banner_msg = Some((false, "正在更新远程订阅…".to_string()));
+                self.set_banner_info("正在更新远程订阅…");
                 let engine = self.engine.clone();
                 self.perform(
                     async move {
@@ -2129,7 +3051,9 @@ impl OrbsiApp {
                     }
                 }
             }
-            Message::DeleteProfile(id) => match self.paths.remove_profile(&id) {
+            Message::DeleteProfile(id) => {
+                self.confirm_delete_profile_id = None;
+                match self.paths.remove_profile(&id) {
                 Ok(remaining) => {
                     if self.editing_profile_id.as_deref() == Some(id.as_str()) {
                         self.editing_profile_id = None;
@@ -2164,24 +3088,24 @@ impl OrbsiApp {
                             if let Some(next) = self.profiles.first() { self.activate_profile(next.id.clone()); }
                             else if self.is_connected() || self.is_connecting() { self.start_disconnect(); }
                         }
-                    } else if reload_for_ai_delete
-                        && let Some(raw) = self.active_raw_yaml.clone()
-                    {
-                        self.start_connect(raw);
+                    } else if reload_for_ai_delete {
+                        self.hot_reload_or_reconnect(None, None, false);
                     }
                 }
-                Err(e) => {
-                    self.banner_msg = Some((true, e));
+                Err(e) => self.set_banner_err(e),
                 }
-            },
+            }
 
             Message::ToggleGlobalRules => {
                 self.settings.use_global_rules = !self.settings.use_global_rules;
                 self.save_settings_quiet();
                 if self.is_connected() {
-                    if let Some(raw) = self.active_raw_yaml.clone() {
-                        return self.start_connect(raw);
-                    }
+                    let msg = if self.settings.use_global_rules {
+                        "已热启用内置全局分流规则"
+                    } else {
+                        "已热切换为订阅自带规则"
+                    };
+                    self.hot_reload_or_reconnect(None, Some(msg.into()), false);
                 }
             }
             #[cfg(target_os = "android")]
@@ -2197,12 +3121,14 @@ impl OrbsiApp {
                 let Some((_, content)) = picked else { return };
                 match content.and_then(|yaml| self.paths.import_global_rules(&yaml)) {
                     Ok(()) => {
-                        self.banner_msg = Some((false, "已导入分流规则".into()));
-                        if self.is_connected() && let Some(raw) = self.active_raw_yaml.clone() {
-                            self.start_connect(raw);
+                        if self.is_connected() {
+                            self.set_banner_info("正在热应用导入的分流规则…");
+                            self.hot_reload_or_reconnect(None, Some("已热应用分流规则".into()), false);
+                        } else {
+                            self.set_banner_ok("已导入分流规则");
                         }
                     }
-                    Err(error) => self.banner_msg = Some((true, error)),
+                    Err(error) => self.set_banner_err(error),
                 }
             }
             #[cfg(not(target_os = "android"))]
@@ -2212,49 +3138,44 @@ impl OrbsiApp {
                     window_win::open_external_url(&path.to_string_lossy());
                     #[cfg(target_os = "macos")]
                     if let Err(e) = std::process::Command::new("/usr/bin/open").arg("-t").arg(path).spawn() {
-                        self.banner_msg = Some((true, e.to_string()));
+                        self.set_banner_err(e.to_string());
                     }
                 }
-                Err(e) => {
-                    self.banner_msg = Some((true, e));
-                }
+                Err(e) => self.set_banner_err(e),
             },
             Message::ResetGlobalRulesFile => match self.paths.reset_global_rules_file() {
                 Ok(()) => {
-                    self.banner_msg = Some((
-                        false,
-                        if self.is_connected() && self.settings.use_global_rules {
-                            "已恢复默认全局规则，正在重新应用…".to_string()
-                        } else {
-                            "已恢复默认全局规则".to_string()
-                        },
-                    ));
                     if self.is_connected() && self.settings.use_global_rules {
-                        if let Some(raw) = self.active_raw_yaml.clone() {
-                            return self.start_connect(raw);
-                        }
+                        self.set_banner_info("正在热恢复默认全局规则…");
+                        self.hot_reload_or_reconnect(None, Some("已恢复默认全局规则".into()), false);
+                    } else {
+                        self.set_banner_ok("已恢复默认全局规则");
                     }
                 }
-                Err(e) => {
-                    self.banner_msg = Some((true, e));
-                }
+                Err(e) => self.set_banner_err(e),
             },
             Message::ToggleOverrideDns => {
                 self.settings.override_dns = !self.settings.override_dns;
                 self.save_settings_quiet();
                 if self.is_connected() {
-                    if let Some(raw) = self.active_raw_yaml.clone() {
-                        return self.start_connect(raw);
-                    }
+                    let msg = if self.settings.override_dns {
+                        "已热切换为加密 DoH DNS"
+                    } else {
+                        "已热恢复默认 DNS 策略"
+                    };
+                    self.hot_reload_or_reconnect(None, Some(msg.into()), false);
                 }
             }
             Message::ToggleIpv6 => {
                 self.settings.ipv6 = !self.settings.ipv6;
                 self.save_settings_quiet();
                 if self.is_connected() {
-                    if let Some(raw) = self.active_raw_yaml.clone() {
-                        return self.start_connect(raw);
-                    }
+                    // macOS/Android change `tun.inet6-address`, which requires TUN recreate; Windows hot-reloads cleanly.
+                    self.hot_reload_or_reconnect(
+                        None,
+                        Some(if self.settings.ipv6 { "已启用 IPv6" } else { "已关闭 IPv6" }.into()),
+                        cfg!(any(target_os = "macos", target_os = "android")),
+                    );
                 }
             }
             Message::AcceptDisclaimer => {
@@ -2281,9 +3202,7 @@ impl OrbsiApp {
                             self.settings.launch_on_startup = next;
                             self.save_settings_quiet();
                         }
-                        Err(e) => {
-                            self.banner_msg = Some((true, e));
-                        }
+                        Err(e) => self.set_banner_err(e),
                     }
                 }
                 #[cfg(target_os = "macos")]
@@ -2293,9 +3212,7 @@ impl OrbsiApp {
                             self.settings.launch_on_startup = next;
                             self.save_settings_quiet();
                         }
-                        Err(e) => {
-                            self.banner_msg = Some((true, e));
-                        }
+                        Err(e) => self.set_banner_err(e),
                     }
                 }
                 #[cfg(not(any(windows, target_os = "macos")))]
@@ -2542,7 +3459,7 @@ impl OrbsiApp {
                     return;
                 }
                 let Some(helper_exe) = locate_helper_exe() else {
-                    self.banner_msg = Some((true, "未找到应用内嵌的 orbsi-helper 服务程序".to_string()));
+                    self.set_banner_err("未找到应用内嵌的 orbsi-helper 服务程序");
                     return;
                 };
                 let paths = self.paths.clone();
@@ -2589,7 +3506,7 @@ impl OrbsiApp {
                     return;
                 }
                 let Some(helper_exe) = locate_helper_exe() else {
-                    self.banner_msg = Some((true, "未找到同目录的 orbsi-helper.exe".to_string()));
+                    self.set_banner_err("未找到同目录的 orbsi-helper.exe");
                     return;
                 };
                 let paths = self.paths.clone();
@@ -2614,7 +3531,7 @@ impl OrbsiApp {
                     return;
                 }
                 let Some(helper_exe) = locate_helper_exe() else {
-                    self.banner_msg = Some((true, "未找到同目录的 orbsi-helper.exe".to_string()));
+                    self.set_banner_err("未找到同目录的 orbsi-helper.exe");
                     return;
                 };
                 if self.is_connected() {
@@ -2637,8 +3554,8 @@ impl OrbsiApp {
                 self.helper_busy = false;
                 self.refresh_env_status();
                 match res {
-                    Ok(msg) => self.banner_msg = Some((false, msg)),
-                    Err(e) => self.banner_msg = Some((true, e)),
+                    Ok(msg) => self.set_banner_ok(msg),
+                    Err(e) => self.set_banner_err(e),
                 }
             }
 
@@ -2646,7 +3563,7 @@ impl OrbsiApp {
                 #[cfg(target_os = "android")]
                 if self.is_connected() && self.engine.vpn_revoked_by_system() {
                     self.start_disconnect();
-                    self.banner_msg = Some((false, "系统已断开 VPN 连接".into()));
+                    self.set_banner_info("系统已断开 VPN 连接");
                     return;
                 }
                 if !self.is_connected() {
@@ -2684,7 +3601,11 @@ impl OrbsiApp {
                 }
                 #[cfg(not(target_os = "android"))]
                 self.poll_network();
-                if self.pane == ActivePane::Diagnostics && !self.diag_loading {
+                if self.pane == ActivePane::Diagnostics
+                    && !self.diag_loading
+                    && !self.diag_paused
+                    && self.diag_selected_id.is_none()
+                {
                     self.diag_tick = self.diag_tick.wrapping_add(1);
                     if self.diag_tick % 2 == 0 {
                         self.refresh_diagnostics();
@@ -2725,7 +3646,7 @@ impl OrbsiApp {
                     self.probe_active_node();
                 } else if let Some(raw_yaml) = self.active_raw_yaml.clone() {
                     self.start_connect_internal(raw_yaml, false);
-                    self.banner_msg = Some((false, "系统唤醒后正在自动恢复 TUN 连接…".to_string()));
+                    self.set_banner_info("系统唤醒后正在自动恢复 TUN 连接…");
                 }
             }
             Message::TrafficSampleReady(generation, maybe_sample, alive) => {
@@ -2755,9 +3676,9 @@ impl OrbsiApp {
                     self.traffic_pending = false;
                     self.settle_mode_preference();
                     self.new_connection_generation();
-                    self.conn = ConnState::Error(
-                        "Mihomo 内核意外退出，已清理并释放 TUN 网卡".to_string(),
-                    );
+                    let err_text = "Mihomo 内核意外退出，已清理并释放 TUN 网卡".to_string();
+                    self.set_banner_err(err_text.clone());
+                    self.conn = ConnState::Error(err_text);
                     self.speed_down_bps = 0;
                     self.speed_up_bps = 0;
                     for v in self.speed_history.iter_mut() {
@@ -2784,7 +3705,14 @@ impl OrbsiApp {
         self.diag_gen = self.diag_gen.wrapping_add(1);
         self.diag_loading = false;
         self.diag_connections = Arc::default();
+        self.diag_selected_id = None;
         self.applying_providers = false;
+        self.failover_in_flight = false;
+        self.failover_gen = self.failover_gen.wrapping_add(1);
+        self.reload_gen = self.reload_gen.wrapping_add(1);
+        self.outlet_checking = false;
+        self.outlet_result = None;
+        self.outlet_check_gen = self.outlet_check_gen.wrapping_add(1);
         self.batch_probe.invalidate();
         self.ai_batch_probe.invalidate();
         self.node_switch = NodeSwitch::default();
@@ -2921,7 +3849,7 @@ impl OrbsiApp {
     fn import_error(&mut self, err: String) {
         self.importing_busy = false;
         if self.import_epoch == self.profile_epoch.load(Ordering::Relaxed) {
-            self.banner_msg = Some((true, err));
+            self.set_banner_err(err);
         }
     }
 
@@ -2965,7 +3893,7 @@ impl OrbsiApp {
         let ai_changed = is_ai && self.ai_raw_yaml.as_ref() != Some(&import.profile.raw);
         if import.staged.publish().is_err() {
             self.defer_refresh(&task);
-            self.banner_msg = Some((true, "订阅更新未能保存，稍后重试".into()));
+            self.set_banner_err("订阅更新未能保存，稍后重试");
             if !changed || !self.is_connected() { return; }
         } else {
             if active { self.providers_due = import.profile.next_refresh; }
@@ -2984,7 +3912,7 @@ impl OrbsiApp {
                 if *slot != next_meta {
                     *slot = next_meta;
                     if self.paths.save_profiles_index(&self.profiles).is_err() {
-                        self.banner_msg = Some((true, "订阅信息保存失败".into()));
+                        self.set_banner_err("订阅信息保存失败");
                     }
                 }
             }
@@ -3055,14 +3983,20 @@ impl OrbsiApp {
         self.settings.active_profile_id = Some(id);
         self.settings.selected_node = profile.selected;
         self.set_nodes(profile.nodes);
-        self.active_raw_yaml = Some(profile.raw.clone());
+        self.active_raw_yaml = Some(profile.raw);
         self.providers_due = profile.next_refresh;
         self.node_query.clear();
+        self.region_filter = None;
+        self.hide_dead_nodes = false;
         self.sort_by_delay = false;
+        self.scroll_to_active_tick = self.scroll_to_active_tick.wrapping_add(1);
         self.save_settings_quiet();
         if self.pane == ActivePane::Import { self.pane = ActivePane::Nodes; }
         self.banner_msg = None;
-        if reload { self.start_connect(profile.raw); }
+        if reload {
+            self.set_banner_info("正在热切换订阅配置…");
+            self.hot_reload_or_reconnect(None, Some("已热切换订阅配置（未中断 TUN）".into()), false);
+        }
     }
 
     fn publish_import(&mut self, epoch: u64, import: PreparedImport) {
@@ -3113,19 +4047,22 @@ impl OrbsiApp {
             let active = self.settings.active_profile_id.as_ref() == Some(&id);
             if !active || self.active_raw_yaml.as_ref() == Some(&import.profile.raw) {
                 if active { self.providers_due = import.profile.next_refresh; }
-                if ai_yaml_changed && (self.is_connected() || self.is_connecting())
-                    && let Some(raw) = self.active_raw_yaml.clone()
-                {
-                    self.start_connect(raw);
-                    self.banner_msg = Some((
-                        false,
-                        format!("已更新 AI 专线「{title}」（{count} 个节点），正在重载连接…"),
+                if ai_yaml_changed && (self.is_connected() || self.is_connecting()) {
+                    self.set_banner_info(format!(
+                        "正在热更新 AI 专线「{title}」（{count} 个节点）…"
                     ));
+                    self.hot_reload_or_reconnect(
+                        None,
+                        Some(format!("已热更新 AI 专线「{title}」（{count} 个节点）")),
+                        false,
+                    );
                     return;
                 }
-                self.banner_msg = Some((false, if import.unavailable > 0 {
+                self.set_banner_ok(if import.unavailable > 0 {
                     format!("已保留可用缓存，{} 个来源暂不可用", import.unavailable)
-                } else { format!("已更新「{title}」，共 {count} 个节点") }));
+                } else {
+                    format!("已更新「{title}」，共 {count} 个节点")
+                });
                 return;
             }
         }
@@ -3134,10 +4071,24 @@ impl OrbsiApp {
         self.url_draft.clear();
         self.import_ua_draft.clear();
         self.import_ua_open = false;
-        self.banner_msg = Some((false, if import.unavailable > 0 {
-            format!("已载入 {count} 个节点，{} 个来源暂不可用，已保留可用缓存", import.unavailable)
-        } else if reload { format!("已更新「{title}」（{count} 个节点），正在重载连接…") }
-            else { format!("已导入「{title}」，共 {count} 个节点") }));
+        if reload {
+            self.set_banner_info(format!("正在热重载「{title}」（{count} 个节点）…"));
+            self.hot_reload_or_reconnect(
+                None,
+                Some(if import.unavailable > 0 {
+                    format!("已载入 {count} 个节点，{} 个来源暂不可用", import.unavailable)
+                } else {
+                    format!("已热更新「{title}」（{count} 个节点）")
+                }),
+                false,
+            );
+        } else {
+            self.set_banner_ok(if import.unavailable > 0 {
+                format!("已载入 {count} 个节点，{} 个来源暂不可用，已保留可用缓存", import.unavailable)
+            } else {
+                format!("已导入「{title}」，共 {count} 个节点")
+            });
+        }
     }
 
     pub fn active_node_probe_banner(&self) -> Option<String> {
@@ -3298,5 +4249,41 @@ mod batch_tests {
         assert!(matches!(live.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
         assert!(batch.finish(new));
         assert!(!batch.finish(new));
+    }
+
+    #[test]
+    fn failover_candidates_prioritize_fastest_favorites_same_region_and_skip_placeholders() {
+        use super::{NodeDelay, NodeItem, select_failover_candidates};
+        let mk = |name: &str, reg: &str| NodeItem {
+            name: name.into(),
+            protocol: "VLESS".into(),
+            region_code: reg.into(),
+            delay_ms: None,
+            delay_error: None,
+        };
+        let nodes = vec![
+            mk("剩余流量：120 GB", "GLOBAL"),
+            mk("HK-Dead", "HK"),
+            mk("US-Slow", "US"),
+            mk("SG-Fast", "SG"),
+            mk("JP-Fav", "JP"),
+            mk("HK-Peer", "HK"),
+            mk("DE-Other", "DE"),
+        ];
+        let delays = vec![
+            NodeDelay { ms: Some(5), err: None },
+            NodeDelay::default(),
+            NodeDelay { ms: Some(240), err: None },
+            NodeDelay { ms: Some(45), err: None },
+            NodeDelay::default(),
+            NodeDelay::default(),
+            NodeDelay::default(),
+        ];
+        let favorites = vec!["JP-Fav".into(), "Missing-Fav".into()];
+        let picked = select_failover_candidates(&nodes, &delays, &favorites, "HK-Dead");
+        assert_eq!(
+            picked,
+            vec!["SG-Fast", "US-Slow", "JP-Fav", "HK-Peer", "DE-Other"]
+        );
     }
 }

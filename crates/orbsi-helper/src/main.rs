@@ -881,15 +881,42 @@ mod mac_service {
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
     static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static SHUTDOWN_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
     extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
         SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+        let fd = SHUTDOWN_WAKE_FD.load(Ordering::Acquire);
+        if fd >= 0 {
+            let byte: u8 = 1;
+            unsafe {
+                let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct CoreMetaStamp {
+        len: u64,
+        mtime_secs: i64,
+        mtime_nanos: i64,
+        ino: u64,
+    }
+
+    fn core_meta_stamp(path: &Path) -> Option<CoreMetaStamp> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).ok()?;
+        Some(CoreMetaStamp {
+            len: meta.len(),
+            mtime_secs: meta.mtime(),
+            mtime_nanos: meta.mtime_nsec(),
+            ino: meta.ino(),
+        })
     }
 
     struct ManagedCore {
@@ -903,6 +930,7 @@ mod mac_service {
         owner_gid: u32,
         allowed_root: PathBuf,
         core_exe: PathBuf,
+        verified_core: Mutex<Option<CoreMetaStamp>>,
         managed: Mutex<Option<ManagedCore>>,
         generation: AtomicU64,
         is_root: bool,
@@ -981,9 +1009,22 @@ mod mac_service {
             if !self.core_exe.is_file() {
                 return Err(format!("内核文件缺失: {}", self.core_exe.display()));
             }
-            let actual_sha = sha256_file(&self.core_exe)?;
-            if !actual_sha.eq_ignore_ascii_case(MACOS_MIHOMO_SHA256) {
-                return Err("Mihomo 内核 SHA-256 校验不匹配，拒绝启动".to_string());
+            let stamp = core_meta_stamp(&self.core_exe);
+            let already_verified = stamp.is_some()
+                && self
+                    .verified_core
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    == stamp.as_ref();
+            if !already_verified {
+                let actual_sha = sha256_file(&self.core_exe)?;
+                if !actual_sha.eq_ignore_ascii_case(MACOS_MIHOMO_SHA256) {
+                    return Err("Mihomo 内核 SHA-256 校验不匹配，拒绝启动".to_string());
+                }
+                if let Some(s) = stamp {
+                    *self.verified_core.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+                }
             }
 
             self.stop_core();
@@ -1139,26 +1180,52 @@ mod mac_service {
             .set_nonblocking(true)
             .map_err(|e| format!("设置 socket 非阻塞模式失败: {e}"))?;
 
+        let mut wake_fds = [-1i32; 2];
+        if unsafe { libc::pipe(wake_fds.as_mut_ptr()) } == 0 {
+            unsafe {
+                let _ = libc::fcntl(wake_fds[0], libc::F_SETFL, libc::O_NONBLOCK);
+                let _ = libc::fcntl(wake_fds[1], libc::F_SETFL, libc::O_NONBLOCK);
+                let _ = libc::fcntl(wake_fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+                let _ = libc::fcntl(wake_fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            SHUTDOWN_WAKE_FD.store(wake_fds[1], Ordering::Release);
+        }
+
         let state = Arc::new(ServiceState {
             owner_uid,
             owner_gid,
             allowed_root,
             core_exe,
+            verified_core: Mutex::new(None),
             managed: Mutex::new(None),
             generation: AtomicU64::new(0),
             is_root,
         });
 
-        let mut pfd = libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut pfds = [
+            libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fds[0],
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if wake_fds[0] >= 0 { 2 } else { 1 };
+        let poll_timeout = if wake_fds[0] >= 0 { -1 } else { 200 };
 
         while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
-            let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
+            pfds[0].revents = 0;
+            pfds[1].revents = 0;
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, poll_timeout) };
             if rc <= 0 {
                 continue;
+            }
+            if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) || (pfds[1].revents & libc::POLLIN) != 0 {
+                break;
             }
             loop {
                 match listener.accept() {
@@ -1172,6 +1239,14 @@ mod mac_service {
             }
         }
 
+        SHUTDOWN_WAKE_FD.store(-1, Ordering::Release);
+        for fd in wake_fds {
+            if fd >= 0 {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        }
         state.stop_core();
         let _ = fs::remove_file(&socket_path);
         Ok(())

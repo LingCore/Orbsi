@@ -43,11 +43,11 @@ impl Session {
         if previous.is_some_and(|h| !h.physical_up) {
             return Some(Reason::NetworkReturned);
         }
-        // Do not probe the internet on a timer. Only investigate *new* failures.
-        if state
-            .log
-            .is_some_and(|log| log.proxy_timeouts >= 3 && log.proxy_routes == 0)
-        {
+        // Do not probe the internet on a timer. Only investigate *new* failures
+        // (both timeouts and hard TCP/TLS resets/refusals when zero proxy traffic succeeds).
+        if state.log.is_some_and(|log| {
+            (log.proxy_timeouts >= 3 || log.proxy_failures >= 3) && log.proxy_routes == 0
+        }) {
             return Some(Reason::ProxyTimeouts);
         }
         None
@@ -226,12 +226,12 @@ impl OrbsiApp {
         let manual = matches!(reason, Reason::Manual);
         if !manual && !self.network.recovery.allow(Instant::now()) {
             self.network.record(Event::Backoff { reason });
-            self.banner_msg = Some((true, "连接仍异常，可在诊断页导出日志或手动重连".into()));
+            self.set_banner_err("连接仍异常，可点击「选优」切节点或在「连接」页导出日志 / 手动重连");
             return;
         }
         self.network.record(Event::Reconnect { reason });
         self.start_connect_internal(raw, manual);
-        self.banner_msg = Some((false, "正在重新建立连接…".into()));
+        self.set_banner_info("正在重新建立连接…");
     }
 
     pub(super) fn network_action(&mut self, action: Action) {
@@ -265,10 +265,10 @@ impl OrbsiApp {
             }
             Action::Exported(result) => {
                 self.network.exporting = false;
-                self.banner_msg = Some(match result {
-                    Ok(()) => (false, "脱敏日志 ZIP 已保存到下载文件夹".into()),
-                    Err(err) => (true, err),
-                });
+                match result {
+                    Ok(()) => self.set_banner_ok("脱敏日志 ZIP 已保存到下载文件夹"),
+                    Err(err) => self.set_banner_err(err),
+                }
             }
             Action::Reconnect => self.restart_network(Reason::Manual),
             Action::Sample(generation, sample) => {
@@ -312,8 +312,19 @@ impl OrbsiApp {
                 }
                 if result.is_ok() {
                     self.network.recovery.awaiting_success = false;
-                } else if Recovery::needs_restart(link_up, result) {
-                    self.restart_network(reason);
+                } else if link_up {
+                    // Event-driven failover FIRST: switch to a healthy low-latency node via
+                    // `PUT /proxies` (zero TUN drop!) instead of blindly restarting onto the
+                    // same dead node. Only tear down and restart TUN if ALL candidates fail.
+                    if self.settings.auto_failover
+                        && !matches!(reason, Reason::AdapterLost)
+                        && self.trigger_auto_failover(Some(reason), "当前节点不可用")
+                    {
+                        return;
+                    }
+                    if Recovery::needs_restart(link_up, result) {
+                        self.restart_network(reason);
+                    }
                 }
             }
         }

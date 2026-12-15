@@ -54,6 +54,17 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIconFile</key><string>Orbsi.icns</string>
 <key>CFBundleShortVersionString</key><string>0.2.9</string>
 <key>CFBundleVersion</key><string>11</string>
+<key>CFBundleURLTypes</key>
+<array>
+  <dict>
+    <key>CFBundleURLName</key><string>dev.lingcore.orbsi.subscription</string>
+    <key>CFBundleURLSchemes</key>
+    <array>
+      <string>orbsi</string>
+      <string>clash</string>
+    </array>
+  </dict>
+</array>
 </dict></plist>
 PLIST
 codesign --force --sign - "$helper"

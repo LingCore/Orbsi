@@ -1,5 +1,7 @@
 use crate::{
-    app::{APP_VERSION, ActivePane, DiagFilter, Message, NodeDelay, SITE_URL, UpdateStage},
+    app::{
+        APP_VERSION, ActivePane, BannerKind, DiagFilter, Message, NodeDelay, SITE_URL, UpdateStage,
+    },
     controls::{Style, layer, spacer},
     desktop::Ui,
     format::{
@@ -10,6 +12,8 @@ use crate::{
     icons::PhosphorIcon as I,
     theme::OrbsiPalette,
 };
+use orbsi_core::config::{DelayError, UserRuleAction, UserRuleKind, extract_target_host};
+use orbsi_core::parser::is_info_placeholder_node;
 use std::collections::HashSet;
 
 #[inline]
@@ -39,6 +43,15 @@ pub fn delay_color(ms: Option<u32>, p: OrbsiPalette) -> Rgba {
         Some(301..=600) => p.warning,
         Some(_) => p.delay_slow,
         None => p.text_muted,
+    }
+}
+
+pub fn delay_result_color(ms: Option<u32>, err: Option<DelayError>, p: OrbsiPalette) -> Rgba {
+    match (ms, err) {
+        (Some(_), _) => delay_color(ms, p),
+        (None, Some(DelayError::TimedOut)) => p.warning,
+        (None, Some(DelayError::Failed)) => p.danger,
+        (None, None) => p.text_muted,
     }
 }
 fn heading(s: Style, icon: I, label: &str) -> View {
@@ -87,36 +100,42 @@ fn banner(s: Style, nodes: bool) -> AnyElement {
     let msg = Ui::get().observe(move |a| {
         a.banner_msg
             .clone()
-            .map(|(err, txt)| (err, txt, true))
+            .map(|(kind, txt)| (kind, txt, true, false))
             .or_else(|| {
                 if nodes {
-                    a.active_node_probe_banner().map(|txt| (true, txt, false))
+                    a.active_node_probe_banner()
+                        .map(|txt| (BannerKind::Error, txt, false, true))
                 } else {
                     None
                 }
             })
     });
     dynamic(move || {
-        msg.get().map(|(err, txt, dismiss)| {
+        msg.get().map(|(kind, txt, dismiss, is_probe_err)| {
             let p = s.pal;
-            let fg = if err { p.danger } else { p.success };
-            let bg = if err { p.danger_soft } else { p.success_soft };
+            let (fg, bg, icon) = match kind {
+                BannerKind::Error => (p.danger, p.danger_soft, I::WarningCircleFill),
+                BannerKind::Success => (p.success, p.success_soft, I::CheckCircleFill),
+                BannerKind::Info => (p.accent, p.accent_soft, I::ArrowsClockwiseDuotone),
+            };
             let item = s
                 .row(6.)
                 .px(s.p(9.))
                 .py(s.p(5.))
                 .bg(bg)
                 .rounded(s.p(6.))
-                .child(s.image(
-                    if err {
-                        I::WarningCircleFill
-                    } else {
-                        I::CheckCircleFill
-                    },
-                    14.,
-                    fg,
-                ))
+                .child(s.image(icon, 14., fg))
                 .child(s.text(txt, 12., fg, false).flex_1())
+                .child(is_probe_err.then(|| {
+                    chip(
+                        s,
+                        "切最快",
+                        Some(I::LightningFill),
+                        Message::SelectFastestNode,
+                        true,
+                        true,
+                    )
+                }))
                 .child(dismiss.then(|| {
                     button()
                         .accessibility_label("关闭提示")
@@ -124,11 +143,11 @@ fn banner(s: Style, nodes: bool) -> AnyElement {
                         .child(s.image(I::XRegular, 12., fg))
                 }));
             #[cfg(not(target_os = "android"))]
-            let item = item.child((nodes && !dismiss).then(|| export_button(s)));
+            let item = item.child((nodes && is_probe_err).then(|| export_button(s)));
             if nodes {
                 view().px(s.p(12.)).py(s.p(3.)).child(item)
             } else {
-                view().child(item)
+                view().px(s.p(14.)).pt(s.p(6.)).child(item)
             }
         })
     })
@@ -208,17 +227,29 @@ pub fn nodes(s: Style) -> AnyElement {
                 .filter(|n| fav_set.contains(n.name.as_str()))
                 .count()
         };
+        let quota_hint = a
+            .active_profile()
+            .and_then(|p| p.subscription.as_ref())
+            .and_then(|info| {
+                subscription_quota(info).or_else(|| {
+                    subscription_expiry(info.expire, orbsi_core::config::now_epoch_secs())
+                        .map(|(l, _)| l)
+                })
+            });
         (
             a.active_profile()
-                .map(|p| truncate_visual(&p.name, 20))
+                .map(|p| truncate_visual(&p.name, 16))
                 .unwrap_or_else(|| "未导入配置".into()),
+            quota_hint,
             a.nodes.len(),
             a.delay_progress(),
+            a.batch_total,
             a.loading_initial,
             a.node_delays.iter().any(|d| d.ms.is_some()),
             a.sort_by_delay,
             fav_count,
             a.favorites_only,
+            a.importing_busy,
         )
     });
     let modes = [ProxyMode::Rule, ProxyMode::Global, ProxyMode::Direct];
@@ -298,24 +329,40 @@ pub fn nodes(s: Style) -> AnyElement {
             false,
         ));
     let sub = dynamic(move || {
-        let (name, n, progress, loading, delays, sort, fav_count, fav_only) = subhead.get();
+        let (name, quota_hint, n, progress, batch_total, loading, delays, sort, fav_count, fav_only, _imp_busy) =
+            subhead.get();
         let busy = progress.is_some();
+        let total = if batch_total > 0 { batch_total } else { n };
         let title = match progress {
-            Some((_, done)) => format!("测速中  {done}/{n}"),
+            Some((_, done)) => format!("测速中 {done}/{total}"),
             None if loading => "正在加载订阅…".into(),
             None => format!("{name} ({n})"),
         };
-        s.row(6.)
+        let title_btn = button()
+            .flex_1()
+            .min_w(px(0.))
+            .flex_row()
+            .items_center()
+            .gap(s.p(5.))
+            .rounded(s.p(4.))
+            .hover(move |v| v.bg(p.surface_hover))
+            .accessibility_label("管理或切换订阅")
+            .on_press(Ui::get().action(Message::Navigate(ActivePane::Import)))
+            .child(
+                s.text(title, 12., p.text_secondary, true)
+                    .number_of_lines(1),
+            )
+            .child(quota_hint.filter(|_| !busy).map(|q| {
+                s.text(truncate_visual(&q, 16), 10.5, p.text_muted, false)
+                    .number_of_lines(1)
+            }));
+        s.row(5.)
             .h(s.p(32.))
             .px(s.p(14.))
             .flex_none()
             .border_b(s.hairline())
             .border_b_color(p.border_subtle)
-            .child(
-                s.text(title, 12., p.text_secondary, true)
-                    .flex_1()
-                    .number_of_lines(1),
-            )
+            .child(title_btn)
             .child((fav_count > 0 && !busy).then(|| {
                 chip(
                     s,
@@ -323,6 +370,16 @@ pub fn nodes(s: Style) -> AnyElement {
                     Some(I::HeartDuotone),
                     Message::ToggleFavoritesOnly,
                     fav_only,
+                    true,
+                )
+            }))
+            .child((n > 1 && !busy).then(|| {
+                chip(
+                    s,
+                    "选优",
+                    None,
+                    Message::SelectFastestNode,
+                    false,
                     true,
                 )
             }))
@@ -352,6 +409,7 @@ pub fn nodes(s: Style) -> AnyElement {
     let count = ui.observe(|a| a.nodes.len());
     let has = computed(move || count.get() > 0);
     let loading = ui.observe(|a| a.loading_initial);
+    let importing_busy = ui.observe(|a| a.importing_busy);
     view()
         .flex_1()
         .min_h(px(0.))
@@ -367,30 +425,43 @@ pub fn nodes(s: Style) -> AnyElement {
                     .justify_center()
                     .items_center()
                     .gap(s.p(8.))
+                    .px(s.p(16.))
                     .child(s.text("先导入订阅或本地 YAML", 14., p.text_primary, true))
-                    .child(s.text("纯 TUN 虚拟网卡 · 不改系统代理", 12., p.text_muted, false))
+                    .child(s.text("纯 TUN 虚拟网卡 · 支持 clash:// 链接、剪贴板与拖拽 YAML", 11.5, p.text_muted, false))
                     .child(view().h(s.p(4.)))
-                    .child(
-                        s.row(8.)
+                    .child(dynamic(move || {
+                        let busy = importing_busy.get();
+                        s.row(7.)
+                            .flex_wrap()
+                            .justify_center()
                             .child(s.action(
-                                "导入订阅链接",
+                                "剪贴板一键导入",
+                                Some(I::LinkSimpleDuotone),
+                                Message::ImportFromClipboard,
+                                32.,
+                                12.,
+                                true,
+                                !busy,
+                            ))
+                            .child(s.action(
+                                "导入链接",
                                 Some(I::CloudArrowDownFill),
                                 Message::Navigate(ActivePane::Import),
                                 32.,
-                                14.,
-                                true,
-                                true,
+                                12.,
+                                false,
+                                !busy,
                             ))
                             .child(s.action(
-                                "导入本地 YAML",
+                                "本地 YAML",
                                 Some(I::FileCodeDuotone),
                                 Message::PickLocalYaml,
                                 32.,
                                 12.,
                                 false,
-                                true,
-                            )),
-                    )
+                                !busy,
+                            ))
+                    }))
             },
         ))
         .child(when(move || has.get(), move || node_list(s, count)))
@@ -409,17 +480,18 @@ fn ai_outlet_bar(s: Style) -> AnyElement {
             a.settings.use_global_rules,
         )
     });
-    let ai_delays_memo = ui.observe_delays(|a| {
-        (
-            a.active_ai_node_delay(),
-            a.ai_delays.clone(),
-            a.ai_delay_progress(),
-        )
-    });
+    let ai_query = ui.observe(|a| a.ai_node_query.clone());
+    let ai_sort = ui.observe(|a| a.ai_sort_by_delay);
+    let ai_active_delay = ui.observe_delays(|a| a.active_ai_node_delay());
+    let ai_delays_sig = ui.observe_delays(|a| a.ai_delays.clone());
+    let ai_progress_sig = ui.observe_delays(|a| a.ai_delay_progress());
+    let ai_has_delays = ui.observe_delays(|a| a.ai_delays.iter().any(|d| d.ms.is_some()));
+
+    // IMPORTANT: never read `ai_delays_sig` in this outer `dynamic` so 400ms latency progress ticks
+    // never tear down and reset the virtual list's scroll position!
     dynamic(move || {
         let (profiles, ai_profile_id, ai_node, ai_nodes, open, use_global_rules) =
             state.get();
-        let (ai_node_delay, _ai_delays_snap, progress) = ai_delays_memo.get();
         if profiles.is_empty() {
             return view();
         }
@@ -427,18 +499,7 @@ fn ai_outlet_bar(s: Style) -> AnyElement {
         let ai_prof_name = ai_profile_id
             .as_deref()
             .and_then(|id| profiles.iter().find(|p| p.id == id))
-            .map(|p| p.name.as_str());
-        let summary = match (ai_prof_name, ai_node.as_ref()) {
-            (Some(pname), Some(node)) => {
-                let delay = ai_node_delay
-                    .ms
-                    .map(|ms| format!(" · {ms}ms"))
-                    .unwrap_or_default();
-                format!("{pname} · {}{delay}", node.name)
-            }
-            (Some(pname), None) => format!("{pname} · 加载中…"),
-            _ => "跟随日常节点（可指定独立 AI 订阅）".to_string(),
-        };
+            .map(|p| p.name.clone());
         let badge = view()
             .px(s.p(5.))
             .py(s.p(1.))
@@ -450,6 +511,7 @@ fn ai_outlet_bar(s: Style) -> AnyElement {
                 if active_ai { p.geo_active_text } else { p.text_muted },
                 true,
             ));
+        let summary_node = ai_node.clone();
         let summary_btn = button()
             .flex_1()
             .min_w(px(0.))
@@ -461,8 +523,22 @@ fn ai_outlet_bar(s: Style) -> AnyElement {
             .on_press(Ui::get().action(Message::ToggleAiPicker))
             .child(badge)
             .child(
-                s.text(
-                    summary.clone(),
+                s.dyn_text(
+                    move || {
+                        let nd = ai_active_delay.get();
+                        match (ai_prof_name.as_deref(), summary_node.as_ref()) {
+                            (Some(pname), Some(node)) => {
+                                let suffix = if nd.ms.is_some() || nd.err.is_some() {
+                                    format!(" · {}", format_delay(nd.ms, nd.err))
+                                } else {
+                                    String::new()
+                                };
+                                SharedString::from(format!("{pname} · {}{suffix}", node.name))
+                            }
+                            (Some(pname), None) => SharedString::from(format!("{pname} · 加载中…")),
+                            _ => SharedString::from("跟随日常（可指定同订阅或独立订阅 AI 节点）"),
+                        }
+                    },
                     11.5,
                     if active_ai { p.text_primary } else { p.text_muted },
                     active_ai,
@@ -535,28 +611,45 @@ fn ai_outlet_bar(s: Style) -> AnyElement {
                 .pt(s.p(2.))
                 .gap(s.p(5.))
                 .child(s.text(
-                    "选择专门处理 Claude / OpenAI / Gemini 的订阅（日常流量仍走下方主节点）",
+                    "选择处理 Claude / OpenAI / Gemini 的订阅（可选当前订阅，单独锁定美/日/新节点）",
                     11.,
                     p.text_muted,
                     false,
                 ))
                 .child(prof_row);
             if active_ai && !use_global_rules {
-                drawer = drawer.child(s.text(
-                    "提示：当前已关闭「全局分流规则」，请先到设置中开启以启用内置 AI 分流。",
-                    11.,
-                    p.warning,
-                    false,
-                ));
+                drawer = drawer.child(
+                    s.row(6.)
+                        .child(
+                            s.text(
+                                "提示：当前已关闭「全局分流规则」，需开启后 AI 分流才生效",
+                                11.,
+                                p.warning,
+                                false,
+                            )
+                            .flex_1(),
+                        )
+                        .child(chip(
+                            s,
+                            "立即开启",
+                            None,
+                            Message::ToggleGlobalRules,
+                            true,
+                            true,
+                        )),
+                );
             }
             if active_ai {
-                let busy = progress.is_some();
                 let n = ai_nodes.len();
-                let header_label = match progress {
-                    Some((_, done)) => format!("AI 出口节点 · 测速中 {done}/{n}"),
-                    None => format!("AI 出口节点 ({n})"),
-                };
-                drawer = drawer.child(
+                drawer = drawer.child(dynamic(move || {
+                    let progress = ai_progress_sig.get();
+                    let busy = progress.is_some();
+                    let sort = ai_sort.get();
+                    let has_d = ai_has_delays.get();
+                    let header_label = match progress {
+                        Some((_, done)) => format!("AI 出口节点 · 测速中 {done}/{n}"),
+                        None => format!("AI 出口节点 ({n})"),
+                    };
                     s.row(5.)
                         .child(s.text(header_label, 11.5, p.text_secondary, true).flex_1())
                         .child(chip(
@@ -568,184 +661,194 @@ fn ai_outlet_bar(s: Style) -> AnyElement {
                             }),
                             false,
                             n > 0,
-                        )),
-                );
-                let sel_name = ai_node.as_ref().map(|n| n.name.clone());
-                if n > 5 {
-                    let ai_row_h = px(s.p(31.).0.round());
-                    let nodes_arc = ai_nodes.clone();
-                    let nodes_keys = ai_nodes.clone();
-                    let sel_for_list = sel_name.clone();
-                    let list = virtual_list(
-                        move || nodes_arc.len(),
-                        move |at| {
-                            let nodes_c = ai_nodes.clone();
-                            let sel_c = sel_for_list.clone();
-                            let item = computed(move || nodes_c.get(at.index()).cloned());
-                            let delay_m = computed(move || {
-                                ai_delays_memo.with(|(_, ds, _)| {
-                                    ds.get(at.index()).copied().unwrap_or_default()
-                                })
-                            });
-                            let is_sel_m = computed(move || {
-                                item.with(|n| n.as_ref().is_some_and(|n| sel_c.as_deref() == Some(n.name.as_str())))
-                            });
-                            let ui_btn = Ui::get();
-                            view().h(ai_row_h).pb(s.p(3.)).child(
-                                button()
-                                    .h(s.p(28.))
-                                    .w_full()
-                                    .px(s.p(7.))
-                                    .rounded(s.p(5.))
-                                    .border(s.p(1.))
-                                    .border_color(move || if is_sel_m.get() { p.accent } else { p.border_subtle })
-                                    .bg(move || if is_sel_m.get() { p.row_selected_bg } else { p.window_bg })
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(s.p(5.))
-                                    .hover(move |v| v.bg(p.surface_hover))
-                                    .accessibility_label(move || {
-                                        item.with(|n| n.as_ref().map(|n| SharedString::from(format!("AI 节点 {}", n.name))))
-                                    })
-                                    .on_press(move || {
-                                        if let Some(name) = item.with_untracked(|n| n.as_ref().map(|n| n.name.clone())) {
-                                            ui_btn.send(Message::SelectAiNode(name));
-                                        }
-                                    })
-                                    .child(
-                                        view()
-                                            .w(s.p(24.))
-                                            .h(s.p(16.))
-                                            .rounded(s.p(3.))
-                                            .bg(move || if is_sel_m.get() { p.geo_active_bg } else { p.geo_bg })
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                s.dyn_text(
-                                                    move || {
-                                                        item.with(|n| {
-                                                            n.as_ref().map(|n| {
-                                                                if n.region_code == "GLOBAL" {
-                                                                    SharedString::from("GL")
-                                                                } else {
-                                                                    SharedString::from(n.region_code.clone())
-                                                                }
-                                                            }).unwrap_or_default()
-                                                        })
-                                                    },
-                                                    10.,
-                                                    p.geo_text,
-                                                    true,
-                                                )
-                                                .text_color(move || if is_sel_m.get() { p.geo_active_text } else { p.geo_text }),
-                                            ),
-                                    )
-                                    .child(
-                                        s.dyn_text(
-                                            move || {
-                                                item.with(|n| {
-                                                    n.as_ref()
-                                                        .map(|n| SharedString::from(truncate_visual(&n.name, 24)))
-                                                        .unwrap_or_default()
-                                                })
-                                            },
-                                            11.5,
-                                            p.text_secondary,
-                                            false,
-                                        )
-                                        .text_color(move || if is_sel_m.get() { p.text_primary } else { p.text_secondary })
-                                        .style_when(move || is_sel_m.get(), |st| st.font_weight(FontWeight::BOLD))
-                                        .flex_1()
-                                        .number_of_lines(1),
-                                    )
-                                    .child(s.dyn_text(
-                                        move || item.with(|n| n.as_ref().map(|n| SharedString::from(n.protocol.clone())).unwrap_or_default()),
-                                        10.,
-                                        p.text_muted,
-                                        false,
-                                    ))
-                                    .child(view().w(s.p(38.)).items_end().child(
-                                        s.dyn_text(
-                                            move || {
-                                                let d = delay_m.get();
-                                                SharedString::from(format_delay(d.ms, d.err))
-                                            },
-                                            11.,
-                                            p.text_muted,
-                                            false,
-                                        )
-                                        .text_color(move || delay_color(delay_m.get().ms, p))
-                                        .style_when(move || delay_m.get().ms.is_some(), |st| st.font_weight(FontWeight::BOLD)),
-                                    )),
+                        ))
+                        .child((has_d && !busy).then(|| {
+                            chip(
+                                s,
+                                if sort { "按延迟" } else { "排序" },
+                                Some(if sort {
+                                    I::SortAscendingFill
+                                } else {
+                                    I::SortAscendingDuotone
+                                }),
+                                Message::ToggleAiSortByDelay,
+                                sort,
+                                true,
                             )
-                        },
-                    )
-                    .keys(move || nodes_keys.iter().map(|n| hash_key(&n.name)).collect::<Vec<_>>())
-                    .estimated_item_size(ai_row_h)
-                    .h(s.p(156.));
-                    drawer = drawer.child(list);
-                } else {
-                    let mut list_col = view().gap(s.p(3.));
-                    for (i, node) in ai_nodes.iter().enumerate() {
-                        let is_sel = sel_name.as_deref() == Some(node.name.as_str());
-                        let geo = if node.region_code == "GLOBAL" {
-                            "GL"
-                        } else {
-                            &node.region_code
-                        };
-                        let d = _ai_delays_snap.get(i).copied().unwrap_or_default();
-                        let delay = format_delay(d.ms, d.err);
-                        let node_name = node.name.clone();
-                        list_col = list_col.child(
+                        }))
+                }));
+                if n > 6 {
+                    drawer = drawer.child(
+                        s.row(6.)
+                            .child(s.image(I::MagnifyingGlassDuotone, 12.5, p.text_muted))
+                            .child(s.field(
+                                "筛选 AI 节点（名称 / 地区 / 协议）…",
+                                ai_query,
+                                Message::AiNodeSearchChanged,
+                                None,
+                            ))
+                            .child(when(
+                                move || !ai_query.get().is_empty(),
+                                move || {
+                                    button()
+                                        .w(s.p(22.))
+                                        .accessibility_label("清除筛选")
+                                        .on_press(Ui::get().action(Message::ClearAiNodeSearch))
+                                        .child(s.image(I::XCircleFill, 13., p.text_muted))
+                                },
+                            )),
+                    );
+                }
+                let sel_name = ai_node.as_ref().map(|n| n.name.clone());
+                let ai_nodes_order = ai_nodes.clone();
+                let ai_rows = computed(move || {
+                    let q = ai_query.with(|t| t.trim().to_lowercase());
+                    let mut order: Vec<usize> = (0..ai_nodes_order.len())
+                        .filter(|&i| {
+                            let node = &ai_nodes_order[i];
+                            if is_info_placeholder_node(&node.name) {
+                                return false;
+                            }
+                            q.is_empty()
+                                || node.name.to_lowercase().contains(&q)
+                                || node.region_code.to_lowercase().contains(&q)
+                                || node.protocol.to_lowercase().contains(&q)
+                        })
+                        .collect();
+                    if ai_sort.get() {
+                        let ds = ai_delays_sig.get();
+                        order.sort_by_cached_key(|&i| {
+                            let nd = ds.get(i).copied().unwrap_or_default();
+                            (nd.ms.is_none(), nd.err.is_some(), nd.ms)
+                        });
+                    }
+                    order
+                });
+                let ai_row_h = px(s.p(31.).0.round());
+                let nodes_for_cells = ai_nodes.clone();
+                let nodes_for_keys = ai_nodes.clone();
+                let list_h = s.p(((n.min(5) as f32) * 31.).max(31.));
+                let list = virtual_list(
+                    move || ai_rows.with(|ord| ord.len()),
+                    move |at| {
+                        let nodes_c = nodes_for_cells.clone();
+                        let sel_c = sel_name.clone();
+                        let real_idx = computed(move || ai_rows.with(|ord| ord.get(at.index()).copied()));
+                        let item = computed(move || real_idx.get().and_then(|i| nodes_c.get(i).cloned()));
+                        let delay_m = computed(move || {
+                            real_idx
+                                .get()
+                                .map(|i| ai_delays_sig.with(|ds| ds.get(i).copied().unwrap_or_default()))
+                                .unwrap_or_default()
+                        });
+                        let is_sel_m = computed(move || {
+                            item.with(|n| n.as_ref().is_some_and(|n| sel_c.as_deref() == Some(n.name.as_str())))
+                        });
+                        let ui_btn = Ui::get();
+                        view().h(ai_row_h).pb(s.p(3.)).child(
                             button()
                                 .h(s.p(28.))
+                                .w_full()
                                 .px(s.p(7.))
                                 .rounded(s.p(5.))
                                 .border(s.p(1.))
-                                .border_color(if is_sel { p.accent } else { p.border_subtle })
-                                .bg(if is_sel { p.row_selected_bg } else { p.window_bg })
+                                .border_color(move || if is_sel_m.get() { p.accent } else { p.border_subtle })
+                                .bg(move || if is_sel_m.get() { p.row_selected_bg } else { p.window_bg })
                                 .flex_row()
                                 .items_center()
                                 .gap(s.p(5.))
                                 .hover(move |v| v.bg(p.surface_hover))
-                                .accessibility_label(format!("AI 节点 {}", node.name))
-                                .on_press(Ui::get().action(Message::SelectAiNode(node_name)))
+                                .accessibility_label(move || {
+                                    item.with(|n| n.as_ref().map(|n| SharedString::from(format!("AI 节点 {}", n.name))))
+                                })
+                                .on_press(move || {
+                                    if let Some(name) = item.with_untracked(|n| n.as_ref().map(|n| n.name.clone())) {
+                                        ui_btn.send(Message::SelectAiNode(name));
+                                    }
+                                })
                                 .child(
                                     view()
                                         .w(s.p(24.))
                                         .h(s.p(16.))
                                         .rounded(s.p(3.))
-                                        .bg(if is_sel { p.geo_active_bg } else { p.geo_bg })
+                                        .bg(move || if is_sel_m.get() { p.geo_active_bg } else { p.geo_bg })
                                         .items_center()
                                         .justify_center()
-                                        .child(s.text(
-                                            geo,
-                                            10.,
-                                            if is_sel { p.geo_active_text } else { p.geo_text },
-                                            true,
-                                        )),
+                                        .child(
+                                            s.dyn_text(
+                                                move || {
+                                                    item.with(|n| {
+                                                        n.as_ref().map(|n| {
+                                                            if n.region_code == "GLOBAL" {
+                                                                SharedString::from("GL")
+                                                            } else {
+                                                                SharedString::from(n.region_code.clone())
+                                                            }
+                                                        }).unwrap_or_default()
+                                                    })
+                                                },
+                                                10.,
+                                                p.geo_text,
+                                                true,
+                                            )
+                                            .text_color(move || if is_sel_m.get() { p.geo_active_text } else { p.geo_text }),
+                                        ),
                                 )
                                 .child(
-                                    s.text(
-                                        truncate_visual(&node.name, 24),
+                                    s.dyn_text(
+                                        move || {
+                                            item.with(|n| {
+                                                n.as_ref()
+                                                    .map(|n| SharedString::from(truncate_visual(&n.name, 24)))
+                                                    .unwrap_or_default()
+                                            })
+                                        },
                                         11.5,
-                                        if is_sel { p.text_primary } else { p.text_secondary },
-                                        is_sel,
+                                        p.text_secondary,
+                                        false,
                                     )
+                                    .text_color(move || if is_sel_m.get() { p.text_primary } else { p.text_secondary })
+                                    .style_when(move || is_sel_m.get(), |st| st.font_weight(FontWeight::BOLD))
                                     .flex_1()
                                     .number_of_lines(1),
                                 )
-                                .child(s.text(&node.protocol, 10., p.text_muted, false))
-                                .child(view().w(s.p(38.)).items_end().child(s.text(
-                                    delay,
-                                    11.,
-                                    delay_color(d.ms, p),
-                                    d.ms.is_some(),
-                                ))),
-                        );
-                    }
-                    drawer = drawer.child(list_col);
-                }
+                                .child(s.dyn_text(
+                                    move || item.with(|n| n.as_ref().map(|n| SharedString::from(n.protocol.clone())).unwrap_or_default()),
+                                    10.,
+                                    p.text_muted,
+                                    false,
+                                ))
+                                .child(view().w(s.p(38.)).items_end().child(
+                                    s.dyn_text(
+                                        move || {
+                                            let d = delay_m.get();
+                                            SharedString::from(format_delay(d.ms, d.err))
+                                        },
+                                        11.,
+                                        p.text_muted,
+                                        false,
+                                    )
+                                    .text_color(move || {
+                                        let d = delay_m.get();
+                                        delay_result_color(d.ms, d.err, p)
+                                    })
+                                    .style_when(move || delay_m.get().ms.is_some(), |st| st.font_weight(FontWeight::BOLD)),
+                                )),
+                        )
+                    },
+                )
+                .keys(move || {
+                    ai_rows.with(|ord| {
+                        ord.iter()
+                            .filter_map(|&i| nodes_for_keys.get(i))
+                            .map(|n| hash_key(&n.name))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .estimated_item_size(ai_row_h)
+                .empty(s.text("无匹配 AI 节点", 11.5, p.text_muted, false).p(s.p(8.)))
+                .h(list_h);
+                drawer = drawer.child(list);
             }
             wrap = wrap.child(drawer);
         }
@@ -763,26 +866,67 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
     #[cfg(target_os = "android")]
     let row_height = s.p(44.);
     let query = ui.observe(|a| a.node_query.clone());
+    let region_filter = ui.observe(|a| a.region_filter.clone());
+    let hide_dead = ui.observe(|a| a.hide_dead_nodes);
     let nodes = ui.observe(|a| a.nodes.clone());
     let delays = ui.observe_delays(|a| a.node_delays.clone());
+    let has_dead = ui.observe_delays(|a| a.node_delays.iter().any(|d| d.err.is_some()));
     let sort = ui.observe(|a| a.sort_by_delay);
     let favorites = ui.observe(|a| a.settings.favorite_nodes.clone());
     let fav_set_memo = computed(move || {
         favorites.with(|favs| favs.iter().cloned().collect::<HashSet<String>>())
     });
     let fav_only = ui.observe(|a| a.favorites_only);
+    let selected = ui.observe(|a| a.active_node().map(|n| n.name.clone()));
+    let scroll_tick = ui.observe(|a| a.scroll_to_active_tick);
+
+    // Extract top regions present in the current subscription for 1-click region chips.
+    let top_regions = computed(move || {
+        let all = nodes.get();
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for n in all.iter() {
+            if is_info_placeholder_node(&n.name) || n.region_code == "GLOBAL" {
+                continue;
+            }
+            *counts.entry(n.region_code.clone()).or_insert(0) += 1;
+        }
+        let mut list: Vec<(String, usize)> = counts.into_iter().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        list.truncate(7);
+        list
+    });
+
     // Keep only indices for the filtered order; the model and the visible rows share one snapshot.
-    // Crucially, when `sort_by_delay == false`, this memo does NOT read `delays`, so 2,500-node
-    // latency sweeps trigger ZERO re-filtering, ZERO re-sorting, and ZERO key-list rebuilds.
+    // Crucially, when `sort_by_delay == false && !hide_dead`, this memo does NOT read `delays`, so
+    // 2,500-node latency sweeps trigger ZERO re-filtering, ZERO re-sorting, and ZERO key-list rebuilds.
     let rows = computed(move || {
         let q = query.with(|text| text.trim().to_lowercase());
         let all = nodes.get();
         let fav_set = fav_set_memo.get();
         let only_fav = fav_only.get();
+        let reg = region_filter.get();
+        let skip_dead = hide_dead.get();
+        let by_delay = sort.get();
+        let sel_name = if skip_dead { selected.get() } else { None };
+        let delays_snap = (by_delay || skip_dead).then(|| delays.get());
         let mut order: Vec<usize> = (0..all.len())
             .filter(|&i| {
                 let n = &all[i];
                 if only_fav && !fav_set.contains(&n.name) {
+                    return false;
+                }
+                if let Some(ref r) = reg
+                    && &n.region_code != r
+                {
+                    return false;
+                }
+                if skip_dead
+                    && sel_name.as_deref() != Some(n.name.as_str())
+                    && delays_snap
+                        .as_ref()
+                        .and_then(|d| d.get(i))
+                        .is_some_and(|nd| nd.err.is_some())
+                {
                     return false;
                 }
                 q.is_empty()
@@ -791,25 +935,23 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                     || n.protocol.to_lowercase().contains(&q)
             })
             .collect();
-        let by_delay = sort.get();
-        if by_delay {
-            let d = delays.get();
+        if by_delay && let Some(ref d) = delays_snap {
             order.sort_by_cached_key(|&i| {
-                let pinned = fav_set.contains(&all[i].name);
+                let info = is_info_placeholder_node(&all[i].name);
+                let pinned = !info && fav_set.contains(&all[i].name);
                 let nd = d.get(i).copied().unwrap_or_default();
-                (!pinned, nd.ms.is_none(), nd.err.is_some(), nd.ms)
+                (info, !pinned, nd.ms.is_none(), nd.err.is_some(), nd.ms)
             });
         } else if !fav_set.is_empty() {
             // O(N) stable partition puts favorites first without O(N log N) sorting.
             let (mut pinned, rest): (Vec<_>, Vec<_>) = order
                 .into_iter()
-                .partition(|&i| fav_set.contains(&all[i].name));
+                .partition(|&i| !is_info_placeholder_node(&all[i].name) && fav_set.contains(&all[i].name));
             pinned.extend(rest);
             order = pinned;
         }
         (all, order)
     });
-    let selected = ui.observe(|a| a.active_node().map(|n| n.name.clone()));
     let list_ref = element_ref();
     let idx = computed(move || {
         selected.with(|sel| {
@@ -828,8 +970,13 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
         }
         list_ref.scroll_to_index(i as u32, nsh_core::geometry::Percentage(0.5), px(0.), false);
     };
+    // Only auto-scroll on explicit selection/profile changes — NEVER jump to the bottom when
+    // the user toggles delay sort or while speedtest results stream in!
     effect(move || {
-        if let Some(i) = idx.get() { reveal(i); }
+        let _tick = scroll_tick.get();
+        if let Some(i) = idx.get_untracked() {
+            reveal(i);
+        }
     });
     let list = virtual_list(
         move || rows.with(|(_, order)| order.len()),
@@ -848,6 +995,9 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                     .map(|i| delays.with(|d| d.get(i).copied().unwrap_or_default()))
                     .unwrap_or_default()
             });
+            let is_info = computed(move || {
+                row.with(|n| n.as_ref().is_some_and(|n| is_info_placeholder_node(&n.name)))
+            });
             let active = computed(move || {
                 selected.with(|sel| {
                     row.with(|n| n.as_ref().is_some_and(|n| sel.as_ref() == Some(&n.name)))
@@ -860,6 +1010,7 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                 })
             });
             let ui_sel = Ui::get();
+            let ui_ping = Ui::get();
             let ui_fav = Ui::get();
             let geo = view()
                 .w(s.p(28.))
@@ -871,6 +1022,9 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                 .child(
                     s.dyn_text(
                         move || {
+                            if is_info.get() {
+                                return SharedString::from("信息");
+                            }
                             row.with(|n| {
                                 n.as_ref()
                                     .map(|n| {
@@ -900,7 +1054,7 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                         move || {
                             row.with(|n| {
                                 n.as_ref()
-                                    .map(|n| SharedString::from(truncate_visual(&n.name, 34)))
+                                    .map(|n| SharedString::from(truncate_visual(&n.name, 32)))
                                     .unwrap_or_default()
                             })
                         },
@@ -908,7 +1062,15 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                         p.text_secondary,
                         false,
                     )
-                    .text_color(move || if active.get() { p.text_primary } else { p.text_secondary })
+                    .text_color(move || {
+                        if is_info.get() {
+                            p.text_muted
+                        } else if active.get() {
+                            p.text_primary
+                        } else {
+                            p.text_secondary
+                        }
+                    })
                     .style_when(move || active.get(), |st| st.font_weight(FontWeight::BOLD))
                     .number_of_lines(1)
                     .flex_1(),
@@ -921,6 +1083,9 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                         .bg(p.pill_bg)
                         .child(s.dyn_text(
                             move || {
+                                if is_info.get() {
+                                    return SharedString::from("提示");
+                                }
                                 row.with(|n| {
                                     n.as_ref()
                                         .map(|n| SharedString::from(n.protocol.clone()))
@@ -931,24 +1096,10 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                             p.text_muted,
                             false,
                         )),
-                )
-                .child(
-                    view().w(s.p(46.)).items_end().child(
-                        s.dyn_text(
-                            move || {
-                                let d: NodeDelay = delay.get();
-                                SharedString::from(format_delay(d.ms, d.err))
-                            },
-                            11.5,
-                            p.text_muted,
-                            false,
-                        )
-                        .text_color(move || delay_color(delay.get().ms, p))
-                        .style_when(move || delay.get().ms.is_some(), |st| st.font_weight(FontWeight::BOLD)),
-                    ),
                 );
             let select_btn = button()
                 .selected(move || active.get())
+                .disabled(move || is_info.get())
                 .accessibility_label(move || {
                     row.with(|n| n.as_ref().map(|n| SharedString::from(n.name.clone())))
                 })
@@ -957,7 +1108,7 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                         move || {
                             row.with(|n| {
                                 n.as_ref()
-                                    .is_some_and(|n| is_visually_truncated(&n.name, 34))
+                                    .is_some_and(|n| is_visually_truncated(&n.name, 32))
                             })
                         },
                         move || {
@@ -997,12 +1148,53 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                         .bg(move || if active.get() { p.accent } else { p.window_bg }),
                 )
                 .child(content);
+            // Clickable latency slot: click to ping just this node without switching active traffic!
+            let delay_btn = button()
+                .w(s.p(48.))
+                .h_full()
+                .px(s.p(4.))
+                .items_end()
+                .justify_center()
+                .disabled(move || is_info.get())
+                .accessibility_label("单节点测速")
+                .hover(move |v| v.bg(p.surface_hover))
+                .on_press(move || {
+                    if let Some(name) = row.with_untracked(|n| n.as_ref().map(|n| n.name.clone())) {
+                        ui_ping.send(Message::PingSingleNode(name));
+                    }
+                })
+                .child(
+                    s.dyn_text(
+                        move || {
+                            if is_info.get() {
+                                return SharedString::default();
+                            }
+                            let d: NodeDelay = delay.get();
+                            SharedString::from(format_delay(d.ms, d.err))
+                        },
+                        11.5,
+                        p.text_muted,
+                        false,
+                    )
+                    .text_color(move || {
+                        let d = delay.get();
+                        delay_result_color(d.ms, d.err, p)
+                    })
+                    .style_when(
+                        move || {
+                            let d = delay.get();
+                            d.ms.is_some() || d.err.is_some()
+                        },
+                        |st| st.font_weight(FontWeight::BOLD),
+                    ),
+                );
             let fav_btn = button()
                 .w(s.p(28.))
                 .h_full()
-                .mr(s.p(8.))
+                .mr(s.p(6.))
                 .items_center()
                 .justify_center()
+                .disabled(move || is_info.get())
                 .accessibility_label(move || {
                     Some(SharedString::from(if is_fav.get() {
                         "取消收藏节点"
@@ -1019,7 +1211,9 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                 .child(
                     s.image(I::HeartDuotone, 13., p.text_muted)
                         .text_color(move || {
-                            if is_fav.get() {
+                            if is_info.get() {
+                                p.text_muted.opacity(0.15)
+                            } else if is_fav.get() {
                                 p.danger
                             } else {
                                 p.text_muted.opacity(0.45)
@@ -1034,6 +1228,7 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                 .items_center()
                 .bg(move || if active.get() { p.row_selected_bg } else { p.window_bg })
                 .child(select_btn)
+                .child(delay_btn)
                 .child(fav_btn)
         },
     )
@@ -1069,6 +1264,49 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
         .estimated_item_size(row_height)
         .empty(s.text("无匹配节点", 12., p.text_muted, false).p(s.p(12.)))
         .flex_1();
+    let region_bar = dynamic(move || {
+        let regs = top_regions.get();
+        let dead = has_dead.get();
+        let active_reg = region_filter.get();
+        let hiding_dead = hide_dead.get();
+        if regs.len() < 2 && !dead {
+            return None;
+        }
+        let mut row = s.row(4.).px(s.p(14.)).pb(s.p(4.)).flex_wrap();
+        if regs.len() >= 2 {
+            row = row.child(chip(
+                s,
+                "全部",
+                None,
+                Message::SetRegionFilter(None),
+                active_reg.is_none(),
+                true,
+            ));
+            for (code, cnt) in regs {
+                let sel = active_reg.as_deref() == Some(code.as_str());
+                let lbl = format!("{code} {cnt}");
+                row = row.child(chip(
+                    s,
+                    &lbl,
+                    None,
+                    Message::SetRegionFilter(Some(code)),
+                    sel,
+                    true,
+                ));
+            }
+        }
+        if dead {
+            row = row.child(chip(
+                s,
+                if hiding_dead { "已隐藏超时" } else { "隐藏超时" },
+                None,
+                Message::ToggleHideDeadNodes,
+                hiding_dead,
+                true,
+            ));
+        }
+        Some(row)
+    });
     view()
         .min_h(px(0.))
         .flex_1()
@@ -1097,6 +1335,7 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                     ))
             },
         ))
+        .child(region_bar)
         .child(list)
 }
 const UA_PRESETS: [(&str, Option<&str>); 5] = [
@@ -1131,6 +1370,7 @@ pub fn subscriptions(s: Style) -> AnyElement {
         )
     });
     let editing_id = ui.observe(|a| a.editing_profile_id.clone());
+    let confirm_delete = ui.observe(|a| a.confirm_delete_profile_id.clone());
     let edit_name = ui.observe(|a| a.edit_profile_name.clone());
     let edit_url = ui.observe(|a| a.edit_profile_url.clone());
     let edit_auto = ui.observe(|a| a.edit_profile_auto_hours);
@@ -1219,11 +1459,25 @@ pub fn subscriptions(s: Style) -> AnyElement {
         .px(s.p(12.))
         .py(s.p(9.))
         .gap(s.p(7.))
-        .child(heading(s, I::LinkSimpleDuotone, "订阅链接 / 节点 URI"))
+        .child(
+            s.row(6.)
+                .child(heading(s, I::LinkSimpleDuotone, "订阅链接 / 节点 / 配置"))
+                .child(spacer())
+                .child(dynamic(move || {
+                    chip(
+                        s,
+                        "从剪贴板导入",
+                        None,
+                        Message::ImportFromClipboard,
+                        false,
+                        !busy.get(),
+                    )
+                })),
+        )
         .child(
             s.row(7.)
                 .child(s.field(
-                    "粘贴订阅链接或节点 URI…",
+                    "粘贴订阅链接、clash://、节点 URI 或 YAML…",
                     draft,
                     Message::UrlInputChanged,
                     Some(Message::SubmitUrlImport),
@@ -1254,7 +1508,11 @@ pub fn subscriptions(s: Style) -> AnyElement {
                 .gap(s.p(3.))
                 .child(heading(s, I::FolderOpenDuotone, "导入本地 YAML 配置文件"))
                 .child(s.text(
-                    "支持 Clash / Mihomo .yaml 与 .yml 文件",
+                    if cfg!(target_os = "android") {
+                        "支持 Clash / Mihomo .yaml 与 .yml 文件"
+                    } else {
+                        "支持 .yaml / .yml 文件，也可直接拖放至窗口导入"
+                    },
                     11.5,
                     p.text_muted,
                     false,
@@ -1286,6 +1544,7 @@ pub fn subscriptions(s: Style) -> AnyElement {
             let selected = active.as_ref() == Some(&prof.id);
             let is_ai = ai_active.as_ref() == Some(&prof.id);
             let is_editing = editing_id.get().as_deref() == Some(prof.id.as_str());
+            let confirming_delete = confirm_delete.get().as_deref() == Some(prof.id.as_str());
             let is_url = matches!(prof.source, ProfileSource::Url { .. });
             let (kind, orig_url, custom_ua, refresh) = match prof.source {
                 ProfileSource::Url { url, user_agent } => (
@@ -1347,39 +1606,72 @@ pub fn subscriptions(s: Style) -> AnyElement {
                     s.text(meta_line, 11.5, p.text_muted, false)
                         .number_of_lines(1),
                 );
-            let action_bar = s
-                .row(5.)
-                .w_full()
-                .child(chip(
-                    s,
-                    if is_ai { "取消 AI 专线" } else { "设为 AI 专线" },
-                    None,
-                    if is_ai {
-                        Message::SetAiProfile(None)
-                    } else {
-                        Message::SetAiProfile(Some(prof_id_for_ai))
-                    },
-                    is_ai,
-                    !busy.get(),
-                ))
-                .child(spacer())
-                .child(refresh)
-                .child(chip(
-                    s,
-                    if is_editing { "收起" } else { "编辑" },
-                    None,
-                    Message::StartEditProfile(prof.id.clone()),
-                    is_editing,
-                    !busy.get(),
-                ))
-                .child(chip(
-                    s,
-                    "删除",
-                    Some(I::TrashDuotone),
-                    Message::DeleteProfile(prof.id),
-                    false,
-                    true,
-                ));
+            let action_bar = if confirming_delete {
+                s.row(6.)
+                    .w_full()
+                    .px(s.p(6.))
+                    .py(s.p(4.))
+                    .rounded(s.p(6.))
+                    .bg(p.danger_soft)
+                    .child(
+                        s.text("确认删除该配置？", 11.5, p.danger, true)
+                            .flex_1()
+                            .number_of_lines(1),
+                    )
+                    .child(chip(
+                        s,
+                        "取消",
+                        None,
+                        Message::CancelDeleteProfile,
+                        false,
+                        true,
+                    ))
+                    .child(
+                        button()
+                            .h(s.p(23.))
+                            .px(s.p(9.))
+                            .rounded(s.p(6.))
+                            .bg(p.danger)
+                            .items_center()
+                            .justify_center()
+                            .accessibility_label("确认删除")
+                            .on_press(Ui::get().action(Message::DeleteProfile(prof.id)))
+                            .child(s.text("确认删除", 11.5, p.seg_active_text, true)),
+                    )
+            } else {
+                s.row(5.)
+                    .w_full()
+                    .child(chip(
+                        s,
+                        if is_ai { "取消 AI 专线" } else { "设为 AI 专线" },
+                        None,
+                        if is_ai {
+                            Message::SetAiProfile(None)
+                        } else {
+                            Message::SetAiProfile(Some(prof_id_for_ai))
+                        },
+                        is_ai,
+                        !busy.get(),
+                    ))
+                    .child(spacer())
+                    .child(refresh)
+                    .child(chip(
+                        s,
+                        if is_editing { "收起" } else { "编辑" },
+                        None,
+                        Message::StartEditProfile(prof.id.clone()),
+                        is_editing,
+                        !busy.get(),
+                    ))
+                    .child(chip(
+                        s,
+                        "删除",
+                        Some(I::TrashDuotone),
+                        Message::RequestDeleteProfile(prof.id),
+                        false,
+                        true,
+                    ))
+            };
             let mut card = s.card()
                 .px(s.p(12.))
                 .py(s.p(9.))
@@ -1520,13 +1812,13 @@ pub fn subscriptions(s: Style) -> AnyElement {
         .flex_1()
         .min_h(px(0.))
         .child(header(s, "配置导入与管理"))
+        .child(banner(s, false))
         .child(
             scroll().flex_1().child(
                 view()
                     .px(s.p(14.))
                     .py(s.p(10.))
                     .gap(s.p(10.))
-                    .child(banner(s, false))
                     .child(url)
                     .child(local)
                     .child(saved),
@@ -1635,6 +1927,9 @@ pub fn settings(s: Style) -> AnyElement {
     let p = s.pal;
     let ui = Ui::get();
     let rules = ui.observe(|a| a.settings.use_global_rules);
+    let user_rules_count = ui.observe(|a| a.settings.user_rules.len());
+    #[cfg(not(target_os = "android"))]
+    let local_proxy_state = ui.observe(|a| (a.settings.local_proxy_port, a.settings.allow_lan));
     let default_ua_draft = ui.observe(|a| a.default_ua_draft.clone());
     let saved_default_ua = ui.observe(|a| a.settings.subscription_user_agent.clone());
     #[cfg(not(target_os = "android"))]
@@ -1654,6 +1949,19 @@ pub fn settings(s: Style) -> AnyElement {
     let helper = ui.observe(|a| (a.helper_state.clone(), a.helper_busy));
     #[cfg(any(windows, target_os = "macos"))]
     let warn = ui.observe(|a| a.system_proxy_warning.clone());
+    let block_ads_toggle = when(
+        move || rules.get(),
+        move || {
+            toggle(
+                s,
+                "内置去广告",
+                "默认开 · 基于全局规则集拦截常见广告与追踪域名 · 热生效",
+                (I::ShieldCheckDuotone, I::ShieldCheckFill),
+                |a| a.block_ads,
+                Message::ToggleBlockAds,
+            )
+        },
+    );
     let rule_section = when(
         move || rules.get(),
         move || {
@@ -1679,23 +1987,111 @@ pub fn settings(s: Style) -> AnyElement {
             };
             s.card()
                 .px(s.p(12.))
-                .py(s.p(7.))
-                .flex_row()
-                .items_center()
+                .py(s.p(8.))
                 .gap(s.p(6.))
-                .child(
-                    s.text(if cfg!(target_os = "android") { "自定义 YAML 分流规则" } else { "支持外部编辑 global-rules.yaml" }, 11.5, p.text_muted, false)
-                        .flex_1()
-                        .number_of_lines(1),
-                )
-                .child(action(
-                    if cfg!(target_os = "android") { "导入规则" } else { "打开规则文件" },
-                    Some(I::FileCodeDuotone),
-                    Message::OpenGlobalRulesFile,
+                .child(s.text(
+                    if cfg!(target_os = "android") {
+                        "自定义 YAML 分流规则（修改后热生效）"
+                    } else {
+                        "支持外部编辑 global-rules.yaml · 编辑后可一键热重载"
+                    },
+                    11.5,
+                    p.text_muted,
+                    false,
                 ))
-                .child(action("恢复默认", None, Message::ResetGlobalRulesFile))
+                .child(
+                    s.row(5.)
+                        .flex_wrap()
+                        .child(action(
+                            if cfg!(target_os = "android") {
+                                "导入规则"
+                            } else {
+                                "打开规则文件"
+                            },
+                            Some(I::FileCodeDuotone),
+                            Message::OpenGlobalRulesFile,
+                        ))
+                        .child(cfg!(not(target_os = "android")).then(|| {
+                            action(
+                                "重载规则",
+                                Some(I::ArrowsClockwiseDuotone),
+                                Message::ReloadGlobalRules,
+                            )
+                        }))
+                        .child(action("恢复默认", None, Message::ResetGlobalRulesFile)),
+                )
         },
     );
+    #[cfg(not(target_os = "android"))]
+    let local_proxy_card = dynamic(move || {
+        let (port_opt, allow_lan) = local_proxy_state.get();
+        let enabled = port_opt.is_some();
+        let port = port_opt.unwrap_or(7897);
+        let addr = if allow_lan {
+            format!("0.0.0.0:{port}")
+        } else {
+            format!("127.0.0.1:{port}")
+        };
+        let mut card = s
+            .card()
+            .px(s.p(12.))
+            .py(s.p(9.))
+            .gap(s.p(7.))
+            .child(
+                s.row(8.)
+                    .child(setting_title(
+                        s,
+                        I::PlugsConnectedDuotone,
+                        "本地混合代理端口",
+                        if enabled {
+                            "已开启 HTTP / SOCKS5 混合端口，供终端、Git 或 Docker 指定代理"
+                        } else {
+                            "默认关（纯 TUN 不开端口）· 按需为终端工具开启 127.0.0.1:7897"
+                        },
+                    ))
+                    .child(chip(
+                        s,
+                        if enabled { "已开启" } else { "开启" },
+                        None,
+                        Message::ToggleLocalProxy,
+                        enabled,
+                        true,
+                    )),
+            );
+        if enabled {
+            card = card.child(
+                s.row(5.)
+                    .flex_wrap()
+                    .child(
+                        view()
+                            .h(s.p(23.))
+                            .px(s.p(7.))
+                            .rounded(s.p(5.))
+                            .bg(p.accent_soft)
+                            .items_center()
+                            .justify_center()
+                            .child(s.text(addr, 11., p.accent, true)),
+                    )
+                    .child(chip(
+                        s,
+                        "复制终端命令",
+                        None,
+                        Message::CopyTerminalProxyCmd,
+                        false,
+                        true,
+                    ))
+                    .child(chip(
+                        s,
+                        "允许局域网共享",
+                        None,
+                        Message::ToggleAllowLan,
+                        allow_lan,
+                        true,
+                    )),
+            );
+        }
+        card
+    });
     let segment = move |label: &str, icon: Option<I>, msg: Message, active: bool| {
         let ink = if active {
             p.seg_active_text
@@ -1920,12 +2316,44 @@ pub fn settings(s: Style) -> AnyElement {
             false,
             true,
         ));
-    let diag_actions = s.row(6.).flex_wrap()
-        .child(chip(s, "查看连接命中", Some(I::ArrowSquareOutDuotone),
-            Message::Navigate(ActivePane::Diagnostics), false, true))
-        .child(chip(s, "复制脱敏诊断", None, Message::CopyDiagnosticSummary, false, true));
-    #[cfg(not(target_os = "android"))]
-    let diag_actions = diag_actions.child(export_button(s));
+    let diag_actions = dynamic(move || {
+        let ur_count = user_rules_count.get();
+        let ur_label = if ur_count > 0 {
+            format!("自定义规则 ({ur_count})")
+        } else {
+            "自定义规则".to_string()
+        };
+        let row = s
+            .row(6.)
+            .flex_wrap()
+            .child(chip(
+                s,
+                "连接与分流",
+                Some(I::ArrowSquareOutDuotone),
+                Message::Navigate(ActivePane::Diagnostics),
+                false,
+                true,
+            ))
+            .child(chip(
+                s,
+                &ur_label,
+                None,
+                Message::OpenUserRules,
+                ur_count > 0,
+                true,
+            ))
+            .child(chip(
+                s,
+                "复制脱敏诊断",
+                None,
+                Message::CopyDiagnosticSummary,
+                false,
+                true,
+            ));
+        #[cfg(not(target_os = "android"))]
+        let row = row.child(export_button(s));
+        row
+    });
     let diag_card = s
         .card()
         .px(s.p(12.))
@@ -1934,11 +2362,11 @@ pub fn settings(s: Style) -> AnyElement {
         .child(setting_title(
             s,
             I::MagnifyingGlassDuotone,
-            "连接与排障诊断",
+            "连接与分流控制",
             if cfg!(target_os = "android") {
-                "查看实时分流命中规则，或一键复制脱敏诊断摘要"
+                "查看实时命中、一键加直连/代理规则，或复制脱敏诊断摘要"
             } else {
-                "导出的 ZIP 不含订阅地址、节点名称或访问记录"
+                "支持按连接一键热改分流规则 · 导出 ZIP 不含订阅地址与访问记录"
             },
         ))
         .child(diag_actions);
@@ -1947,20 +2375,28 @@ pub fn settings(s: Style) -> AnyElement {
         .pt(s.p(10.))
         .pb(s.p(14.))
         .gap(s.p(8.))
-        .child(banner(s, false))
+        .child(toggle(
+            s,
+            "智能故障切换",
+            "默认开 · 当前节点断流或无响应时，无感切至最快可用节点，不断 TUN",
+            (I::LightningFill, I::LightningFill),
+            |a| a.auto_failover,
+            Message::ToggleAutoFailover,
+        ))
         .child(toggle(
             s,
             "全局分流规则",
-            "默认开 · 国内直连、海外与 AI 防风控自动分流",
+            "默认开 · 国内直连、海外与 AI 防风控自动分流 · 热生效",
             (I::SlidersHorizontalDuotone, I::SlidersHorizontalFill),
             |a| a.use_global_rules,
             Message::ToggleGlobalRules,
         ))
+        .child(block_ads_toggle)
         .child(rule_section)
         .child(toggle(
             s,
             "覆写 DNS",
-            "默认关 · 开启加密 DoH（默认已防 Fake-IP 抽风）",
+            "默认关 · 开启加密 DoH（自动保护局域网 / 内网与 Tailscale 解析）",
             (I::ShieldCheckDuotone, I::ShieldCheckFill),
             |a| a.override_dns,
             Message::ToggleOverrideDns,
@@ -1973,6 +2409,8 @@ pub fn settings(s: Style) -> AnyElement {
             |a| a.ipv6,
             Message::ToggleIpv6,
         ));
+    #[cfg(not(target_os = "android"))]
+    let body = body.child(local_proxy_card);
     #[cfg(target_os = "android")]
     let body = body.child(app_proxy_card);
     let body = body
@@ -2011,6 +2449,7 @@ pub fn settings(s: Style) -> AnyElement {
         .flex_1()
         .min_h(px(0.))
         .child(header(s, "偏好设置"))
+        .child(banner(s, false))
         .child(crate::controls::scroll_body(s, body))
         .into_element()
 }
@@ -2352,11 +2791,23 @@ pub fn diagnostics(s: Style) -> AnyElement {
             a.diag_error.clone(),
             a.diag_filter,
             a.is_connected(),
+            a.diag_paused,
         )
     });
+    let selected_id = ui.observe(|a| a.diag_selected_id.clone());
+    let rules_state = ui.observe(|a| {
+        (
+            a.user_rules_open,
+            a.settings.user_rules.clone(),
+            a.user_rule_kind,
+            a.user_rule_action,
+            a.has_dedicated_ai_outlet(),
+        )
+    });
+    let rule_draft = ui.observe(|a| a.user_rule_draft.clone());
     let query = ui.observe(|a| a.diag_query.clone());
     let rows = computed(move || {
-        let (all, _, _, filter, _) = state.get();
+        let (all, _, _, filter, _, _) = state.get();
         let q = query.with(|t| t.trim().to_lowercase());
         let indices: Vec<usize> = (0..all.len())
             .filter(|&i| {
@@ -2374,24 +2825,27 @@ pub fn diagnostics(s: Style) -> AnyElement {
                     || c.target.to_lowercase().contains(&q)
                     || c.rule.to_lowercase().contains(&q)
                     || c.outbound.to_lowercase().contains(&q)
+                    || c.process.to_lowercase().contains(&q)
             })
             .collect();
         (all, indices)
     });
 
     let toolbar = dynamic(move || {
-        let (all, loading, _, filter, connected) = state.get();
+        let (all, loading, _, filter, connected, paused) = state.get();
+        let (rules_open, user_rules, _, _, _) = rules_state.get();
         let direct = all.iter().filter(|c| c.is_direct).count();
         let reject = all.iter().filter(|c| c.is_reject).count();
         let proxy = all.len().saturating_sub(direct + reject);
         let active_n = all.iter().filter(|c| c.is_active).count();
         let stats = if connected {
+            let suffix = if paused { " · 已暂停" } else { "" };
             format!(
-                "记录 {} (活动 {active_n}) · 代理 {proxy} · 直连 {direct} · 拦截 {reject}",
+                "记录 {} (活动 {active_n}) · 代理 {proxy} · 直连 {direct} · 拦截 {reject}{suffix}",
                 all.len()
             )
         } else {
-            "未连接 · 连接后自动展示实时与近期规则命中".to_string()
+            "未连接 · 连接后可点击任意连接一键设置直连 / 代理 / 拦截".to_string()
         };
         let mut filter_row = s.row(4.).flex_wrap();
         for f in [
@@ -2409,23 +2863,68 @@ pub fn diagnostics(s: Style) -> AnyElement {
                 true,
             ));
         }
-        let actions = s.row(6.).flex_wrap()
-            .child(chip(s, if loading { "刷新中" } else { "刷新" },
-                Some(I::ArrowsClockwiseDuotone), Message::RefreshDiagnostics, false, connected && !loading))
-            .child(chip(s, "复制诊断", None, Message::CopyDiagnosticSummary, false, true));
+        let rules_label = if user_rules.is_empty() {
+            "自定义规则".to_string()
+        } else {
+            format!("自定义规则 ({})", user_rules.len())
+        };
+        let actions = s
+            .row(5.)
+            .flex_wrap()
+            .child(chip(
+                s,
+                if loading { "刷新中" } else { "刷新" },
+                Some(I::ArrowsClockwiseDuotone),
+                Message::RefreshDiagnostics,
+                false,
+                connected && !loading,
+            ))
+            .child(connected.then(|| {
+                chip(
+                    s,
+                    if paused { "继续" } else { "暂停" },
+                    None,
+                    Message::ToggleDiagPause,
+                    paused,
+                    true,
+                )
+            }))
+            .child(chip(
+                s,
+                &rules_label,
+                Some(I::SlidersHorizontalDuotone),
+                Message::ToggleUserRulesDrawer,
+                rules_open || !user_rules.is_empty(),
+                true,
+            ))
+            .child(chip(
+                s,
+                "复制诊断",
+                None,
+                Message::CopyDiagnosticSummary,
+                false,
+                true,
+            ));
         #[cfg(not(target_os = "android"))]
         let actions = actions
-            .child(connected.then(|| chip(s, "重新连接", None,
-                Message::Network(crate::app::network::Action::Reconnect), false, true)))
+            .child(connected.then(|| {
+                chip(
+                    s,
+                    "重新连接",
+                    None,
+                    Message::Network(crate::app::network::Action::Reconnect),
+                    false,
+                    true,
+                )
+            }))
             .child(export_button(s));
         view()
             .px(s.p(14.))
-            .pt(s.p(10.))
+            .pt(s.p(8.))
             .pb(s.p(8.))
-            .gap(s.p(7.))
+            .gap(s.p(6.))
             .border_b(s.hairline())
             .border_b_color(p.border_subtle)
-            .child(banner(s, false))
             .child(s.text(stats, 11.5, p.text_secondary, true))
             .child(actions)
             .child(filter_row)
@@ -2433,7 +2932,7 @@ pub fn diagnostics(s: Style) -> AnyElement {
                 s.row(6.)
                     .child(s.image(I::MagnifyingGlassDuotone, 14., p.text_muted))
                     .child(s.field(
-                        "筛选域名 / 规则 / 出口…",
+                        "筛选域名 / 进程 / 规则 / 出口…",
                         query,
                         Message::DiagQueryChanged,
                         None,
@@ -2451,188 +2950,404 @@ pub fn diagnostics(s: Style) -> AnyElement {
             )
     });
 
-    #[cfg(not(target_os = "android"))]
-    let row_height = px(s.p(48.).0.round());
-    #[cfg(target_os = "android")]
-    let row_height = s.p(52.);
-
-    let list = virtual_list(
-        move || rows.with(|(_, idx)| idx.len()),
-        move |at| {
-            let item = computed(move || {
-                rows.with(|(all, idx)| idx.get(at.index()).map(|&i| all[i].clone()))
-            });
+    let rules_drawer = dynamic(move || {
+        let (open, rules, kind, action, has_ai) = rules_state.get();
+        if !open {
+            return None;
+        }
+        let kinds: &[UserRuleKind] = if cfg!(target_os = "android") {
+            &[
+                UserRuleKind::DomainSuffix,
+                UserRuleKind::Domain,
+                UserRuleKind::IpCidr,
+            ]
+        } else {
+            &[
+                UserRuleKind::DomainSuffix,
+                UserRuleKind::Domain,
+                UserRuleKind::ProcessName,
+                UserRuleKind::IpCidr,
+            ]
+        };
+        let mut kind_row = s.row(4.).flex_wrap();
+        for &k in kinds {
+            kind_row = kind_row.child(chip(
+                s,
+                k.label_zh(),
+                None,
+                Message::UserRuleKindChanged(k),
+                kind == k,
+                true,
+            ));
+        }
+        let mut action_row = s.row(4.).flex_wrap();
+        for a in [
+            UserRuleAction::Direct,
+            UserRuleAction::Proxy,
+            UserRuleAction::Ai,
+            UserRuleAction::Reject,
+        ] {
+            if a == UserRuleAction::Ai && !has_ai {
+                continue;
+            }
+            action_row = action_row.child(chip(
+                s,
+                a.label_zh(),
+                None,
+                Message::UserRuleActionChanged(a),
+                action == a,
+                true,
+            ));
+        }
+        let placeholder = match kind {
+            UserRuleKind::DomainSuffix => "例如 example.com（匹配该域名及子域名）",
+            UserRuleKind::Domain => "例如 api.example.com（仅匹配精确域名）",
+            UserRuleKind::ProcessName => "例如 curl / WeChat / Code（区分大小写）",
+            UserRuleKind::IpCidr => "例如 10.0.0.0/8 或 1.2.3.4",
+        };
+        let mut card = s
+            .card()
+            .px(s.p(10.))
+            .py(s.p(8.))
+            .gap(s.p(6.))
+            .child(s.text(
+                "自定义规则优先于全局规则 · 修改热生效，且不影响内置规则升级",
+                11.,
+                p.text_muted,
+                false,
+            ))
+            .child(kind_row)
+            .child(action_row)
+            .child(
+                s.row(6.)
+                    .child(s.field(
+                        placeholder,
+                        rule_draft,
+                        Message::UserRuleDraftChanged,
+                        Some(Message::SubmitUserRule),
+                    ))
+                    .child(s.action(
+                        "添加",
+                        None,
+                        Message::SubmitUserRule,
+                        28.,
+                        12.,
+                        true,
+                        true,
+                    )),
+            );
+        if rules.is_empty() {
+            card = card.child(s.text(
+                "暂无自定义规则 · 点击下方任意连接行也可一键添加",
+                11.,
+                p.text_muted,
+                false,
+            ));
+        } else {
+            let mut list_col = view().gap(s.p(4.));
+            for (idx, r) in rules.iter().enumerate() {
+                let (fg, bg) = match r.action {
+                    UserRuleAction::Direct => (p.success, p.success_soft),
+                    UserRuleAction::Proxy => (p.accent, p.accent_soft),
+                    UserRuleAction::Ai => (p.geo_active_text, p.geo_active_bg),
+                    UserRuleAction::Reject => (p.danger, p.danger_soft),
+                };
+                list_col = list_col.child(
+                    s.row(5.)
+                        .px(s.p(6.))
+                        .py(s.p(3.))
+                        .rounded(s.p(5.))
+                        .bg(p.window_bg)
+                        .child(
+                            view()
+                                .px(s.p(5.))
+                                .py(s.p(1.))
+                                .rounded(s.p(4.))
+                                .bg(bg)
+                                .child(s.text(r.action.label_zh(), 10., fg, true)),
+                        )
+                        .child(s.text(r.kind.label_zh(), 10.5, p.text_muted, false))
+                        .child(
+                            s.text(truncate_visual(&r.value, 28), 11.5, p.text_primary, true)
+                                .flex_1()
+                                .number_of_lines(1),
+                        )
+                        .child(
+                            button()
+                                .w(s.p(20.))
+                                .h(s.p(20.))
+                                .rounded(s.p(4.))
+                                .items_center()
+                                .justify_center()
+                                .hover(move |v| v.bg(p.surface_hover))
+                                .accessibility_label(format!("删除规则 {}", r.value))
+                                .on_press(Ui::get().action(Message::RemoveUserRule(idx)))
+                                .child(s.image(I::XRegular, 11., p.text_muted)),
+                        ),
+                );
+            }
+            card = card.child(scroll().max_h(s.p(140.)).child(list_col));
+        }
+        Some(
             view()
-                .h(row_height)
                 .px(s.p(14.))
-                .justify_center()
-                .gap(s.p(3.))
+                .py(s.p(6.))
                 .border_b(s.hairline())
                 .border_b_color(p.border_subtle)
+                .child(card),
+        )
+    });
+
+    let list = dynamic(move || {
+        let (all, indices) = rows.get();
+        let (_, loading, err, _, connected, _) = state.get();
+        let (_, _, _, _, has_ai) = rules_state.get();
+        let sel = selected_id.get();
+        if indices.is_empty() {
+            let msg = if !connected && !cfg!(target_os = "android") {
+                "断网或重启后仍可导出近期日志。压缩包保存在下载文件夹，不会自动上传。".to_string()
+            } else if let Some(err) = err {
+                err
+            } else if loading {
+                "正在读取活动连接…".to_string()
+            } else if !connected {
+                "连接后可在此查看实时分流，并点击任意连接一键调整规则".to_string()
+            } else {
+                "暂无匹配的活动连接（浏览网页后将自动刷新）".to_string()
+            };
+            return view()
+                .flex_1()
+                .child(s.text(msg, 12., p.text_muted, false).p(s.p(16.)))
+                .into_element();
+        }
+        let shown = indices.len().min(80);
+        let mut col = view().w_full();
+        for &idx in indices.iter().take(shown) {
+            let c = &all[idx];
+            let expanded = sel.as_deref() == Some(c.id.as_str());
+            let (out_fg, out_bg) = if c.is_reject {
+                (p.danger, p.danger_soft)
+            } else if c.is_direct {
+                (p.success, p.success_soft)
+            } else {
+                (p.accent, p.accent_soft)
+            };
+            let status_txt = if c.is_active {
+                format!("↓{} ↑{}", format_bytes(c.download), format_bytes(c.upload))
+            } else if c.is_reject {
+                "已拦截".to_string()
+            } else {
+                "已结束".to_string()
+            };
+            let row_btn = button()
+                .w_full()
+                .px(s.p(14.))
+                .py(s.p(7.))
+                .gap(s.p(3.))
+                .items_stretch()
+                .bg(if expanded { p.row_selected_bg } else { p.window_bg })
+                .hover(move |v| v.bg(p.surface_hover))
+                .accessibility_label(format!("{} {}", c.target, c.outbound))
+                .on_press(Ui::get().action(Message::SelectDiagRow(Some(c.id.clone()))))
                 .child(
                     s.row(5.)
                         .child(
-                            s.dyn_text(
-                                move || {
-                                    item.with(|c| {
-                                        c.as_ref()
-                                            .map(|c| SharedString::from(truncate_visual(&c.target, 38)))
-                                            .unwrap_or_default()
-                                    })
-                                },
-                                12.,
-                                p.text_primary,
-                                true,
-                            )
-                            .flex_1()
-                            .number_of_lines(1),
+                            s.text(truncate_visual(&c.target, 34), 12., p.text_primary, true)
+                                .flex_1()
+                                .number_of_lines(1),
                         )
+                        .child((!c.process.is_empty()).then(|| {
+                            view()
+                                .px(s.p(5.))
+                                .py(s.p(1.))
+                                .rounded(s.p(4.))
+                                .bg(p.pill_bg)
+                                .child(s.text(
+                                    truncate_visual(&c.process, 12),
+                                    10.,
+                                    p.text_secondary,
+                                    false,
+                                ))
+                        }))
                         .child(
                             view()
                                 .px(s.p(5.))
                                 .py(s.p(1.))
                                 .rounded(s.p(4.))
                                 .bg(p.pill_bg)
-                                .child(s.dyn_text(
-                                    move || {
-                                        item.with(|c| {
-                                            c.as_ref()
-                                                .map(|c| SharedString::from(c.network.clone()))
-                                                .unwrap_or_default()
-                                        })
-                                    },
-                                    10.,
-                                    p.text_muted,
-                                    false,
-                                )),
+                                .child(s.text(&c.network, 10., p.text_muted, false)),
                         )
                         .child(
                             view()
                                 .px(s.p(5.))
                                 .py(s.p(1.))
                                 .rounded(s.p(4.))
-                                .bg(move || {
-                                    item.with(|c| match c.as_ref() {
-                                        Some(c) if c.is_reject => p.danger_soft,
-                                        Some(c) if c.is_direct => p.success_soft,
-                                        _ => p.accent_soft,
-                                    })
-                                })
-                                .child(
-                                    s.dyn_text(
-                                        move || {
-                                            item.with(|c| {
-                                                c.as_ref()
-                                                    .map(|c| {
-                                                        SharedString::from(truncate_visual(
-                                                            &c.outbound,
-                                                            12,
-                                                        ))
-                                                    })
-                                                    .unwrap_or_default()
-                                            })
-                                        },
-                                        10.,
-                                        p.accent,
-                                        true,
-                                    )
-                                    .text_color(move || {
-                                        item.with(|c| match c.as_ref() {
-                                            Some(c) if c.is_reject => p.danger,
-                                            Some(c) if c.is_direct => p.success,
-                                            _ => p.accent,
-                                        })
-                                    }),
-                                ),
+                                .bg(out_bg)
+                                .child(s.text(
+                                    truncate_visual(&c.outbound, 12),
+                                    10.,
+                                    out_fg,
+                                    true,
+                                )),
                         ),
                 )
                 .child(
                     s.row(6.)
                         .child(
-                            s.dyn_text(
-                                move || {
-                                    item.with(|c| {
-                                        c.as_ref()
-                                            .map(|c| SharedString::from(truncate_visual(&c.rule, 34)))
-                                            .unwrap_or_default()
-                                    })
-                                },
-                                11.,
-                                p.text_muted,
-                                false,
-                            )
-                            .flex_1()
-                            .number_of_lines(1),
+                            s.text(truncate_visual(&c.rule, 34), 11., p.text_muted, false)
+                                .flex_1()
+                                .number_of_lines(1),
                         )
-                        .child(
-                            s.dyn_text(
-                                move || {
-                                    item.with(|c| match c.as_ref() {
-                                        Some(c) if c.is_active => SharedString::from(format!(
-                                            "↓{} ↑{}",
-                                            format_bytes(c.download),
-                                            format_bytes(c.upload)
-                                        )),
-                                        Some(c) if c.is_reject => SharedString::from("已拦截"),
-                                        Some(_) => SharedString::from("已结束"),
-                                        None => SharedString::default(),
-                                    })
+                        .child(s.text(
+                            status_txt,
+                            11.,
+                            if !c.is_active && c.is_reject {
+                                p.danger
+                            } else {
+                                p.text_muted
+                            },
+                            !c.is_active && c.is_reject,
+                        )),
+                );
+            let mut item_wrap = view()
+                .border_b(s.hairline())
+                .border_b_color(p.border_subtle)
+                .child(row_btn);
+            if expanded {
+                let host = extract_target_host(&c.target);
+                let is_ip = host.parse::<std::net::IpAddr>().is_ok();
+                let rule_kind = if is_ip {
+                    UserRuleKind::IpCidr
+                } else {
+                    UserRuleKind::DomainSuffix
+                };
+                let mut bar = s
+                    .row(4.)
+                    .flex_wrap()
+                    .px(s.p(14.))
+                    .pb(s.p(8.))
+                    .pt(s.p(2.))
+                    .bg(p.row_selected_bg);
+                if !host.is_empty() {
+                    bar = bar
+                        .child(chip(
+                            s,
+                            "设为直连",
+                            None,
+                            Message::QuickRouteRule {
+                                kind: rule_kind,
+                                value: host.clone(),
+                                action: UserRuleAction::Direct,
+                            },
+                            false,
+                            true,
+                        ))
+                        .child(chip(
+                            s,
+                            "设为代理",
+                            None,
+                            Message::QuickRouteRule {
+                                kind: rule_kind,
+                                value: host.clone(),
+                                action: UserRuleAction::Proxy,
+                            },
+                            false,
+                            true,
+                        ))
+                        .child(has_ai.then(|| {
+                            chip(
+                                s,
+                                "走 AI 专线",
+                                None,
+                                Message::QuickRouteRule {
+                                    kind: rule_kind,
+                                    value: host.clone(),
+                                    action: UserRuleAction::Ai,
                                 },
-                                11.,
-                                p.text_muted,
                                 false,
+                                true,
                             )
-                            .text_color(move || {
-                                item.with(|c| {
-                                    if c.as_ref().is_some_and(|c| !c.is_active && c.is_reject) {
-                                        p.danger
-                                    } else {
-                                        p.text_muted
-                                    }
-                                })
-                            })
-                            .style_when(
-                                move || {
-                                    item.with(|c| {
-                                        c.as_ref().is_some_and(|c| !c.is_active && c.is_reject)
-                                    })
-                                },
-                                |st| st.font_weight(FontWeight::BOLD),
-                            ),
-                        ),
+                        }))
+                        .child(chip(
+                            s,
+                            "拦截",
+                            None,
+                            Message::QuickRouteRule {
+                                kind: rule_kind,
+                                value: host.clone(),
+                                action: UserRuleAction::Reject,
+                            },
+                            false,
+                            true,
+                        ));
+                }
+                if !c.process.is_empty() && !cfg!(target_os = "android") {
+                    bar = bar.child(chip(
+                        s,
+                        &format!("绕过 {}", truncate_visual(&c.process, 10)),
+                        None,
+                        Message::QuickRouteRule {
+                            kind: UserRuleKind::ProcessName,
+                            value: c.process.clone(),
+                            action: UserRuleAction::Direct,
+                        },
+                        false,
+                        true,
+                    ));
+                }
+                if c.is_active {
+                    bar = bar.child(chip(
+                        s,
+                        "断开",
+                        Some(I::TrashDuotone),
+                        Message::CloseDiagConnection(c.id.clone()),
+                        false,
+                        true,
+                    ));
+                }
+                bar = bar.child(chip(
+                    s,
+                    "复制目标",
+                    None,
+                    Message::CopyDiagHost(if host.is_empty() {
+                        c.target.clone()
+                    } else {
+                        host
+                    }),
+                    false,
+                    true,
+                ));
+                item_wrap = item_wrap.child(bar);
+            }
+            col = col.child(item_wrap);
+        }
+        if indices.len() > shown {
+            col = col.child(
+                s.text(
+                    format!("已展示前 {shown} / {} 条，可使用上方搜索精确筛选", indices.len()),
+                    11.,
+                    p.text_muted,
+                    false,
                 )
-        },
-    )
-    .keys(move || {
-        rows.with(|(all, idx)| {
-            idx.iter()
-                .map(|&i| hash_key(&all[i].id))
-                .collect::<Vec<_>>()
-        })
-    })
-    .estimated_item_size(row_height)
-    .empty(dynamic(move || {
-        let (_, loading, err, _, connected) = state.get();
-        let msg = if !connected && !cfg!(target_os = "android") {
-            "断网或重启后仍可导出近期日志。压缩包保存在下载文件夹，不会自动上传。".to_string()
-        } else if let Some(err) = err {
-            err
-        } else if loading {
-            "正在读取活动连接…".to_string()
-        } else if !connected {
-            "连接 VPN 后可在此查看每条流量的规则命中情况".to_string()
-        } else {
-            "暂无匹配的活动连接（浏览网页后将自动刷新）".to_string()
-        };
-        s.text(msg, 12., p.text_muted, false).p(s.p(16.))
-    }))
-    .flex_1();
+                .px(s.p(14.))
+                .py(s.p(10.)),
+            );
+        }
+        scroll().flex_1().child(col).into_element()
+    });
 
+    let pane_header = if cfg!(target_os = "android") {
+        sub_header(s, "连接与分流", "返回设置", ActivePane::Settings)
+    } else {
+        header(s, "连接与分流")
+    };
     view()
         .flex_1()
         .min_h(px(0.))
-        .child(sub_header(s, "连接与排障诊断", "返回设置", ActivePane::Settings))
+        .child(pane_header)
+        .child(banner(s, false))
         .child(toolbar)
+        .child(rules_drawer)
         .child(list)
         .into_element()
 }
@@ -2738,7 +3453,6 @@ pub fn app_proxy(s: Style) -> AnyElement {
         .pt(s.p(8.))
         .pb(s.p(6.))
         .gap(s.p(6.))
-        .child(banner(s, false))
         .child(mode_card)
         .child(reconnect_bar);
 
@@ -2939,6 +3653,7 @@ pub fn app_proxy(s: Style) -> AnyElement {
         .flex_1()
         .min_h(px(0.))
         .child(sub_header(s, "分应用代理", "返回设置", ActivePane::Settings))
+        .child(banner(s, false))
         .child(top)
         .child(selector)
         .into_element()

@@ -172,9 +172,214 @@ pub fn normalize_profile_name(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserRuleKind {
+    DomainSuffix,
+    Domain,
+    ProcessName,
+    IpCidr,
+}
+
+impl UserRuleKind {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::DomainSuffix => "域名后缀",
+            Self::Domain => "精确域名",
+            Self::ProcessName => "进程名",
+            Self::IpCidr => "IP 网段",
+        }
+    }
+
+    pub fn mihomo_prefix(self) -> &'static str {
+        match self {
+            Self::DomainSuffix => "DOMAIN-SUFFIX",
+            Self::Domain => "DOMAIN",
+            Self::ProcessName => "PROCESS-NAME",
+            Self::IpCidr => "IP-CIDR",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserRuleAction {
+    Direct,
+    Proxy,
+    Ai,
+    Reject,
+}
+
+impl UserRuleAction {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Direct => "直连",
+            Self::Proxy => "代理",
+            Self::Ai => "AI 专线",
+            Self::Reject => "拦截",
+        }
+    }
+
+    pub fn mihomo_target(self) -> &'static str {
+        match self {
+            Self::Direct => "DIRECT",
+            Self::Proxy => "PROXY",
+            Self::Ai => "AI",
+            Self::Reject => "REJECT",
+        }
+    }
+}
+
+/// User-defined routing override layered ABOVE Orbsi's managed `global-rules.yaml`,
+/// so one-click custom rules never opt the user out of automatic built-in rule upgrades.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserRule {
+    pub kind: UserRuleKind,
+    pub value: String,
+    pub action: UserRuleAction,
+}
+
+impl UserRule {
+    pub fn new(kind: UserRuleKind, raw_value: &str, action: UserRuleAction) -> Result<Self, String> {
+        let trimmed = raw_value.trim();
+        if trimmed.is_empty() || trimmed.len() > 253 {
+            return Err("规则匹配值不能为空且不超过 253 个字符".to_string());
+        }
+        if trimmed.chars().any(|c| c.is_control() || matches!(c, ',' | '\n' | '\r')) {
+            return Err("规则匹配值不能包含逗号或换行符".to_string());
+        }
+        let normalized = match kind {
+            UserRuleKind::DomainSuffix | UserRuleKind::Domain => {
+                let cleaned = trimmed
+                    .trim_start_matches("http://")
+                    .trim_start_matches("https://")
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .trim_start_matches("*.")
+                    .trim_start_matches("+.")
+                    .trim_matches('.')
+                    .to_ascii_lowercase();
+                // Strip optional :port suffix if pasted from connection target
+                let host = cleaned
+                    .rsplit_once(':')
+                    .filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit()))
+                    .map(|(h, _)| h)
+                    .unwrap_or(&cleaned);
+                if host.is_empty()
+                    || host.contains(' ')
+                    || host.parse::<std::net::IpAddr>().is_ok()
+                {
+                    return Err("请输入有效域名（例如 example.com）".to_string());
+                }
+                host.to_string()
+            }
+            UserRuleKind::ProcessName => trimmed.to_string(),
+            UserRuleKind::IpCidr => {
+                if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+                    match ip {
+                        std::net::IpAddr::V4(_) => format!("{ip}/32"),
+                        std::net::IpAddr::V6(_) => format!("{ip}/128"),
+                    }
+                } else {
+                    let Some((addr, mask)) = trimmed.split_once('/') else {
+                        return Err("请输入有效 IP 或 CIDR（例如 10.0.0.0/8）".to_string());
+                    };
+                    let ip: std::net::IpAddr = addr
+                        .parse()
+                        .map_err(|_| "IP 地址格式无效".to_string())?;
+                    let bits: u8 = mask
+                        .parse()
+                        .map_err(|_| "CIDR 掩码位数无效".to_string())?;
+                    let max_bits = if ip.is_ipv4() { 32 } else { 128 };
+                    if bits > max_bits {
+                        return Err("CIDR 掩码超出范围".to_string());
+                    }
+                    format!("{ip}/{bits}")
+                }
+            }
+        };
+        Ok(Self {
+            kind,
+            value: normalized,
+            action,
+        })
+    }
+
+    pub fn to_mihomo_rule(&self) -> String {
+        match self.kind {
+            UserRuleKind::IpCidr => {
+                let prefix = if self.value.contains(':') {
+                    "IP-CIDR6"
+                } else {
+                    "IP-CIDR"
+                };
+                format!("{prefix},{},{},no-resolve", self.value, self.action.mihomo_target())
+            }
+            _ => format!(
+                "{},{},{}",
+                self.kind.mihomo_prefix(),
+                self.value,
+                self.action.mihomo_target()
+            ),
+        }
+    }
+}
+
+/// Extracts a clean hostname or IP from a connection target like `api.example.com:443` or `[::1]:443`.
+pub fn extract_target_host(target: &str) -> String {
+    let trimmed = target.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((ip, _)) = rest.split_once(']') {
+            return ip.to_string();
+        }
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        return host.trim_end_matches('.').to_string();
+    }
+    trimmed.trim_end_matches('.').to_string()
+}
+
+/// Unwraps `clash://install-config?url=...&name=...`, `orbsi://install-config?url=...`,
+/// or `clash-verge://...` deep links into `(subscription_url, optional_name)`.
+pub fn parse_deep_link_subscription_url(raw: &str) -> Option<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let is_deep_link = lower.starts_with("clash://")
+        || lower.starts_with("orbsi://")
+        || lower.starts_with("clash-verge://")
+        || lower.starts_with("mihomo://");
+    if !is_deep_link {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    let mut sub_url: Option<String> = None;
+    let mut name: Option<String> = None;
+    for (k, v) in parsed.query_pairs() {
+        let key = k.to_ascii_lowercase();
+        if key == "url" && !v.trim().is_empty() {
+            sub_url = Some(v.trim().to_string());
+        } else if (key == "name" || key == "title") && !v.trim().is_empty() {
+            name = Some(v.trim().to_string());
+        }
+    }
+    let url = sub_url?;
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some((url, name))
+    } else {
+        None
+    }
+}
+
 /// Validates and trims a remote subscription URL (`http://` or `https://`).
 pub fn normalize_subscription_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
+    if let Some((unwrapped, _)) = parse_deep_link_subscription_url(trimmed) {
+        return normalize_subscription_url(&unwrapped);
+    }
     if trimmed.is_empty() {
         return Err("订阅链接不能为空".to_string());
     }
@@ -255,6 +460,22 @@ pub struct AppSettings {
     /// Android package names selected for BypassSelected / OnlySelected split tunneling.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub android_app_proxy_packages: Vec<String>,
+    /// Event-driven smart failover: automatically switches to a fast healthy candidate node
+    /// without dropping TUN when the active daily node dies or times out.
+    #[serde(default = "default_true")]
+    pub auto_failover: bool,
+    /// Built-in ad-blocking toggle (`RULE-SET,ads,REJECT`) without needing to hand-edit YAML.
+    #[serde(default = "default_true")]
+    pub block_ads: bool,
+    /// Optional local mixed HTTP+SOCKS5 proxy port alongside pure TUN (default `None` = disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_proxy_port: Option<u16>,
+    /// Whether `local_proxy_port` accepts connections from other LAN devices (default `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_lan: bool,
+    /// User-defined routing overrides prepended ahead of managed rules (never blocks rule upgrades).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_rules: Vec<UserRule>,
 }
 
 fn default_true() -> bool {
@@ -288,6 +509,11 @@ impl Default for AppSettings {
             favorite_nodes: Vec::new(),
             android_app_proxy_mode: AppProxyMode::All,
             android_app_proxy_packages: Vec::new(),
+            auto_failover: true,
+            block_ads: true,
+            local_proxy_port: None,
+            allow_lan: false,
+            user_rules: Vec::new(),
         }
     }
 }
@@ -306,6 +532,19 @@ impl AppSettings {
             self.favorite_nodes.push(name.to_string());
             true
         }
+    }
+
+    /// Inserts or updates a user routing rule (matching on kind + case-insensitive value),
+    /// placing the newest rule at the top so it always takes highest precedence.
+    pub fn upsert_user_rule(&mut self, rule: UserRule) {
+        self.user_rules.retain(|existing| {
+            !(existing.kind == rule.kind && existing.value.eq_ignore_ascii_case(&rule.value))
+        });
+        self.user_rules.insert(0, rule);
+    }
+
+    pub fn remove_user_rule(&mut self, idx: usize) -> Option<UserRule> {
+        (idx < self.user_rules.len()).then(|| self.user_rules.remove(idx))
     }
 }
 
@@ -622,15 +861,18 @@ pub fn new_profile_id() -> String {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
-    }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败: {e}"))?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp, path).map_err(|e| format!("替换目标文件失败: {e}"))?;
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "目标路径缺少父目录".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("创建临时文件失败: {e}"))?;
+    tmp.write_all(bytes)
+        .map_err(|e| format!("写入临时文件失败: {e}"))?;
+    let _ = tmp.as_file().sync_data();
+    tmp.persist(path)
+        .map_err(|e| format!("替换目标文件失败: {}", e.error))?;
     Ok(())
 }
 
@@ -756,5 +998,65 @@ mod tests {
         assert_eq!(meta.subscription_due(), Some(1000 + 6 * 3600));
         meta.auto_update_hours = Some(0);
         assert_eq!(meta.subscription_due(), None);
+    }
+
+    #[test]
+    fn user_rules_deep_links_and_v030_settings_compat() {
+        // Legacy settings.json gets safe 10x UX defaults
+        let legacy: AppSettings = serde_json::from_str(r#"{"mode":"rule"}"#).unwrap();
+        assert!(legacy.auto_failover);
+        assert!(legacy.block_ads);
+        assert_eq!(legacy.local_proxy_port, None);
+        assert!(!legacy.allow_lan);
+        assert!(legacy.user_rules.is_empty());
+
+        // UserRule validation & normalization
+        let dom = UserRule::new(
+            UserRuleKind::DomainSuffix,
+            "https://*.Example.COM:443/path",
+            UserRuleAction::Direct,
+        )
+        .unwrap();
+        assert_eq!(dom.value, "example.com");
+        assert_eq!(dom.to_mihomo_rule(), "DOMAIN-SUFFIX,example.com,DIRECT");
+        assert!(UserRule::new(UserRuleKind::DomainSuffix, "1.2.3.4", UserRuleAction::Direct).is_err());
+        assert!(UserRule::new(UserRuleKind::Domain, "bad,comma.com", UserRuleAction::Direct).is_err());
+
+        let ip4 = UserRule::new(UserRuleKind::IpCidr, "10.20.30.40", UserRuleAction::Direct).unwrap();
+        assert_eq!(ip4.to_mihomo_rule(), "IP-CIDR,10.20.30.40/32,DIRECT,no-resolve");
+        let ip6 = UserRule::new(UserRuleKind::IpCidr, "2001:db8::1", UserRuleAction::Reject).unwrap();
+        assert_eq!(ip6.to_mihomo_rule(), "IP-CIDR6,2001:db8::1/128,REJECT,no-resolve");
+        assert!(UserRule::new(UserRuleKind::IpCidr, "10.0.0.1/99", UserRuleAction::Direct).is_err());
+
+        let proc_rule = UserRule::new(UserRuleKind::ProcessName, "curl", UserRuleAction::Proxy).unwrap();
+        assert_eq!(proc_rule.to_mihomo_rule(), "PROCESS-NAME,curl,PROXY");
+
+        // Upsert deduplicates and puts newest override first
+        let mut s = AppSettings::default();
+        s.upsert_user_rule(dom.clone());
+        s.upsert_user_rule(proc_rule.clone());
+        let dom_proxy = UserRule::new(UserRuleKind::DomainSuffix, "example.com", UserRuleAction::Proxy).unwrap();
+        s.upsert_user_rule(dom_proxy.clone());
+        assert_eq!(s.user_rules.len(), 2);
+        assert_eq!(s.user_rules[0], dom_proxy);
+        assert_eq!(s.remove_user_rule(0), Some(dom_proxy));
+        assert_eq!(s.user_rules.len(), 1);
+
+        // Deep-link subscription unwrapping
+        let dl = parse_deep_link_subscription_url(
+            "clash://install-config?url=https%3A%2F%2Fsub.example.com%2Fapi%3Ft%3D1&name=My%20Sub",
+        )
+        .unwrap();
+        assert_eq!(dl.0, "https://sub.example.com/api?t=1");
+        assert_eq!(dl.1.as_deref(), Some("My Sub"));
+        assert_eq!(
+            normalize_subscription_url("orbsi://import?url=https%3A%2F%2Fsub.example.com%2Fsub").unwrap(),
+            "https://sub.example.com/sub"
+        );
+        assert!(parse_deep_link_subscription_url("clash://install-config?url=file:///etc/passwd").is_none());
+
+        // Host extraction helper
+        assert_eq!(extract_target_host("api.anthropic.com:443"), "api.anthropic.com");
+        assert_eq!(extract_target_host("[2001:db8::1]:443"), "2001:db8::1");
     }
 }

@@ -17,55 +17,19 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 struct Chrome {
-    menu: Signal<bool>,
-    pinned: Signal<bool>,
-    hovering: Signal<bool>,
-    menu_timer: Signal<u64>,
+    #[cfg(not(target_os = "macos"))]
     tools: Signal<bool>,
+    #[cfg(not(target_os = "macos"))]
     tools_timer: Signal<u64>,
-    menu_reveal: Signal<f32>,
+    #[cfg(not(target_os = "macos"))]
     tools_reveal: Signal<f32>,
 }
 impl Chrome {
-    fn navigate(self, page: ActivePane) -> impl Fn() {
-        let navigate = Ui::get().action(Message::Navigate(page));
-        move || {
-            navigate();
-            self.close();
-        }
-    }
     fn close(self) {
-        batch(|| {
-            self.menu.set(false);
-            self.pinned.set(false);
-            self.tools.set(false);
-        });
+        #[cfg(not(target_os = "macos"))]
+        self.tools.set(false);
     }
-    fn menu_hover(self, entered: bool, open: bool) {
-        self.hovering.set(entered);
-        self.menu_timer.update(|t| *t += 1);
-        if entered && open {
-            self.menu.set(true);
-        }
-        if !entered {
-            let token = self.menu_timer.get_untracked();
-            set_timeout(Duration::from_millis(150), move || {
-                if self.menu_timer.get_untracked() == token
-                    && !self.pinned.get_untracked()
-                    && !self.hovering.get_untracked()
-                {
-                    self.menu.set(false);
-                }
-            });
-        }
-    }
-    fn toggle_menu(self) {
-        let next = !self.pinned.get_untracked();
-        batch(|| {
-            self.pinned.set(next);
-            self.menu.set(next);
-        });
-    }
+    #[cfg(not(target_os = "macos"))]
     fn tools_hover(self, entered: bool) {
         self.tools_timer.update(|t| *t += 1);
         if entered {
@@ -82,6 +46,7 @@ impl Chrome {
 }
 // Clip an already laid-out control. Only its visible edge moves, including
 // when the pointer reverses direction partway through the reveal.
+#[cfg(not(target_os = "macos"))]
 fn reveal(open: Signal<bool>, open_secs: f32, close_secs: f32) -> Signal<f32> {
     let fraction = signal(0f32);
     effect(move || {
@@ -121,8 +86,8 @@ fn reveal(open: Signal<bool>, open_secs: f32, close_secs: f32) -> Signal<f32> {
 const PANES: [ActivePane; 4] = [
     ActivePane::Nodes,
     ActivePane::Import,
+    ActivePane::Diagnostics,
     ActivePane::Settings,
-    ActivePane::About,
 ];
 fn pane_icon(p: ActivePane, selected: bool) -> I {
     match (p, selected) {
@@ -161,16 +126,14 @@ fn block_controls(v: View, blocked: impl Fn() -> bool + Copy + 'static) -> View 
 
 pub fn main_screen() -> AnyElement {
     let ui = Ui::get();
-    let menu = signal(false);
+    #[cfg(not(target_os = "macos"))]
     let tools = signal(false);
     let c = Chrome {
-        menu,
-        menu_reveal: reveal(menu, 0.18, 0.14),
+        #[cfg(not(target_os = "macos"))]
         tools_reveal: reveal(tools, 0.19, 0.16),
-        pinned: signal(false),
-        hovering: signal(false),
-        menu_timer: signal(0),
+        #[cfg(not(target_os = "macos"))]
         tools,
+        #[cfg(not(target_os = "macos"))]
         tools_timer: signal(0),
     };
     let appearance = ui.observe(|a| (a.settings.theme, a.display_plan.app_scale_factor));
@@ -181,6 +144,7 @@ pub fn main_screen() -> AnyElement {
             a.tutorial_step,
         )
     });
+    let drag_hover = ui.observe(|a| a.file_drag_hover);
     let import_entry = element_ref();
     let globe = element_ref();
     let guided_entry = computed(move || modal.get() == (false, false, Some(0)));
@@ -192,10 +156,11 @@ pub fn main_screen() -> AnyElement {
     });
     let request = ui.observe(|a| a.view_menu_request);
     let seen = std::cell::Cell::new(request.get_untracked());
+    let req_ui = ui.clone();
     effect(move || {
         let n = request.get();
         if n != seen.replace(n) {
-            c.toggle_menu();
+            req_ui.send(Message::OpenPane(ActivePane::Import));
         }
     });
     effect(move || {
@@ -220,10 +185,22 @@ pub fn main_screen() -> AnyElement {
         let footer = block_controls(footer(s, c, pane, import_entry, guided_entry), move || {
             modal.get() != (false, false, None) && !guided_entry.get()
         });
+        let drag_ui_enter = Ui::get();
+        let drag_ui_leave = Ui::get();
+        let drag_ui_drop = Ui::get();
         view()
             .relative()
             .flex_1()
             .bg(s.pal.window_bg)
+            .on_file_drag_enter(move |_: &nsh_core::element::FileDragEvent| {
+                drag_ui_enter.send(Message::FileDragHover(true));
+            })
+            .on_file_drag_leave(move |_: &()| {
+                drag_ui_leave.send(Message::FileDragHover(false));
+            })
+            .on_file_drop(move |e: &nsh_core::element::FileDropEvent| {
+                drag_ui_drop.send(Message::FileDropped(e.uris.clone()));
+            })
             .child(bg)
             .child(footer)
             .child((!cfg!(target_os = "macos")).then(|| {
@@ -233,8 +210,26 @@ pub fn main_screen() -> AnyElement {
                     .pointer_events(nsh_core::PointerEvents::None)
             }))
             .child(when(
-                move || c.menu_reveal.get() > 0.,
-                move || view_menu(s, c, pane),
+                move || drag_hover.get(),
+                move || {
+                    layer()
+                        .bg(s.pal.accent.opacity(0.14))
+                        .border(s.p(2.))
+                        .border_color(s.pal.accent)
+                        .items_center()
+                        .justify_center()
+                        .pointer_events(nsh_core::PointerEvents::None)
+                        .child(
+                            view()
+                                .px(s.p(16.))
+                                .py(s.p(10.))
+                                .rounded(s.p(10.))
+                                .bg(s.pal.window_bg)
+                                .border(s.hairline())
+                                .border_color(s.pal.accent)
+                                .child(s.text("松开以导入 .yaml / .yml 订阅配置", 13., s.pal.accent, true)),
+                        )
+                },
             ))
             .child(dynamic(move || {
                 let (first, preview, step) = modal.get();
@@ -256,6 +251,12 @@ pub fn main_screen() -> AnyElement {
                         ("F6", Message::CycleUiScale),
                         ("F7", Message::ToggleMini),
                         ("F9", Message::OpenPane(ActivePane::About)),
+                        ("mod+1", Message::Navigate(ActivePane::Nodes)),
+                        ("mod+2", Message::Navigate(ActivePane::Import)),
+                        ("mod+3", Message::Navigate(ActivePane::Diagnostics)),
+                        ("mod+4", Message::Navigate(ActivePane::Settings)),
+                        ("mod+r", Message::StartDelayTest),
+                        ("mod+b", Message::SelectFastestNode),
                         ("up", Message::StepNode(-1)),
                         ("down", Message::StepNode(1)),
                     ] {
@@ -263,12 +264,21 @@ pub fn main_screen() -> AnyElement {
                     }
                     #[cfg(not(target_os = "macos"))]
                     on_key("F8", move |_| c.tools.update(|v| *v = !*v));
-                    let ui = Ui::get();
+                    let esc_ui = Ui::get();
                     on_key("escape", move |_| {
-                        if c.menu.get_untracked() || c.tools.get_untracked() {
-                            c.close()
+                        #[cfg(not(target_os = "macos"))]
+                        if c.tools.get_untracked() {
+                            c.close();
+                            return;
+                        }
+                        let cur = pane.get_untracked();
+                        if cur == ActivePane::Nodes {
+                            esc_ui.send(Message::ClearNodeSearch);
+                        } else if cur == ActivePane::Import {
+                            esc_ui.send(Message::CancelEditProfile);
+                            esc_ui.send(Message::CancelDeleteProfile);
                         } else {
-                            ui.send(Message::Navigate(ActivePane::Nodes))
+                            esc_ui.send(Message::Navigate(ActivePane::Nodes));
                         }
                     });
                     None
@@ -280,9 +290,12 @@ pub fn main_screen() -> AnyElement {
 fn settings_button(s: Style, c: Chrome, pane: Memo<ActivePane>) -> AnyElement {
     let ui = Ui::get();
     let p = s.pal;
-    let pending = ui.observe(|a| a.has_unskipped_update());
     let active = computed(move || {
-        matches!(pane.get(), ActivePane::Settings | ActivePane::Diagnostics) || c.tools.get()
+        #[cfg(not(target_os = "macos"))]
+        if c.tools.get() {
+            return true;
+        }
+        pane.get() == ActivePane::Settings
     });
     let icon = svg(move || {
         (if active.get() { I::GearSixFill } else { I::GearSixDuotone }).image_source()
@@ -292,12 +305,33 @@ fn settings_button(s: Style, c: Chrome, pane: Memo<ActivePane>) -> AnyElement {
     .flex_none()
     .text_color(p.text_secondary)
     .style_when(move || active.get(), move |v| v.text_color(p.accent));
+    s.icon_button_with_image(icon, "偏好设置", move || {
+        ui.send(Message::OpenPane(ActivePane::Settings));
+        c.close();
+    })
+}
+
+fn about_button(s: Style, c: Chrome, pane: Memo<ActivePane>) -> AnyElement {
+    let ui = Ui::get();
+    let p = s.pal;
+    let pending = ui.observe(|a| a.has_unskipped_update());
+    let active = computed(move || pane.get() == ActivePane::About);
+    let icon = svg(I::InfoDuotone.image_source())
+        .w(s.p(16.))
+        .h(s.p(16.))
+        .flex_none()
+        .text_color(p.text_secondary)
+        .style_when(move || active.get(), move |v| v.text_color(p.accent));
     view()
         .relative()
-        .child(s.icon_button_with_image(icon, "偏好设置", move || {
-            ui.send(Message::OpenPane(ActivePane::Settings));
-            c.close();
-        }))
+        .child(s.icon_button_with_image(
+            icon,
+            "关于与更新",
+            move || {
+                ui.send(Message::OpenPane(ActivePane::About));
+                c.close();
+            },
+        ))
         .child(when(move || pending.get(), move || {
             view()
                 .absolute()
@@ -322,6 +356,7 @@ fn titlebar(s: Style, c: Chrome, pane: Memo<ActivePane>) -> impl IntoElement {
             .px(s.p(10.))
             .child(s.text(crate::app::MAIN_WINDOW_TITLE, 13.5, s.pal.text_primary, true))
             .child(spacer())
+            .child(about_button(s, c, pane))
             .child(settings_button(s, c, pane))
             .child(s.icon_button(
                 I::PictureInPictureDuotone,
@@ -651,12 +686,19 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
     let active_delay = ui.observe_delays(|a| a.active_node_delay());
     let ai_label = ui.observe_delays(|a| {
         a.active_ai_node()
-            .map(|n| (n.name.clone(), a.active_ai_node_delay().ms))
+            .map(|n| (n.name.clone(), a.active_ai_node_delay()))
     });
+    let mode_and_pane = ui.observe(|a| (a.settings.mode, a.pane));
+    let outlet_state = ui.observe(|a| (a.outlet_checking, a.outlet_result.clone(), a.is_connected()));
     let info = dynamic(move || {
         let (conn, node, empty, loading) = state.get();
         let ai_info = ai_label.get();
         let nd = active_delay.get();
+        let (cur_mode, cur_pane) = mode_and_pane.get();
+        let err_detail = match &conn {
+            ConnState::Error(msg) => Some(msg.clone()),
+            _ => None,
+        };
         let (dot, status, ink) = match conn {
             ConnState::Connected { .. } => (p.success, "已连接", p.success),
             ConnState::Connecting => (p.accent, "连接中…", p.accent),
@@ -669,10 +711,23 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
             .as_ref()
             .map(|n| n.name.as_str())
             .unwrap_or(if loading { "正在加载订阅…" } else { "尚未导入订阅配置" });
-        let truncated_name = truncate_visual(name, 28);
+        let truncated_name = truncate_visual(name, 26);
         let is_trunc = truncated_name != name;
         let delay = nd.ms;
         let label = format_delay(delay, nd.err);
+        let delay_ink = panes::delay_result_color(nd.ms, nd.err, p);
+        let status_text = s
+            .text(status, 11.5, ink, true)
+            .when(err_detail.is_some(), |v| {
+                let tip = err_detail.clone().unwrap_or_default();
+                v.tooltip(
+                    s.text(tip, 11.5, p.danger, false)
+                        .bg(p.surface_card)
+                        .px(s.p(6.))
+                        .py(s.p(2.)),
+                )
+            });
+        let ai_ui = Ui::get();
         view()
             .gap(s.p(3.))
             .child(
@@ -690,11 +745,20 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
                                         .py(s.p(2.)),
                                 )
                             }),
-                    ),
+                    )
+                    .child((cur_pane != ActivePane::Nodes).then(|| {
+                        view()
+                            .px(s.p(5.))
+                            .py(s.p(1.))
+                            .rounded(s.p(4.))
+                            .bg(p.pill_bg)
+                            .flex_none()
+                            .child(s.text(cur_mode.label_zh(), 10., p.text_secondary, true))
+                    })),
             )
             .child(
                 s.row(4.)
-                    .child(s.text(label, 11.5, panes::delay_color(delay, p), delay.is_some()))
+                    .child(s.text(label, 11.5, delay_ink, delay.is_some() || nd.err.is_some()))
                     .child(s.text("·", 11.5, p.text_muted, false))
                     .child(s.text(
                         node.map(|n| n.protocol).unwrap_or_else(|| "TUN".into()),
@@ -703,11 +767,30 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
                         false,
                     ))
                     .child(s.text("·", 11.5, p.text_muted, false))
-                    .child(s.text(status, 11.5, ink, true)),
+                    .child(status_text),
             )
-            .child(ai_info.map(|(ai_name, ai_ms)| {
-                let suffix = ai_ms.map(|ms| format!(" · {ms}ms")).unwrap_or_default();
-                s.row(5.)
+            .child(ai_info.map(|(ai_name, ai_nd)| {
+                let ai_delay_str = if ai_nd.ms.is_some() || ai_nd.err.is_some() {
+                    format!(" · {}", format_delay(ai_nd.ms, ai_nd.err))
+                } else {
+                    String::new()
+                };
+                let ai_text_col = if ai_nd.err.is_some() {
+                    p.danger
+                } else {
+                    p.text_secondary
+                };
+                button()
+                    .accessibility_label("切换 AI 专线节点")
+                    .flex_row()
+                    .items_center()
+                    .gap(s.p(5.))
+                    .rounded(s.p(4.))
+                    .hover(move |v| v.bg(p.surface_hover))
+                    .on_press(move || {
+                        ai_ui.send(Message::Navigate(ActivePane::Nodes));
+                        ai_ui.send(Message::ToggleAiPicker);
+                    })
                     .child(
                         view()
                             .px(s.p(5.))
@@ -718,15 +801,66 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
                     )
                     .child(
                         s.text(
-                            format!("{}{suffix}", truncate_visual(&ai_name, 24)),
+                            format!("{}{ai_delay_str}", truncate_visual(&ai_name, 22)),
                             11.,
-                            p.text_secondary,
-                            false,
+                            ai_text_col,
+                            ai_nd.err.is_some(),
                         )
                         .flex_1()
                         .number_of_lines(1),
                     )
             }))
+    });
+    let outlet_bar = dynamic(move || {
+        let (checking, result, is_conn) = outlet_state.get();
+        if !is_conn {
+            return None;
+        }
+        let ui_btn = Ui::get();
+        let (label, fg) = if checking {
+            ("正在核验日常 / AI 出口 IP…".to_string(), p.accent)
+        } else if let Some(ref res) = result {
+            let daily_part = match &res.daily {
+                Ok(t) => format!("日常 {} ({})", t.country, t.ip),
+                Err(_) => "日常 不可达".to_string(),
+            };
+            let (ai_part, ai_warn) = match &res.ai {
+                Ok(t) if t.ai_restricted => (format!("AI {} 地区受限", t.country), true),
+                Ok(t) => (format!("AI {} · Claude ✓", t.country), false),
+                Err(_) => ("AI 不可达".to_string(), true),
+            };
+            let color = if ai_warn || res.daily.is_err() {
+                p.warning
+            } else {
+                p.success
+            };
+            (format!("{daily_part} · {ai_part}"), color)
+        } else {
+            ("点击核验日常 / AI 出口 IP 与 Claude 可达性".to_string(), p.text_muted)
+        };
+        Some(
+            button()
+                .accessibility_label("核验出口 IP 与 AI 可达性")
+                .disabled(checking)
+                .flex_row()
+                .items_center()
+                .gap(s.p(4.))
+                .py(s.p(1.5))
+                .px(s.p(4.))
+                .rounded(s.p(4.))
+                .hover(move |v| v.bg(p.surface_hover))
+                .on_press(move || ui_btn.send(Message::VerifyOutlets))
+                .child(s.image(
+                    if result.is_some() {
+                        I::ShieldCheckFill
+                    } else {
+                        I::ShieldCheckDuotone
+                    },
+                    11.,
+                    fg,
+                ))
+                .child(s.text(label, 10.5, fg, result.is_some()).flex_1().number_of_lines(1)),
+        )
     });
     let telemetry = {
         let down_col = move || if live.get().0 { p.success } else { p.text_muted };
@@ -841,7 +975,8 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
                     .gap(s.p(6.))
                     .child(info)
                     .child(s.line())
-                    .child(telemetry),
+                    .child(telemetry)
+                    .child(outlet_bar),
             ));
     }
     view()
@@ -865,14 +1000,15 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
                     view()
                         .flex_1()
                         .min_w(px(0.))
-                        .gap(s.p(5.))
+                        .gap(s.p(4.))
                         .py(s.p(6.))
                         .px(s.p(9.))
                         .bg(p.hero_bg.opacity(if p.is_dark { 0.44 } else { 0.60 }))
                         .rounded(s.p(8.))
                         .child(info)
                         .child(s.line())
-                        .child(telemetry),
+                        .child(telemetry)
+                        .child(outlet_bar),
                 )
                 .child(earth),
         )
@@ -887,102 +1023,123 @@ fn footer(
 ) -> View {
     let p = s.pal;
     let ui = Ui::get();
-    let back = ui.observe(|a| a.can_go_back());
     let update = ui.observe(|a| a.has_unskipped_update());
-    let segment = move |w: f32| {
-        button()
-            .w(s.p(w))
-            .h_full()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .gap(s.p(6.))
-            .hover(move |v| v.bg(p.surface_hover))
-    };
-    let div = || view().w(s.hairline()).h_full().bg(p.footer_btn_div);
-    let current = dynamic(move || {
-        let page = pane.get();
-        let navigate = c.navigate(match page {
-            ActivePane::Nodes => ActivePane::Import,
-            ActivePane::Import => ActivePane::Settings,
-            _ => ActivePane::Nodes,
-        });
-        let finish = Ui::get().action(Message::TutorialSkip);
-        segment(74.)
-            .accessibility_label(page.label_zh())
-            .on_press(move || {
-                if guided.get_untracked() {
-                    finish();
+    let tabs = s.row(3.).child(
+        PANES
+            .into_iter()
+            .map(|page| {
+                let selected = computed(move || pane.get() == page);
+                let is_import = page == ActivePane::Import;
+                let nav_ui = Ui::get();
+                let tab = button()
+                    .h(s.p(26.))
+                    .px(s.p(9.))
+                    .rounded(s.p(6.))
+                    .border(s.hairline())
+                    .border_color(move || {
+                        if selected.get() {
+                            p.accent
+                        } else {
+                            p.footer_btn_border
+                        }
+                    })
+                    .bg(move || {
+                        if selected.get() {
+                            p.accent_soft
+                        } else {
+                            p.footer_btn_bg
+                        }
+                    })
+                    .hover(move |v| v.bg(p.surface_hover))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(s.p(4.))
+                    .accessibility_label(page.label_zh())
+                    .selected(move || selected.get())
+                    .on_press(move || {
+                        if is_import && guided.get_untracked() {
+                            nav_ui.send(Message::TutorialSkip);
+                        }
+                        nav_ui.send(Message::Navigate(page));
+                        c.close();
+                    })
+                    .child(
+                        svg(move || pane_icon(page, selected.get()).image_source())
+                            .w(s.p(13.))
+                            .h(s.p(13.))
+                            .flex_none()
+                            .text_color(p.text_secondary)
+                            .style_when(move || selected.get(), move |v| v.text_color(p.accent)),
+                    )
+                    .child(
+                        s.text(page.label_zh(), 11.5, p.text_secondary, false)
+                            .style_when(move || selected.get(), move |v| {
+                                v.text_color(p.accent).font_weight(FontWeight::BOLD)
+                            }),
+                    );
+                let wrapped = block_controls(view().child(tab), move || {
+                    guided.get() && !is_import
+                });
+                if is_import {
+                    wrapped.element_ref(&entry)
+                } else {
+                    wrapped
                 }
-                navigate();
             })
-            .child(s.image(pane_icon(page, true), 13.5, p.accent))
-            .child(s.text(page.label_zh(), 11.5, p.text_primary, true))
-            .child(
-                (update.get() && page != ActivePane::About)
-                    .then(|| view().w(s.p(5.)).h(s.p(5.)).rounded(s.p(3.)).bg(p.accent)),
-            )
-    });
-    let caret = view()
-        .h_full()
-        .on_mouse_enter(move |_: &nsh_core::MouseEvent| c.menu_hover(true, true))
-        .on_mouse_leave(move |_: &nsh_core::MouseEvent| c.menu_hover(false, false))
-        .child(
-            segment(24.)
-                .accessibility_label("选择视图")
-                .on_press(move || c.toggle_menu())
-                .child(s.image(I::CaretDownRegular, 11.5, p.text_secondary)),
-        );
-    let dock = s
-        .row(0.)
-        .h(s.p(26.))
-        .rounded(s.p(6.))
-        .border(s.hairline())
-        .border_color(move || {
-            if c.menu.get() {
-                p.accent
-            } else {
-                p.footer_btn_border
-            }
-        })
-        .overflow_hidden()
-        .bg(p.footer_btn_bg)
-        .on_mouse_enter(move |_: &nsh_core::MouseEvent| {
-            if !guided.get_untracked() {
-                c.menu_hover(true, false);
-            }
-        })
-        .on_mouse_leave(move |_: &nsh_core::MouseEvent| c.menu_hover(false, false))
-        .child(view().h_full().element_ref(&entry).child(current))
-        .child(block_controls(
-            s.row(0.)
-                .h_full()
-                .child(div())
-                .child(caret)
-                .child(div())
-                .child(dynamic(move || {
-                    segment(24.)
-                        .accessibility_label("返回上一视图")
-                        .disabled(!back.get())
-                        .on_press(Ui::get().action(Message::Back))
-                        .child(s.image(
-                            I::CaretLeftRegular,
-                            11.5,
-                            if back.get() {
-                                p.text_secondary
-                            } else {
-                                p.text_muted
-                            },
-                        ))
-                })),
-            move || guided.get(),
-        ));
+            .collect::<Vec<_>>(),
+    );
+    let about_pill = block_controls(
+        view().relative().child(
+            button()
+                .h(s.p(26.))
+                .w(s.p(26.))
+                .rounded(s.p(6.))
+                .border(s.hairline())
+                .border_color(move || {
+                    if pane.get() == ActivePane::About {
+                        p.accent
+                    } else {
+                        p.footer_btn_border
+                    }
+                })
+                .bg(move || {
+                    if pane.get() == ActivePane::About {
+                        p.accent_soft
+                    } else {
+                        p.footer_btn_bg
+                    }
+                })
+                .hover(move |v| v.bg(p.surface_hover))
+                .items_center()
+                .justify_center()
+                .accessibility_label("关于与更新")
+                .on_press(ui.action(Message::OpenPane(ActivePane::About)))
+                .child(s.image(
+                    I::InfoDuotone,
+                    13.5,
+                    p.text_secondary,
+                )),
+        )
+        .child(when(move || update.get(), move || {
+            view()
+                .absolute()
+                .right(s.p(2.))
+                .top(s.p(2.))
+                .w(s.p(5.))
+                .h(s.p(5.))
+                .rounded(s.p(2.5))
+                .bg(p.accent)
+                .pointer_events(nsh_core::PointerEvents::None)
+        })),
+        move || guided.get(),
+    );
     let theme = button()
         .h(s.p(26.))
-        .px(s.p(10.))
+        .px(s.p(9.))
         .flex_row()
         .items_center()
-        .gap(s.p(5.))
+        .gap(s.p(4.))
         .rounded(s.p(6.))
         .border(s.hairline())
         .border_color(p.footer_btn_border)
@@ -995,7 +1152,7 @@ fn footer(
             } else {
                 I::MoonStarsDuotone
             },
-            13.5,
+            13.,
             if p.is_dark {
                 rgb(0xfbbf24)
             } else {
@@ -1008,97 +1165,17 @@ fn footer(
             p.text_primary,
             true,
         ));
-    s.row(0.)
-        .px(s.p(12.))
+    s.row(4.)
+        .px(s.p(10.))
         .h(s.p(40.))
         .flex_none()
         .border_t(s.hairline())
         .border_t_color(p.footer_border)
         .bg(p.footer_bg)
-        .child(dock)
+        .child(tabs)
         .child(spacer())
+        .child(about_pill)
         .child(block_controls(view().child(theme), move || guided.get()))
-}
-
-fn view_menu(s: Style, c: Chrome, pane: Memo<ActivePane>) -> View {
-    let p = s.pal;
-    let card = view()
-        .absolute()
-        .left(s.p(12.))
-        .bottom(s.p(42.))
-        .h(move || s.p((132. * c.menu_reveal.get()).round()))
-        .overflow_hidden()
-        .on_mouse_enter(move |_: &nsh_core::MouseEvent| c.menu_hover(true, false))
-        .on_mouse_leave(move |_: &nsh_core::MouseEvent| c.menu_hover(false, false))
-        .child(
-            view()
-                .w(s.p(108.))
-                .p(s.p(5.))
-                .gap(s.p(2.))
-                .rounded(s.p(8.))
-                .border(s.hairline())
-                .border_color(p.footer_btn_border)
-                .bg(if p.is_dark {
-                    rgb(0x191d27)
-                } else {
-                    p.window_bg
-                })
-                .child(
-                    PANES
-                        .into_iter()
-                        .map(|page| {
-                            let here = pane.get() == page;
-                            button()
-                                .accessibility_label(page.label_zh())
-                                .flex_row()
-                                .gap(s.p(7.))
-                                .items_center()
-                                .px(s.p(8.))
-                                .justify_center()
-                                .h(s.p(28.))
-                                .rounded(s.p(5.))
-                                .bg(if here {
-                                    p.accent_soft
-                                } else if p.is_dark {
-                                    rgb(0x191d27)
-                                } else {
-                                    p.window_bg
-                                })
-                                .hover(move |v| v.bg(p.surface_hover))
-                                .on_press(c.navigate(page))
-                                .child(s.image(
-                                    pane_icon(page, here),
-                                    14.5,
-                                    if here { p.accent } else { p.text_secondary },
-                                ))
-                                .child(s.text(
-                                    page.label_zh(),
-                                    12.,
-                                    if here { p.accent } else { p.text_secondary },
-                                    true,
-                                ))
-                        })
-                        .collect::<Vec<_>>(),
-                ),
-        );
-    layer()
-        .pointer_events(move || {
-            if c.menu.get() {
-                nsh_core::PointerEvents::BoxNone
-            } else {
-                nsh_core::PointerEvents::None
-            }
-        })
-        .child(
-            view()
-                .absolute()
-                .left(px(0.))
-                .right(px(0.))
-                .top(px(0.))
-                .bottom(s.p(40.))
-                .on_press(move || c.close()),
-        )
-        .child(card)
 }
 
 fn disclaimer(s: Style, preview: bool) -> AnyElement {
@@ -1253,29 +1330,20 @@ pub fn mini_screen() -> AnyElement {
             .on_wheel(move |_: &nsh_core::WheelEvent| wheel())
             .child({
                 let indicator_col = move || {
-                    sample.with(|(on, down, up, _)| {
+                    sample.with(|(on, _, _, _)| {
                         if *on {
                             p.success
-                        } else if *down > 0 || *up > 0 {
-                            p.accent
                         } else {
                             p.text_muted
                         }
                     })
                 };
                 let dot = canvas(move || {
-                    let (on, down, up, _) = sample.get();
-                    let traffic = down > 0 || up > 0;
-                    let indicator = if on {
-                        p.success
-                    } else if traffic {
-                        p.accent
-                    } else {
-                        p.text_muted
-                    };
+                    let (on, _, _, _) = sample.get();
+                    let indicator = if on { p.success } else { p.text_muted };
                     GlowingDotCanvas {
                         color: indicator,
-                        glow: on || traffic,
+                        glow: on,
                     }
                     .paint(11., 11., s.scale)
                 })
@@ -1424,10 +1492,11 @@ pub fn mini_screen() -> AnyElement {
                     view()
                         .window_drag(false)
                         .absolute()
-                        .right(s.p(1.))
-                        .top(s.p(1.))
-                        .w(s.p(28.))
-                        .h(s.p(if meter { 20. } else { 30. }))
+                        .left(s.p(2.))
+                        .top(s.p(2.))
+                        .w(s.p(22.))
+                        .h(s.p(if meter { 18. } else { 28. }))
+                        .rounded(s.p(4.))
                         .bg(surface)
                         .child(
                             button()
@@ -1439,8 +1508,8 @@ pub fn mini_screen() -> AnyElement {
                                 .on_press(Ui::get().action(Message::ShowMain))
                                 .child(s.image(
                                     I::ArrowsOutSimpleFill,
-                                    if meter { 12. } else { 14. },
-                                    p.text_secondary,
+                                    if meter { 11. } else { 13. },
+                                    p.accent,
                                 )),
                         )
                 },
@@ -1652,23 +1721,26 @@ pub fn phone_screen() -> AnyElement {
                     })
                     .collect::<Vec<_>>(),
             );
-        let in_settings = computed(move || {
-            matches!(
-                pane.get(),
-                ActivePane::Settings | ActivePane::Diagnostics | ActivePane::AppProxy
-            )
-        });
-        let gear = s.icon_button_with_image(
-            phone_nav_icon(s, 18., in_settings, |on| {
-                if on {
-                    I::GearSixFill
-                } else {
-                    I::GearSixDuotone
-                }
-            }),
-            "偏好设置",
-            Ui::get().action(Message::OpenPane(ActivePane::Settings)),
-        );
+        let in_about = computed(move || pane.get() == ActivePane::About);
+        let pending_update = ui.observe(|a| a.has_unskipped_update());
+        let about_btn = view()
+            .relative()
+            .child(s.icon_button_with_image(
+                phone_nav_icon(s, 18., in_about, |_| I::InfoDuotone),
+                "关于与更新",
+                Ui::get().action(Message::OpenPane(ActivePane::About)),
+            ))
+            .child(when(move || pending_update.get(), move || {
+                view()
+                    .absolute()
+                    .right(px(6.))
+                    .top(px(6.))
+                    .w(px(6.))
+                    .h(px(6.))
+                    .rounded(px(3.))
+                    .bg(p.accent)
+                    .pointer_events(nsh_core::PointerEvents::None)
+            }));
         let inset = safe_area();
         let content = view()
             .flex_1()
@@ -1688,7 +1760,7 @@ pub fn phone_screen() -> AnyElement {
                     .bg(p.titlebar_bg)
                     .child(s.text("Orbsi", 18., p.text_primary, true))
                     .child(spacer())
-                    .child(gear),
+                    .child(about_btn),
             );
         let status = hero(s, Some(globe), side);
         let panes = content_panes(s, pane, || lifecycle() != nsh_core::platform::Lifecycle::Background)
@@ -1845,9 +1917,9 @@ fn anchored_tutorial(s: Style, step: u8, target: nsh_core::element::ElementRef) 
                 .child(s.text(
                     if first {
                         if cfg!(not(target_os = "android")) {
-                            "点左下角的「节点」打开订阅页，即可添加订阅链接或本地 YAML。"
+                            "点下方「订阅」即可添加订阅链接、clash:// 链接或本地 YAML，也可直接拖拽文件到窗口。"
                         } else {
-                            "点下方「订阅」即可添加订阅链接或本地 YAML。"
+                            "点下方「订阅」即可添加订阅链接、clash:// 链接或本地 YAML。"
                         }
                     } else if cfg!(windows) {
                         "在「节点」选好节点，再点右上角的地球连接。首次连接需一次 UAC 授权。"

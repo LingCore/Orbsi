@@ -110,7 +110,9 @@ pub fn Orbsi() -> impl IntoElement {
                 Message::MiniSpeedPollTick | Message::TrafficSampleReady(..) => 1,
                 Message::DelayProgress(..)
                 | Message::AiDelayProgress(..)
-                | Message::ActiveNodeProbeDone { .. } => 2,
+                | Message::ActiveNodeProbeDone { .. }
+                | Message::ActiveAiProbeDone { .. }
+                | Message::SingleNodePingDone { .. } => 2,
                 #[cfg(not(target_os = "android"))]
                 Message::Network(crate::app::network::Action::Sample(..)) => {
                     // Only wake general UI if the health sample actually transitions state.
@@ -489,6 +491,10 @@ fn install_mac_window_commands(win: &desktop::WindowRef, ui: &Ui) {
                     command("关于 Orbsi", Message::Navigate(ActivePane::About)),
                     sep(),
                     command("设置…", Message::Navigate(ActivePane::Settings)).shortcut("mod+,"),
+                    command("连接与分流", Message::Navigate(ActivePane::Diagnostics)).shortcut("mod+3"),
+                    sep(),
+                    command("智能选优", Message::SelectFastestNode).shortcut("mod+b"),
+                    command("节点测速", Message::StartDelayTest).shortcut("mod+r"),
                     sep(),
                     role(Hide),
                     role(HideOthers),
@@ -579,28 +585,112 @@ fn set_size(win: &desktop::WindowRef, w: f32, h: f32, s: f32) {
 
 fn install_tray(ui: &Ui) {
     let state = ui.observe(|a| {
+        let active_name = a.active_node().map(|n| n.name.clone());
+        let active_ms = a.active_node_delay().ms;
+        let ai_active = a.active_ai_node().map(|n| n.name.clone());
+        let fav_set: std::collections::HashSet<&str> = a
+            .settings
+            .favorite_nodes
+            .iter()
+            .map(String::as_str)
+            .collect();
+        // Build compact tray node list: favorites first, then fastest / first real nodes (cap 20).
+        let mut quick_nodes: Vec<(String, Option<u32>, bool)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (i, n) in a.nodes.iter().enumerate() {
+            if orbsi_core::parser::is_info_placeholder_node(&n.name) {
+                continue;
+            }
+            if fav_set.contains(n.name.as_str()) && seen.insert(n.name.clone()) {
+                let ms = a.node_delays.get(i).and_then(|d| d.ms);
+                quick_nodes.push((n.name.clone(), ms, true));
+            }
+        }
+        let mut rest: Vec<(usize, Option<u32>)> = a
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                !orbsi_core::parser::is_info_placeholder_node(&n.name)
+                    && !seen.contains(&n.name)
+            })
+            .map(|(i, _)| (i, a.node_delays.get(i).and_then(|d| d.ms)))
+            .collect();
+        if rest.iter().any(|(_, ms)| ms.is_some()) {
+            rest.sort_by_key(|(_, ms)| (ms.is_none(), *ms));
+        }
+        for (i, ms) in rest.into_iter().take(20usize.saturating_sub(quick_nodes.len())) {
+            quick_nodes.push((a.nodes[i].name.clone(), ms, false));
+        }
+        let quick_ai: Vec<(String, Option<u32>)> = a
+            .ai_nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| !orbsi_core::parser::is_info_placeholder_node(&n.name))
+            .take(18)
+            .map(|(i, n)| (n.name.clone(), a.ai_delays.get(i).and_then(|d| d.ms)))
+            .collect();
         (
             a.is_connected(),
+            a.is_connecting(),
             a.settings.disclaimer_accepted,
             a.settings.mode,
-            a.active_node().map(|n| n.name.clone()),
+            active_name,
+            active_ms,
+            ai_active,
+            a.mini,
+            quick_nodes,
+            quick_ai,
         )
     });
     let ui = ui.clone();
     let on = ImageSrc::rgba(32, 32, include_bytes!("../../../assets/tray-on-32.rgba"));
     let off = ImageSrc::rgba(32, 32, include_bytes!("../../../assets/tray-off-32.rgba"));
     effect(move || {
-        let (connected, accepted, mode, node) = state.get();
+        let (
+            connected,
+            connecting,
+            accepted,
+            mode,
+            node,
+            node_ms,
+            ai_node,
+            mini,
+            quick_nodes,
+            quick_ai,
+        ) = state.get();
+        let status_line = if connected {
+            let name = node.as_deref().unwrap_or("已连接");
+            match node_ms {
+                Some(ms) => format!("● {name} · {ms}ms"),
+                None => format!("● {name} · 已连接"),
+            }
+        } else if connecting {
+            "◐ 正在连接 TUN…".to_string()
+        } else {
+            format!("○ 未连接 · {}", mode.label_zh())
+        };
         let toggle = if connected {
             "断开 TUN 连接"
+        } else if connecting {
+            "取消连接"
         } else {
             "开启 TUN 连接"
         };
         let mut items = vec![
+            MenuItem::new(status_line).disabled(true),
+            MenuItem::separator(),
             MenuItem::new("显示 Orbsi 窗口").on_select(ui.action(Message::ShowMain)),
             MenuItem::new(toggle)
                 .disabled(!accepted)
                 .on_select(ui.action(Message::ToggleConnect)),
+            MenuItem::new("智能选优（切换最快节点）")
+                .disabled(!accepted || quick_nodes.is_empty())
+                .on_select(ui.action(Message::SelectFastestNode)),
+            MenuItem::new("悬浮网速条")
+                .disabled(!accepted)
+                .checked(mini)
+                .on_select(ui.action(Message::ToggleMini)),
             MenuItem::separator(),
         ];
         for m in [ProxyMode::Rule, ProxyMode::Global, ProxyMode::Direct] {
@@ -610,6 +700,44 @@ fn install_tray(ui: &Ui) {
                     .checked(mode == m)
                     .on_select(ui.action(Message::SelectMode(m))),
             );
+        }
+        if !quick_nodes.is_empty() {
+            items.push(MenuItem::separator());
+            let node_items: Vec<MenuItem> = quick_nodes
+                .into_iter()
+                .map(|(name, ms, fav)| {
+                    let prefix = if fav { "★ " } else { "" };
+                    let suffix = ms.map(|v| format!("  ({v}ms)")).unwrap_or_default();
+                    let label = format!(
+                        "{prefix}{}{suffix}",
+                        crate::format::truncate_visual(&name, 26)
+                    );
+                    let checked = node.as_deref() == Some(name.as_str());
+                    MenuItem::new(label)
+                        .disabled(!accepted)
+                        .checked(checked)
+                        .on_select(ui.action(Message::SelectNode(name)))
+                })
+                .collect();
+            items.push(MenuItem::submenu("切换节点", node_items));
+        }
+        if !quick_ai.is_empty() {
+            let ai_items: Vec<MenuItem> = quick_ai
+                .into_iter()
+                .map(|(name, ms)| {
+                    let suffix = ms.map(|v| format!("  ({v}ms)")).unwrap_or_default();
+                    let label = format!(
+                        "{}{suffix}",
+                        crate::format::truncate_visual(&name, 26)
+                    );
+                    let checked = ai_node.as_deref() == Some(name.as_str());
+                    MenuItem::new(label)
+                        .disabled(!accepted)
+                        .checked(checked)
+                        .on_select(ui.action(Message::SelectAiNode(name)))
+                })
+                .collect();
+            items.push(MenuItem::submenu("AI 专线", ai_items));
         }
         items.extend([
             MenuItem::separator(),

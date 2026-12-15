@@ -27,8 +27,8 @@ use crate::helper_proto::{
     HelperStartRequest, HelperStartResponse, HelperStopResponse, HELPER_PROTOCOL_VERSION,
 };
 use crate::parser::{
-    AiOutletConfig, build_runtime_config, decode_base64_utf8, decode_percent_utf8,
-    pick_default_node, RuntimeConfigOptions,
+    AiOutletConfig, build_runtime_config, build_runtime_config_with_policy, decode_base64_utf8,
+    decode_percent_utf8, pick_default_node, RuntimeConfigOptions, RuntimePolicyOverrides,
 };
 use crate::win_net::{
     flush_windows_dns_cache, has_operational_physical_nic, is_process_elevated, is_tun_adapter_up,
@@ -59,7 +59,23 @@ pub struct ActiveSession {
     pub core_version: String,
     pub using_helper: bool,
     pub helper_port: Option<u16>,
+    pub home_dir: std::path::PathBuf,
+    pub config_path: std::path::PathBuf,
     pub log_path: std::path::PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutletTrace {
+    pub ip: String,
+    pub country: String,
+    pub latency_ms: u32,
+    pub ai_restricted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutletVerification {
+    pub daily: Result<OutletTrace, String>,
+    pub ai: Result<OutletTrace, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,6 +98,8 @@ struct MihomoTrafficResp {
 pub struct ConnectionTrace {
     pub id: String,
     pub target: String,
+    pub host: String,
+    pub process: String,
     pub network: String,
     pub rule: String,
     pub outbound: String,
@@ -102,6 +120,10 @@ struct MihomoConnMetadata {
     destination_ip: String,
     #[serde(rename = "destinationPort", default)]
     destination_port: String,
+    #[serde(default)]
+    process: String,
+    #[serde(rename = "processPath", default)]
+    process_path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -482,7 +504,8 @@ impl ProxyEngine {
             None
         };
         let ai_outlet = self.resolve_ai_outlet(raw_profile_yaml, settings);
-        let built = build_runtime_config(
+        let policy = RuntimePolicyOverrides::from_settings(settings);
+        let built = build_runtime_config_with_policy(
             raw_profile_yaml,
             &RuntimeConfigOptions {
                 controller_addr: controller_addr.clone(),
@@ -495,6 +518,7 @@ impl ProxyEngine {
                 global_rules_yaml,
                 ai_outlet,
             },
+            &policy,
         )?;
 
         // Decide launch strategy: Helper Service (preferred) -> Direct if already Admin -> One-time prompt helper install
@@ -646,6 +670,8 @@ impl ProxyEngine {
             core_version,
             using_helper,
             helper_port,
+            home_dir: launch_home_dir.clone(),
+            config_path: launch_cfg_path.clone(),
             log_path: launch_log_path.clone(),
         };
 
@@ -883,44 +909,200 @@ impl ProxyEngine {
     pub async fn reload_providers(
         &self, operation: u64, raw: &str, settings: &AppSettings,
     ) -> Result<(), String> {
+        self.reload_session_config(operation, raw, settings, None).await
+    }
+
+    /// Zero-drop hot-reload (`PUT /configs?force=false`) for profile changes, rule edits,
+    /// DNS/port toggles, AI profile changes, and Rule<->Global DNS alignment.
+    /// Keeps the active TUN descriptor intact so healthy connections survive uninterrupted.
+    pub async fn reload_session_config(
+        &self,
+        operation: u64,
+        raw: &str,
+        settings: &AppSettings,
+        close_host: Option<&str>,
+    ) -> Result<(), String> {
         let _guard = self.lifecycle.lock().await;
         let mut session = self.active_session().await.ok_or("连接已结束")?;
-        if !self.operation_is_current(operation) { return Err("连接已更换".into()); }
-        let built = build_runtime_config(raw, &RuntimeConfigOptions {
-            controller_addr: session.controller_addr.clone(),
-            controller_secret: session.controller_secret.clone(),
-            mode: settings.mode,
-            ipv6: settings.ipv6,
-            override_dns: settings.override_dns,
-            tun_enable: true,
-            selected_node: settings.selected_node.clone(),
-            global_rules_yaml: settings.use_global_rules
-                .then(|| self.paths.load_global_rules_yaml()).transpose()?,
-            ai_outlet: self.resolve_ai_outlet(raw, settings),
-        })?;
+        if !self.operation_is_current(operation) {
+            return Err("连接已更换".into());
+        }
+        let policy = RuntimePolicyOverrides::from_settings(settings);
+        let built = build_runtime_config_with_policy(
+            raw,
+            &RuntimeConfigOptions {
+                controller_addr: session.controller_addr.clone(),
+                controller_secret: session.controller_secret.clone(),
+                mode: settings.mode,
+                ipv6: settings.ipv6,
+                override_dns: settings.override_dns,
+                tun_enable: true,
+                selected_node: settings.selected_node.clone(),
+                global_rules_yaml: settings
+                    .use_global_rules
+                    .then(|| self.paths.load_global_rules_yaml())
+                    .transpose()?,
+                ai_outlet: self.resolve_ai_outlet(raw, settings),
+            },
+            &policy,
+        )?;
+        if !session.home_dir.as_os_str().is_empty() {
+            built.prepare_home(&session.home_dir)?;
+        }
+        let prior_host = if let Some(host) = close_host {
+            connection_snapshot(&self.http, &session, Cleanup::Host(host)).await
+        } else {
+            Vec::new()
+        };
         let url = format!("http://{}/configs?force=false", session.controller_addr);
-        if !self.operation_is_current(operation) { return Err("连接已更换".into()); }
-        self.http.put(url).bearer_auth(&session.controller_secret)
+        if !self.operation_is_current(operation) {
+            return Err("连接已更换".into());
+        }
+        self.http
+            .put(url)
+            .bearer_auth(&session.controller_secret)
             .json(&serde_json::json!({"payload": built.yaml}))
-            .timeout(Duration::from_secs(25)).send().await
+            .timeout(Duration::from_secs(25))
+            .send()
+            .await
             .and_then(reqwest::Response::error_for_status)
-            .map_err(|_| "内核未能更新节点集合".to_string())?;
-        if !self.operation_is_current(operation) { return Err("连接已更换".into()); }
+            .map_err(|_| "内核热重载配置失败".to_string())?;
+        if !self.operation_is_current(operation) {
+            return Err("连接已更换".into());
+        }
+        if !session.config_path.as_os_str().is_empty() {
+            let _ = fs::write(&session.config_path, built.yaml.as_bytes());
+        }
         session.primary_group = built.primary_group;
         session.ai_group = built.ai_group;
         session.ai_node_map = built.ai_node_map;
-        if let Some(node) = settings.selected_node.as_deref() {
+        let fallback_node = pick_default_node(&built.nodes);
+        let effective_node = settings
+            .selected_node
+            .as_deref()
+            .filter(|sel| built.nodes.iter().any(|n| n.name == *sel))
+            .or(fallback_node.as_deref());
+        if let Some(node) = effective_node {
             self.sync_initial_node(&session, node).await?;
         }
         if let Some(ai_node) = built.ai_initial_node.as_deref() {
             self.sync_initial_ai_node(&session, ai_node).await;
         }
         if let Some(active) = self.inner.lock().await.session.as_mut() {
-            active.primary_group = session.primary_group;
-            active.ai_group = session.ai_group;
-            active.ai_node_map = session.ai_node_map;
+            active.primary_group = session.primary_group.clone();
+            active.ai_group = session.ai_group.clone();
+            active.ai_node_map = session.ai_node_map.clone();
+        }
+        let _ = self.flush_core_dns(&session).await;
+        flush_windows_dns_cache();
+        if !prior_host.is_empty() {
+            let http = self.http.clone();
+            let addr = session.controller_addr.clone();
+            let secret = session.controller_secret.clone();
+            tokio::spawn(async move {
+                close_connections(&http, &addr, &secret, prior_host).await;
+            });
         }
         Ok(())
+    }
+
+    /// Closes a single active connection by ID via `DELETE /connections/{id}`.
+    pub async fn close_connection(&self, id: &str) -> Result<(), String> {
+        let sess = self.active_session().await.ok_or("当前未连接")?;
+        let enc = urlencoding_path_segment(id);
+        let url = format!("http://{}/connections/{enc}", sess.controller_addr);
+        let resp = self
+            .http
+            .delete(&url)
+            .bearer_auth(&sess.controller_secret)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .map_err(|e| format!("关闭连接失败: {e}"))?;
+        if resp.status().is_success() || resp.status() == reqwest::StatusCode::NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!("关闭连接失败 (HTTP {})", resp.status().as_u16()))
+        }
+    }
+
+    /// Probing up to 12 candidate nodes concurrently on the live controller to find the lowest-latency
+    /// healthy node for event-driven failover without tearing down TUN.
+    pub async fn find_best_failover_node(
+        &self,
+        operation: u64,
+        candidates: &[String],
+    ) -> Option<(String, u32, Vec<(String, DelayResult)>)> {
+        if candidates.is_empty() {
+            return None;
+        }
+        let sess = self.active_session().await?;
+        if !self.operation_is_current(operation) {
+            return None;
+        }
+        let subset: Vec<String> = candidates.iter().take(12).cloned().collect();
+        let addr = sess.controller_addr.clone();
+        let secret = sess.controller_secret.clone();
+        let results: Vec<(String, DelayResult)> = stream::iter(subset)
+            .map(|name| {
+                let http = self.http.clone();
+                let addr = addr.clone();
+                let secret = secret.clone();
+                async move {
+                    let delay = probe_delay(&http, &addr, &secret, &name, PRIMARY_TARGET, 2600, 3200).await;
+                    (name, delay)
+                }
+            })
+            .buffer_unordered(12)
+            .collect()
+            .await;
+        if !self.operation_is_current(operation) {
+            return None;
+        }
+        let best = results
+            .iter()
+            .filter_map(|(name, res)| res.ok().map(|ms| (name.clone(), ms)))
+            .min_by_key(|(_, ms)| *ms)?;
+        Some((best.0, best.1, results))
+    }
+
+    /// Tests a single dedicated AI node against the live controller (mapping display name -> runtime name).
+    pub async fn test_single_ai_node_delay(&self, operation: u64, display_name: &str) -> DelayResult {
+        let sess = self.active_session().await.ok_or(DelayError::Failed)?;
+        if !self.operation_is_current(operation) {
+            return Err(DelayError::Failed);
+        }
+        let runtime_name = sess
+            .ai_node_map
+            .get(display_name)
+            .map(String::as_str)
+            .unwrap_or(display_name);
+        self.test_single_node_delay(operation, runtime_name).await
+    }
+
+    /// On-demand exit IP & AI reachability verification via Cloudflare edge `/cdn-cgi/trace`:
+    /// - `cloudflare.com/cdn-cgi/trace` travels through the daily `PROXY` outlet.
+    /// - `claude.ai/cdn-cgi/trace` travels through the `AI` outlet (`Orbsi-AI` or `PROXY`).
+    /// Never runs automatically; only invoked when explicitly requested by the user.
+    pub async fn verify_outlets(&self) -> OutletVerification {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .user_agent("Orbsi-OutletCheck/1.0")
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(6))
+            .build();
+        let Ok(client) = client else {
+            let err = "初始化检测客户端失败".to_string();
+            return OutletVerification {
+                daily: Err(err.clone()),
+                ai: Err(err),
+            };
+        };
+        let (daily, ai) = tokio::join!(
+            fetch_cf_trace(&client, "https://www.cloudflare.com/cdn-cgi/trace"),
+            fetch_cf_trace(&client, "https://claude.ai/cdn-cgi/trace"),
+        );
+        OutletVerification { daily, ai }
     }
 
     /// Live-switches Mihomo mode (`rule` / `global` / `direct`) without dropping TUN.
@@ -1725,11 +1907,11 @@ fn spawn_persistent_traffic_reader(
 
             let Ok(Ok(mut stream)) = connected else {
                 consecutive_failures += 1;
-                if consecutive_failures >= 2 {
+                if consecutive_failures >= 6 {
                     shared.alive.store(false, Ordering::Release);
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 continue;
             };
 
@@ -1738,11 +1920,11 @@ fn spawn_persistent_traffic_reader(
             );
             if stream.write_all(req.as_bytes()).await.is_err() {
                 consecutive_failures += 1;
-                if consecutive_failures >= 2 {
+                if consecutive_failures >= 6 {
                     shared.alive.store(false, Ordering::Release);
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 continue;
             }
 
@@ -1766,11 +1948,11 @@ fn spawn_persistent_traffic_reader(
             }
             if !headers_ok {
                 consecutive_failures += 1;
-                if consecutive_failures >= 2 {
+                if consecutive_failures >= 6 {
                     shared.alive.store(false, Ordering::Release);
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 continue;
             }
 
@@ -1860,9 +2042,13 @@ fn parse_connection_traces(mut items: Vec<MihomoConnItem>, limit: usize) -> Vec<
             let is_reject = chains
                 .iter()
                 .any(|c| c.eq_ignore_ascii_case("REJECT") || c.eq_ignore_ascii_case("REJECT-DROP"));
+            let process = clean_process_label(&item.metadata.process, &item.metadata.process_path);
+            let clean_host = crate::config::extract_target_host(&target);
             ConnectionTrace {
                 id: item.id,
                 target,
+                host: clean_host,
+                process,
                 network,
                 rule,
                 outbound,
@@ -1974,9 +2160,12 @@ fn parse_single_log_routing_line(line: &str, idx: usize) -> Option<ConnectionTra
         chain_clean.to_string()
     };
 
+    let clean_host = crate::config::extract_target_host(target_raw);
     Some(ConnectionTrace {
         id: format!("recent-{idx}-{network}-{target_raw}"),
         target: target_raw.to_string(),
+        host: clean_host,
+        process: String::new(),
         network: network.to_string(),
         rule,
         outbound,
@@ -2094,6 +2283,78 @@ enum Cleanup<'a> {
     Proxied,
     Selector { node: &'a str, groups: &'a [&'a str] },
     Mode(ProxyMode),
+    Host(&'a str),
+}
+
+fn host_matches_domain_or_suffix(conn_host: &str, rule_host: &str) -> bool {
+    let ch = conn_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let rh = rule_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if ch.is_empty() || rh.is_empty() {
+        return false;
+    }
+    ch == rh || ch.ends_with(&format!(".{rh}"))
+}
+
+fn clean_process_label(process: &str, process_path: &str) -> String {
+    let p = process.trim();
+    if !p.is_empty() {
+        return p.to_string();
+    }
+    let path = process_path.trim();
+    if path.is_empty() {
+        return String::new();
+    }
+    path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+}
+
+fn is_ai_restricted_country(code: &str) -> bool {
+    matches!(
+        code.trim().to_ascii_uppercase().as_str(),
+        "CN" | "HK" | "MO" | "RU" | "BY" | "KP" | "IR" | "SY" | "CU"
+    )
+}
+
+pub fn parse_cloudflare_trace(body: &str, latency_ms: u32) -> Result<OutletTrace, String> {
+    let mut ip = String::new();
+    let mut country = String::new();
+    for line in body.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "ip" => ip = v.trim().to_string(),
+                "loc" => country = v.trim().to_ascii_uppercase(),
+                _ => {}
+            }
+        }
+    }
+    if ip.is_empty() || country.is_empty() {
+        return Err("未能解析出口信息".to_string());
+    }
+    let ai_restricted = is_ai_restricted_country(&country);
+    Ok(OutletTrace {
+        ip,
+        country,
+        latency_ms,
+        ai_restricted,
+    })
+}
+
+async fn fetch_cf_trace(client: &reqwest::Client, url: &str) -> Result<OutletTrace, String> {
+    let started = tokio::time::Instant::now();
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| "连接超时或不可达".to_string())?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|_| "读取响应失败".to_string())?;
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    let ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+    parse_cloudflare_trace(&text, ms)
 }
 
 fn stale_ids(conns: Vec<MihomoConnItem>, sess: &ActiveSession, scope: Cleanup<'_>) -> Vec<String> {
@@ -2118,6 +2379,10 @@ fn stale_ids(conns: Vec<MihomoConnItem>, sess: &ActiveSession, scope: Cleanup<'_
                 && (outlet == "DIRECT" || sess.ai_group.as_deref() == Some(outlet)),
             Cleanup::Mode(ProxyMode::Rule) => verification()
                 && (outlet == "DIRECT" || (sess.ai_group.is_some() && outlet == "GLOBAL")),
+            Cleanup::Host(target_host) => {
+                host_matches_domain_or_suffix(&conn.metadata.host, target_host)
+                    || conn.metadata.destination_ip.eq_ignore_ascii_case(target_host)
+            }
         };
         (close && !conn.id.is_empty()).then_some(conn.id)
     }).collect()
@@ -2665,6 +2930,8 @@ mod tests {
             controller_secret: "test".into(), primary_group: "PROXY".into(),
             ai_group: None, ai_node_map: HashMap::new(),
             core_version: "test".into(), using_helper: false, helper_port: None,
+            home_dir: dir.path().to_path_buf(),
+            config_path: dir.path().join("config.yaml"),
             log_path: dir.path().join("mihomo.log"),
         });
         (engine, dir, listener)
@@ -2943,6 +3210,8 @@ mod tests {
             core_version: "test".into(),
             using_helper: false,
             helper_port: None,
+            home_dir: dir.path().to_path_buf(),
+            config_path: dir.path().join("config.yaml"),
             log_path: dir.path().join("mihomo.log"),
         });
 
@@ -3104,5 +3373,42 @@ mod tests {
         assert_eq!(merged.len(), 5, "api.github.com:443 already in active must not duplicate");
         assert!(merged.iter().any(|c| c.target == "objects.githubusercontent.com:443" && !c.is_active));
         assert!(!summarize_mihomo_log_text(sample_log).contains("HK-Secret-Node-01"));
+    }
+
+    #[test]
+    fn cloudflare_trace_parser_and_process_metadata() {
+        let us_trace = "fl=12f34\nh=claude.ai\nip=203.0.113.42\nloc=US\ntls=TLSv1.3\n";
+        let parsed = parse_cloudflare_trace(us_trace, 42).unwrap();
+        assert_eq!(parsed.ip, "203.0.113.42");
+        assert_eq!(parsed.country, "US");
+        assert_eq!(parsed.latency_ms, 42);
+        assert!(!parsed.ai_restricted);
+
+        let hk_trace = "ip=198.51.100.9\nloc=hk\n";
+        let restricted = parse_cloudflare_trace(hk_trace, 18).unwrap();
+        assert_eq!(restricted.country, "HK");
+        assert!(restricted.ai_restricted);
+
+        let json = r#"{
+            "connections": [
+                {
+                    "id": "p1",
+                    "metadata": {
+                        "network": "tcp",
+                        "host": "api.anthropic.com",
+                        "destinationPort": "443",
+                        "process": "Claude",
+                        "processPath": "/Applications/Claude.app/Contents/MacOS/Claude"
+                    },
+                    "chains": ["US-01", "Orbsi-AI"],
+                    "rule": "RuleSet",
+                    "rulePayload": "orbsi_ai_domains"
+                }
+            ]
+        }"#;
+        let traces = parse_connections_json(json, 10).unwrap();
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].host, "api.anthropic.com");
+        assert_eq!(traces[0].process, "Claude");
     }
 }

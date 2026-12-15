@@ -710,3 +710,241 @@ async fn check_provider_delay(
         .unwrap();
     assert!(result["delay"].as_u64().unwrap() > 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_hot_reload_user_rules_local_port_and_connection_close() {
+    use orbsi_core::{
+        config::{UserRule, UserRuleAction, UserRuleKind},
+        parser::{RuntimePolicyOverrides, build_runtime_config_with_policy},
+    };
+    let binary = std::env::var_os("ORBSI_TEST_MIHOMO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(if cfg!(target_os = "macos") {
+                    "target/apps/Orbsi.app/Contents/Resources/core/mihomo"
+                } else {
+                    "core/mihomo.exe"
+                })
+        });
+    if !binary.is_file() {
+        eprintln!("Set ORBSI_TEST_MIHOMO to exercise live hot-reload routing test");
+        return;
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control = format!("127.0.0.1:{}", tcp_port());
+    let mixed = tcp_port();
+    let dns_port = tcp_port();
+    let local_dns_addr = local_dns().await;
+    let source = format!(
+        r#"
+proxies:
+  - {{ name: node-a, type: http, server: 127.0.0.1, port: {} }}
+proxy-groups:
+  - {{ name: Orbsi, type: select, proxies: [node-a] }}
+"#,
+        upstream.local_addr().unwrap().port()
+    );
+
+    let build_cfg = |user_rules: Vec<UserRule>| -> Value {
+        let built = build_runtime_config_with_policy(
+            &source,
+            &RuntimeConfigOptions {
+                controller_addr: control.clone(),
+                controller_secret: "test".into(),
+                mode: ProxyMode::Rule,
+                tun_enable: true,
+                ipv6: false,
+                override_dns: false,
+                selected_node: Some("node-a".into()),
+                global_rules_yaml: Some(DEFAULT_GLOBAL_RULES_YAML.into()),
+                ai_outlet: None,
+            },
+            &RuntimePolicyOverrides {
+                block_ads: true,
+                local_proxy_port: Some(mixed),
+                allow_lan: false,
+                user_rules,
+            },
+        )
+        .unwrap();
+        built.prepare_home(dir).unwrap();
+        let mut cfg: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
+        assert_eq!(cfg["find-process-mode"], json!("off"));
+        assert_eq!(cfg["mixed-port"], json!(mixed));
+        assert_eq!(cfg["bind-address"], json!("127.0.0.1"));
+        cfg["tun"] = json!({"enable": false});
+        cfg["log-level"] = json!("info");
+        cfg["dns"] = json!({
+            "enable": true, "use-hosts": false, "use-system-hosts": false, "ipv6": false,
+            "enhanced-mode": "fake-ip", "fake-ip-range": "198.18.0.1/16",
+            "listen": format!("127.0.0.1:{dns_port}"), "nameserver": [local_dns_addr.clone()]
+        });
+        for provider in cfg["rule-providers"].as_object_mut().unwrap().values_mut() {
+            if provider.get("type").and_then(|v| v.as_str()) == Some("http") {
+                provider["url"] = json!("http://127.0.0.1:1/unavailable");
+                provider["proxy"] = json!("DIRECT");
+            }
+        }
+        cfg
+    };
+
+    let config = dir.join("config.yaml");
+    let cfg = build_cfg(vec![]);
+    fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let log = dir.join("core.log");
+    let output = fs::File::create(&log).unwrap();
+    let _core = Core(
+        Command::new(&binary)
+            .arg("-d")
+            .arg(dir)
+            .arg("-f")
+            .arg(&config)
+            .stdout(output.try_clone().unwrap())
+            .stderr(Stdio::from(output))
+            .spawn()
+            .unwrap(),
+    );
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if http
+            .get(format!("http://{control}/version"))
+            .bearer_auth("test")
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "mihomo controller did not start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 1. Open live TCP connection and verify DELETE /connections/{id} closes it cleanly.
+    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", mixed))
+        .await
+        .unwrap();
+    client
+        .write_all(b"CONNECT api.openai.com:18443 HTTP/1.1\r\nHost: api.openai.com:18443\r\n\r\n")
+        .await
+        .unwrap();
+    let (server, _) = upstream.accept().await.unwrap();
+    let mut server = BufReader::new(server);
+    let mut line = String::new();
+    server.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("CONNECT api.openai.com:18443 "), "{line}");
+    server
+        .get_mut()
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await
+        .unwrap();
+    let mut c_lines = BufReader::new(&mut client).lines();
+    assert!(c_lines.next_line().await.unwrap().unwrap().contains(" 200 "));
+    while !c_lines.next_line().await.unwrap().unwrap().is_empty() {}
+
+    let raw_conns = http
+        .get(format!("http://{control}/connections"))
+        .bearer_auth("test")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let traces = orbsi_core::mihomo::parse_connections_json(&raw_conns, 20).unwrap();
+    let active = traces
+        .iter()
+        .find(|t| t.target == "api.openai.com:18443")
+        .expect("active api.openai.com connection must appear");
+    http.delete(format!("http://{control}/connections/{}", active.id))
+        .bearer_auth("test")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    drop(client);
+    drop(server);
+
+    // 2. Hot-reload via PUT /configs?force=false adding UserRule Reject for openai.com
+    let reject_cfg = build_cfg(vec![
+        UserRule::new(
+            UserRuleKind::DomainSuffix,
+            "openai.com",
+            UserRuleAction::Reject,
+        )
+        .unwrap(),
+    ]);
+    http.put(format!("http://{control}/configs?force=false"))
+        .bearer_auth("test")
+        .json(&json!({"payload": reject_cfg.to_string()}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let log_start = fs::metadata(&log).unwrap().len() as usize;
+    let mut blocked = tokio::net::TcpStream::connect(("127.0.0.1", mixed))
+        .await
+        .unwrap();
+    blocked
+        .write_all(b"CONNECT api.openai.com:18443 HTTP/1.1\r\nHost: api.openai.com:18443\r\n\r\n")
+        .await
+        .unwrap();
+    // Wait briefly and confirm the upstream proxy never received this connection & log records REJECT
+    let reject_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let bytes = fs::read(&log).unwrap();
+        let tail = String::from_utf8_lossy(&bytes[log_start..]);
+        if tail.contains("api.openai.com:18443") && tail.contains("using REJECT") {
+            break;
+        }
+        assert!(
+            Instant::now() < reject_deadline,
+            "expected hot-reloaded UserRule REJECT in log: {tail}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), upstream.accept())
+            .await
+            .is_err(),
+        "rejected domain must not reach upstream proxy"
+    );
+
+    // 3. Hot-reload back to PROXY and verify immediate recovery without restarting Mihomo
+    let proxy_cfg = build_cfg(vec![
+        UserRule::new(
+            UserRuleKind::DomainSuffix,
+            "openai.com",
+            UserRuleAction::Proxy,
+        )
+        .unwrap(),
+    ]);
+    http.put(format!("http://{control}/configs?force=false"))
+        .bearer_auth("test")
+        .json(&json!({"payload": proxy_cfg.to_string()}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        check_tcp(mixed, &upstream, &http, &control),
+    )
+    .await
+    .unwrap();
+    eprintln!("Live hot-reload UserRule (PROXY -> REJECT -> PROXY) + DELETE /connections OK");
+}

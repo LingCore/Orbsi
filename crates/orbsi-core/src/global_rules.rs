@@ -1,6 +1,7 @@
 use serde_yaml_ng::{Mapping, Value};
 use std::sync::OnceLock;
 
+use crate::config::UserRule;
 use crate::core_binary::sha256_hex;
 
 /// The shared widget endpoint stays on one stable outlet across browser tabs.
@@ -386,6 +387,17 @@ pub fn apply_global_rules_with_ai_to_mapping(
     primary_group: &str,
     ai_group: Option<&str>,
 ) -> Result<(), String> {
+    apply_global_rules_with_options(map, global_rules_yaml, primary_group, ai_group, true)
+}
+
+/// Same as [`apply_global_rules_with_ai_to_mapping`], with optional ad-blocking control (`block_ads`).
+pub fn apply_global_rules_with_options(
+    map: &mut Mapping,
+    global_rules_yaml: &str,
+    primary_group: &str,
+    ai_group: Option<&str>,
+    block_ads: bool,
+) -> Result<(), String> {
     let trimmed = global_rules_yaml.trim().trim_start_matches('\u{feff}');
     if trimmed.is_empty() {
         return Err("全局规则文件 global-rules.yaml 为空，请检查或在设置中恢复默认".to_string());
@@ -435,6 +447,7 @@ pub fn apply_global_rules_with_ai_to_mapping(
     let mut compiler = RuleCompiler {
         primary_group,
         ai_group,
+        block_ads,
         providers: &mut providers,
         sub_rules: &mut compiled_sub_rules,
     };
@@ -494,6 +507,7 @@ const BUILTIN_DESKTOP_AI_PROCS: &[&str] = &[
 struct RuleCompiler<'a> {
     primary_group: &'a str,
     ai_group: Option<&'a str>,
+    block_ads: bool,
     providers: &'a mut Mapping,
     sub_rules: &'a mut Mapping,
 }
@@ -543,6 +557,10 @@ impl<'a> RuleCompiler<'a> {
 
         while i < raw_strs.len() {
             let rule = raw_strs[i];
+            if !self.block_ads && rule.eq_ignore_ascii_case("RULE-SET,ads,REJECT") {
+                i += 1;
+                continue;
+            }
             if should_skip_process_rule(rule, has_dedicated_ai) {
                 i += 1;
                 continue;
@@ -870,17 +888,52 @@ fn should_skip_process_rule(rule: &str, has_dedicated_ai: bool) -> bool {
     if is_os_unreachable_process(proc_name) {
         return true;
     }
-    // In single-outlet mode (`AI == primary_group`), built-in AI desktop process rules sitting
-    // above ads/cn_domain force an OS socket-table scan (~1.2 ms/conn) on every non-AI TCP
-    // connection even though all explicit AI/telemetry domains and overseas fallback already
-    // route to the same primary_group. Keep them whenever a dedicated AI outlet is active.
+    // In single-outlet mode (`AI == primary_group`), built-in AI desktop process rules force an
+    // OS socket-table scan (~1.2 ms/conn) on every connection even though all explicit AI/telemetry
+    // domains already route to `primary_group` and reject QUIC UDP/443. Keep them whenever a
+    // dedicated AI outlet is active (where process rules isolate desktop AI apps onto `Orbsi-AI`).
     if !has_dedicated_ai
-        && target.trim() == "AI"
+        && matches!(target.trim(), "AI" | "REJECT")
         && BUILTIN_DESKTOP_AI_PROCS.contains(&proc_name)
     {
         return true;
     }
     false
+}
+
+/// Prepends structured user override rules at index 0 of `map["rules"]` so they take top
+/// precedence over both built-in `global-rules.yaml` and subscription rules, while keeping
+/// `global-rules.yaml` unmodified for automatic template upgrades.
+pub fn prepend_user_rules_to_mapping(
+    map: &mut Mapping,
+    user_rules: &[UserRule],
+    primary_group: &str,
+    ai_group: Option<&str>,
+) {
+    if user_rules.is_empty() {
+        return;
+    }
+    let mut prefix_rules: Vec<Value> = Vec::with_capacity(user_rules.len() * 2);
+    for rule in user_rules {
+        let raw = rule.to_mihomo_rule();
+        if let Some((prefix, outlet, flags)) = outlet_action(&raw) {
+            let target = match outlet {
+                RuleOutlet::Proxy => primary_group,
+                RuleOutlet::Ai => ai_group.unwrap_or(primary_group),
+            };
+            prefix_rules.push(Value::String(format!("{prefix},{target}{flags}")));
+            prefix_rules.push(Value::String(udp_fail_closed_guard(prefix, flags)));
+        } else {
+            prefix_rules.push(Value::String(raw));
+        }
+    }
+    let key = Value::String("rules".into());
+    if let Some(Value::Sequence(existing)) = map.get_mut(&key) {
+        prefix_rules.append(existing);
+        *existing = prefix_rules;
+    } else {
+        map.insert(key, Value::Sequence(prefix_rules));
+    }
 }
 
 /// Split from the right so nested logic and regex commas stay intact. A SUB-RULE
@@ -1136,5 +1189,82 @@ sub-rules:
         let err = apply_global_rules_to_mapping(&mut map, "rules: [", "Orbsi")
             .expect_err("broken yaml must error");
         assert!(err.contains("global-rules.yaml"));
+    }
+
+    #[test]
+    fn single_outlet_skips_builtin_ai_process_rules_and_honors_block_ads_and_user_rules() {
+        let mut map = Mapping::new();
+        apply_global_rules_with_options(
+            &mut map,
+            DEFAULT_GLOBAL_RULES_YAML,
+            "Orbsi",
+            None,
+            false,
+        )
+        .expect("single-outlet rules with ads off should compile");
+
+        let rules = map["rules"].as_sequence().unwrap();
+        // No PROCESS-NAME should leak into single-outlet desktop rules or sub-rules
+        assert!(
+            !rules
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| s.contains("PROCESS-NAME"))),
+            "single-outlet top rules must not include PROCESS-NAME"
+        );
+        if let Some(sub) = map.get("sub-rules").and_then(|v| v.as_mapping()) {
+            for (_, seq) in sub {
+                for item in seq.as_sequence().unwrap() {
+                    assert!(
+                        !item.as_str().is_some_and(|s| s.contains("PROCESS-NAME")),
+                        "single-outlet sub-rules must not include PROCESS-NAME: {item:?}"
+                    );
+                }
+            }
+        }
+        // block_ads = false omits RULE-SET,ads,REJECT
+        assert!(
+            !rules
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| s.contains("RULE-SET,ads,REJECT"))),
+            "block_ads=false must omit ads reject rule"
+        );
+
+        // User rules prepend above global rules with UDP guard for PROXY/AI only
+        let user_rules = vec![
+            crate::config::UserRule::new(
+                crate::config::UserRuleKind::DomainSuffix,
+                "corp.local.test",
+                crate::config::UserRuleAction::Direct,
+            )
+            .unwrap(),
+            crate::config::UserRule::new(
+                crate::config::UserRuleKind::Domain,
+                "special.example.com",
+                crate::config::UserRuleAction::Proxy,
+            )
+            .unwrap(),
+            crate::config::UserRule::new(
+                crate::config::UserRuleKind::DomainSuffix,
+                "custom-ai.example.com",
+                crate::config::UserRuleAction::Ai,
+            )
+            .unwrap(),
+        ];
+        prepend_user_rules_to_mapping(&mut map, &user_rules, "Orbsi", Some("Orbsi-AI"));
+        let updated = map["rules"].as_sequence().unwrap();
+        assert_eq!(updated[0].as_str(), Some("DOMAIN-SUFFIX,corp.local.test,DIRECT"));
+        assert_eq!(updated[1].as_str(), Some("DOMAIN,special.example.com,Orbsi"));
+        assert_eq!(
+            updated[2].as_str(),
+            Some("AND,((NETWORK,UDP),(DOMAIN,special.example.com)),REJECT")
+        );
+        assert_eq!(
+            updated[3].as_str(),
+            Some("DOMAIN-SUFFIX,custom-ai.example.com,Orbsi-AI")
+        );
+        assert_eq!(
+            updated[4].as_str(),
+            Some("AND,((NETWORK,UDP),(DOMAIN-SUFFIX,custom-ai.example.com)),REJECT")
+        );
     }
 }
