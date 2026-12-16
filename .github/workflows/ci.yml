@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build macOS app bundle and verify signature (also stages Mihomo + helper)
+        run: |
+          ./scripts/run-macos.sh --no-open
+          plutil -lint target/apps/Orbsi.app/Contents/Info.plist
+          codesign --verify --deep --strict target/apps/Orbsi.app
+
+      - name: Verify manifests, compile all targets, run workspace tests & clippy
+        run: ./scripts/verify.sh
+
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download and verify Mihomo core for routing integration tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content 'core/core-manifest.json' -Raw | ConvertFrom-Json
+          $url = "https://github.com/MetaCubeX/mihomo/releases/download/$($manifest.version)/$($manifest.asset_name)"
+          $zip = Join-Path $env:RUNNER_TEMP $manifest.asset_name
+          $extract = Join-Path $env:RUNNER_TEMP 'mihomo-extract'
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
+          Expand-Archive -Path $zip -DestinationPath $extract -Force
+          $exe = Get-ChildItem -Path $extract -Filter '*.exe' -Recurse | Select-Object -First 1
+          if (-not $exe) { throw 'mihomo exe not found inside archive' }
+          Copy-Item -LiteralPath $exe.FullName -Destination 'core/mihomo.exe' -Force
+          $actual = (Get-FileHash -LiteralPath 'core/mihomo.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $manifest.sha256.ToLowerInvariant()) {
+            throw "SHA-256 mismatch: expected $($manifest.sha256), got $actual"
+          }
+
+      - name: Check, test, and clippy workspace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo check --locked --workspace --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

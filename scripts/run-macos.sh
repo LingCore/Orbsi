@@ -35,7 +35,9 @@ strip -x "$app/Contents/MacOS/Orbsi"
 helper="$app/Contents/Resources/core/orbsi-helper"
 install -m 0755 "$target_dir/orbsi-helper" "$helper"
 strip -x "$helper"
-iconset=$(mktemp -d)/Orbsi.iconset
+icon_tmp=$(mktemp -d)
+trap 'rm -rf "$icon_tmp"' EXIT
+iconset="$icon_tmp/Orbsi.iconset"
 mkdir "$iconset"
 for size in 16 32 128 256; do
     sips -z "$size" "$size" assets/orbsi-256.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
@@ -43,8 +45,11 @@ done
 cp "$iconset/icon_32x32.png" "$iconset/icon_16x16@2x.png"
 cp "$iconset/icon_256x256.png" "$iconset/icon_128x128@2x.png"
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/Orbsi.icns"
-rm -r "$(dirname "$iconset")"
-cat > "$app/Contents/Info.plist" <<'PLIST'
+app_version=$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)
+app_build=$(sed -nE 's/^[[:space:]]*"build":[[:space:]]*([0-9]+).*/\1/p' crates/orbsi-ui/nsh.json | head -n 1)
+: "${app_version:?Failed to read version from Cargo.toml}"
+: "${app_build:?Failed to read build from crates/orbsi-ui/nsh.json}"
+cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>dev.lingcore.orbsi</string>
@@ -52,8 +57,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>Orbsi</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>Orbsi.icns</string>
-<key>CFBundleShortVersionString</key><string>0.3.0</string>
-<key>CFBundleVersion</key><string>12</string>
+<key>CFBundleShortVersionString</key><string>${app_version}</string>
+<key>CFBundleVersion</key><string>${app_build}</string>
 <key>CFBundleURLTypes</key>
 <array>
   <dict>

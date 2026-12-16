@@ -61,6 +61,14 @@ foreach ($b in $requiredBins) {
 $coreExe = Join-Path $root 'core\mihomo.exe'
 $coreManifest = Join-Path $root 'core\core-manifest.json'
 if (-not (Test-Path -LiteralPath $coreExe)) { throw "Missing Mihomo core: $coreExe" }
+if (-not (Test-Path -LiteralPath $coreManifest)) { throw "Missing Mihomo manifest: $coreManifest" }
+$manifestData = Get-Content -LiteralPath $coreManifest -Raw | ConvertFrom-Json
+$actualCoreHash = (Get-FileHash -LiteralPath $coreExe -Algorithm SHA256).Hash.ToLowerInvariant()
+$actualCoreSize = (Get-Item -LiteralPath $coreExe).Length
+if ($actualCoreHash -ne $manifestData.sha256.ToLowerInvariant() -or $actualCoreSize -ne [int64]$manifestData.size) {
+    throw "Mihomo core mismatch against core-manifest.json: expected $($manifestData.sha256) ($($manifestData.size) B), got $actualCoreHash ($actualCoreSize B)"
+}
+Write-Host ("  [OK] Core SHA  : {0} ({1:N2} MB)" -f $actualCoreHash.Substring(0, 16), ($actualCoreSize / 1MB))
 
 # Clean & stage dist\Orbsi
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
