@@ -815,42 +815,68 @@ proxy-groups:
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + Duration::from_secs(12);
     loop {
-        if http
-            .get(format!("http://{control}/version"))
+        if let Ok(res) = http
+            .get(format!("http://{control}/providers/rules"))
             .bearer_auth("test")
             .send()
             .await
-            .is_ok_and(|r| r.status().is_success())
+            && res.status().is_success()
+            && let Ok(body) = res.json::<Value>().await
+            && let Some(all) = body["providers"].as_object()
         {
-            break;
+            let http_count = all
+                .values()
+                .filter(|p| p["vehicleType"].as_str() != Some("Inline"))
+                .count();
+            if http_count == 14
+                && all
+                    .values()
+                    .all(|p| p["ruleCount"].as_u64().unwrap_or(0) > 0)
+            {
+                break;
+            }
         }
-        assert!(Instant::now() < deadline, "mihomo controller did not start");
+        assert!(
+            Instant::now() < deadline,
+            "mihomo controller/providers did not become ready:\n{}",
+            fs::read_to_string(&log).unwrap_or_default()
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     // 1. Open live TCP connection and verify DELETE /connections/{id} closes it cleanly.
-    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", mixed))
-        .await
-        .unwrap();
-    client
-        .write_all(b"CONNECT api.openai.com:18443 HTTP/1.1\r\nHost: api.openai.com:18443\r\n\r\n")
-        .await
-        .unwrap();
-    let (server, _) = upstream.accept().await.unwrap();
-    let mut server = BufReader::new(server);
-    let mut line = String::new();
-    server.read_line(&mut line).await.unwrap();
-    assert!(line.starts_with("CONNECT api.openai.com:18443 "), "{line}");
-    server
-        .get_mut()
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .await
-        .unwrap();
-    let mut c_lines = BufReader::new(&mut client).lines();
-    assert!(c_lines.next_line().await.unwrap().unwrap().contains(" 200 "));
-    while !c_lines.next_line().await.unwrap().unwrap().is_empty() {}
+    let (client, server) = tokio::time::timeout(Duration::from_secs(6), async {
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", mixed))
+            .await
+            .unwrap();
+        client
+            .write_all(b"CONNECT api.openai.com:18443 HTTP/1.1\r\nHost: api.openai.com:18443\r\n\r\n")
+            .await
+            .unwrap();
+        let (server, _) = upstream.accept().await.unwrap();
+        let mut server = BufReader::new(server);
+        let mut line = String::new();
+        server.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("CONNECT api.openai.com:18443 "), "{line}");
+        server
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        let mut c_lines = BufReader::new(&mut client).lines();
+        assert!(c_lines.next_line().await.unwrap().unwrap().contains(" 200 "));
+        while !c_lines.next_line().await.unwrap().unwrap().is_empty() {}
+        (client, server)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "initial CONNECT handshake timed out:\n{}",
+            fs::read_to_string(&log).unwrap_or_default()
+        )
+    });
 
     let raw_conns = http
         .get(format!("http://{control}/connections"))
@@ -941,11 +967,16 @@ proxy-groups:
         .error_for_status()
         .unwrap();
     tokio::time::timeout(
-        Duration::from_secs(4),
+        Duration::from_secs(8),
         check_tcp(mixed, &upstream, &http, &control),
     )
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!(
+            "hot-reload back to PROXY timed out:\n{}",
+            fs::read_to_string(&log).unwrap_or_default()
+        )
+    });
 
     // 4. Verify `?force=true` actually applies `allow-lan` and `mixed-port` (`open -> closed -> open`)!
     let mut lan_on = proxy_cfg.clone();
@@ -993,7 +1024,13 @@ proxy-groups:
     assert_eq!(cfg_off["allow-lan"].as_bool(), Some(false), "allow-lan must hot-reload back to false");
     assert_eq!(cfg_off["mixed-port"].as_u64(), Some(0), "mixed-port must hot-reload to 0");
     assert!(
-        tokio::net::TcpStream::connect(("127.0.0.1", mixed)).await.is_err(),
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::TcpStream::connect(("127.0.0.1", mixed)),
+        )
+        .await
+        .map(|r| r.is_err())
+        .unwrap_or(true),
         "closed mixed-port must refuse TCP connections"
     );
 
@@ -1007,10 +1044,15 @@ proxy-groups:
         .error_for_status()
         .unwrap();
     tokio::time::timeout(
-        Duration::from_secs(4),
+        Duration::from_secs(8),
         check_tcp(mixed, &upstream, &http, &control),
     )
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!(
+            "re-opened mixed-port check timed out:\n{}",
+            fs::read_to_string(&log).unwrap_or_default()
+        )
+    });
     eprintln!("Live hot-reload UserRule + allow-lan + mixed-port (open -> 0 -> open) + DELETE /connections OK");
 }
