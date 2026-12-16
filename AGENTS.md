@@ -15,7 +15,7 @@ Orbsi is a three-platform (Windows x64, macOS Apple Silicon, Android ARM64) pure
 
 1. **Pure TUN, zero system-proxy mutation**: Never modify OS system proxy settings (read-only conflict detection only).
 2. **Privileged helper containment (`orbsi-helper`)**:
-   - Fail closed on identity/path checks: verify peer UID/PID (`getpeereid` + `LOCAL_PEERPID`) on macOS and peer SID + PID (`GetExtendedTcpTable` with `ESTAB` + remote listen port) on Windows; reject missing owner identity or profile root.
+   - Fail closed on identity/path checks: verify peer UID/PID (`getpeereid` + `LOCAL_PEERPID`) over Unix domain sockets on macOS, and kernel Protected SDDL DACL (`D:P(A;;GA;;;SY)(A;;GRGW;;;<owner_sid>)`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`) + `GetNamedPipeClientProcessId` + token SID verification over Named Pipe `\\.\pipe\OrbsiTunHelper` on Windows; reject missing owner identity or profile root.
    - Never follow symlinks, hardlinks, or NTFS reparse points as root/LocalSystem. Use `openat(..., O_NOFOLLOW)` + `fstat` (`S_ISREG && st_nlink == 1 && st_uid == 0`) + `fchown` on macOS; verify `FILE_ATTRIBUTE_REPARSE_POINT`, `GetFinalPathNameByHandleW`, and `nNumberOfLinks == 1` on Windows.
    - Serialize `start_core` / `stop_core` so concurrent requests cannot orphan a privileged Mihomo process, and always verify Mihomo SHA-256 against compiled-in pins before install and spawn.
    - Never trust `ProgramFiles` env vars when elevated (use `SHGetKnownFolderPath`) and strictly validate Windows SID syntax before writing SCM service commands.

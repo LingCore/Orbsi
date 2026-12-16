@@ -1799,6 +1799,12 @@ impl ProxyEngine {
 
     #[cfg(not(target_os = "macos"))]
     async fn helper_ping(&self, port: u16) -> Result<HelperPingResponse, String> {
+        #[cfg(windows)]
+        if port == 0 {
+            return tokio::task::spawn_blocking(crate::win_net::helper_ping)
+                .await
+                .map_err(|e| format!("检测 TUN 服务线程异常: {e}"))?;
+        }
         let resp = self
             .http
             .get(format!("http://127.0.0.1:{port}/ping"))
@@ -1840,6 +1846,14 @@ impl ProxyEngine {
         home_dir: &Path,
         config_path: &Path,
     ) -> Result<u32, String> {
+        #[cfg(windows)]
+        if port == 0 {
+            let home = home_dir.to_path_buf();
+            let cfg = config_path.to_path_buf();
+            return tokio::task::spawn_blocking(move || crate::win_net::helper_start(&home, &cfg))
+                .await
+                .map_err(|e| format!("请求 TUN 服务启动线程异常: {e}"))?;
+        }
         let req = HelperStartRequest {
             home_dir: home_dir.to_string_lossy().into_owned(),
             config_path: config_path.to_string_lossy().into_owned(),
@@ -1923,6 +1937,12 @@ impl ProxyEngine {
 
     #[cfg(not(target_os = "macos"))]
     async fn helper_stop(&self, port: u16) -> Result<(), String> {
+        #[cfg(windows)]
+        if port == 0 {
+            return tokio::task::spawn_blocking(crate::win_net::helper_stop)
+                .await
+                .map_err(|e| format!("停止 TUN 服务线程异常: {e}"))?;
+        }
         let resp = self
             .http
             .post(format!("http://127.0.0.1:{port}/stop"))

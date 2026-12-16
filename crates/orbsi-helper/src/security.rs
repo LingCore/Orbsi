@@ -202,6 +202,24 @@ pub fn is_valid_windows_sid(sid: &str) -> bool {
     count >= 2
 }
 
+/// Builds a Protected SDDL DACL for the Windows `OrbsiTunHelper` Named Pipe.
+///
+/// - Production `--service` mode (`console_mode == false`): grants `LocalSystem` (`SY`)
+///   full control (`GA`) and grants ONLY the installed `owner_sid` read/write (`GRGW`),
+///   so non-owner users, AppContainers, browsers, and network peers are rejected by the kernel
+///   and even the owner cannot create additional pipe instances.
+/// - Isolated `--console` self-test mode (`console_mode == true`): grants `owner_sid` `GA`
+///   so the non-elevated test harness process can spawn subsequent pipe instances while
+///   still blocking all other local users.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn build_windows_pipe_sddl(owner_sid: &str, console_mode: bool) -> Result<String, String> {
+    if !is_valid_windows_sid(owner_sid) {
+        return Err("无效的用户 SID，无法生成 Named Pipe 安全描述符".to_string());
+    }
+    let owner_rights = if console_mode { "GA" } else { "GRGW" };
+    Ok(format!("D:P(A;;GA;;;SY)(A;;{owner_rights};;;{owner_sid})"))
+}
+
 /// Verifies that canonicalized `home` and `cfg` paths live strictly inside canonical `allowed`
 /// with no `ParentDir` components.
 pub fn validate_contained_paths(
@@ -331,6 +349,21 @@ mod tests {
         assert!(!is_valid_windows_sid("S-1-5-21-1000\" --core \"C:\\evil.exe"));
         assert!(!is_valid_windows_sid("S-1-5-21-1000\\..\\evil"));
         assert!(!is_valid_windows_sid("S-1-5-21-abc"));
+
+        let prod_sddl =
+            build_windows_pipe_sddl("S-1-5-21-3623811015-3361044348-30300820-1013", false)
+                .unwrap();
+        assert_eq!(
+            prod_sddl,
+            "D:P(A;;GA;;;SY)(A;;GRGW;;;S-1-5-21-3623811015-3361044348-30300820-1013)"
+        );
+        let test_sddl =
+            build_windows_pipe_sddl("S-1-5-21-3623811015-3361044348-30300820-1013", true).unwrap();
+        assert_eq!(
+            test_sddl,
+            "D:P(A;;GA;;;SY)(A;;GA;;;S-1-5-21-3623811015-3361044348-30300820-1013)"
+        );
+        assert!(build_windows_pipe_sddl("S-1-5-21-1000)(A;;GA;;;WD)", false).is_err());
     }
 
     #[test]

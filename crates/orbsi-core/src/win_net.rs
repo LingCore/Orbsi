@@ -1,9 +1,15 @@
 #[cfg(windows)]
+use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(windows)]
 use std::path::Path;
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use crate::helper_proto::{
-    HELPER_PORT_REG_VALUE, HELPER_RUNTIME_REG_SUBKEY, HELPER_SERVICE_NAME,
+    HelperPingResponse, HelperStartRequest, HelperStartResponse, HelperStopResponse,
+    HELPER_PORT_REG_VALUE, HELPER_PROTOCOL_VERSION, HELPER_RUNTIME_REG_SUBKEY,
+    HELPER_SERVICE_NAME, WINDOWS_HELPER_PIPE_NAME,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,14 +109,16 @@ pub fn current_user_sid() -> Result<String, String> {
     Err("仅支持 Windows".to_string())
 }
 
-/// Reads the volatile registry port published by `OrbsiTunHelper` and checks SCM state.
-/// Verifies SCM actually reports `SERVICE_RUNNING` before trusting the volatile registry port
-/// so a crashed helper can never be impersonated on a stale port.
+/// Checks SCM state and the Windows Named Pipe (`\\.\pipe\OrbsiTunHelper`) exposed by
+/// `OrbsiTunHelper`. Falls back to the legacy volatile registry port only when upgrading from
+/// a pre-Named-Pipe helper service so existing installations keep working seamlessly.
 #[cfg(windows)]
 pub fn query_helper_state() -> HelperServiceState {
     match query_helper_scm_status() {
         Some(true) => {
-            if let Some(port) = read_helper_runtime_port() {
+            if helper_pipe_exists(WINDOWS_HELPER_PIPE_NAME) {
+                HelperServiceState::Running { port: 0 }
+            } else if let Some(port) = read_helper_runtime_port() {
                 HelperServiceState::Running { port }
             } else {
                 HelperServiceState::InstalledStopped
@@ -119,6 +127,390 @@ pub fn query_helper_state() -> HelperServiceState {
         Some(false) => HelperServiceState::InstalledStopped,
         None => HelperServiceState::NotInstalled,
     }
+}
+
+/// Checks whether a Named Pipe server is currently listening at `pipe_name`.
+#[cfg(windows)]
+pub fn helper_pipe_exists(pipe_name: &str) -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_SEM_TIMEOUT};
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+    let pipe_w = to_wide(pipe_name);
+    let ok = unsafe { WaitNamedPipeW(pipe_w.as_ptr(), 1) };
+    if ok != 0 {
+        return true;
+    }
+    unsafe { GetLastError() == ERROR_SEM_TIMEOUT }
+}
+
+#[cfg(windows)]
+struct PipeEvent(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl PipeEvent {
+    fn new_manual_reset() -> io::Result<Self> {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(h))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PipeEvent {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ClientPipe {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    deadline: Instant,
+}
+
+#[cfg(windows)]
+impl Drop for ClientPipe {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl ClientPipe {
+    fn connect(pipe_name: &str, timeout: Duration) -> Result<Self, String> {
+        use windows_sys::Win32::Foundation::{
+            GetLastError, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+            SECURITY_SQOS_PRESENT,
+        };
+        use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+        let pipe_w = to_wide(pipe_name);
+        let deadline = Instant::now() + timeout;
+        loop {
+            let handle = unsafe {
+                CreateFileW(
+                    pipe_w.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    std::ptr::null_mut(),
+                )
+            };
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                return Ok(Self { handle, deadline });
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_PIPE_BUSY {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("连接 TUN Named Pipe 服务超时".to_string());
+                }
+                let wait_ms = remaining.as_millis().clamp(1, 500) as u32;
+                let _ = unsafe { WaitNamedPipeW(pipe_w.as_ptr(), wait_ms) };
+                continue;
+            }
+            return Err(format!("连接 TUN Named Pipe 服务失败 (Win32 error {err})"));
+        }
+    }
+
+    fn remaining_ms(&self) -> io::Result<u32> {
+        let rem = self.deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "TUN Named Pipe 请求超时",
+            ));
+        }
+        Ok(rem.as_millis().min(u32::MAX as u128) as u32)
+    }
+}
+
+#[cfg(windows)]
+impl Read for &ClientPipe {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use windows_sys::Win32::Foundation::{
+            GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, WAIT_OBJECT_0,
+        };
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let wait_ms = self.remaining_ms()?;
+        let ev = PipeEvent::new_manual_reset()?;
+        let mut ov = OVERLAPPED {
+            hEvent: ev.0,
+            ..Default::default()
+        };
+        let to_read = buf.len().min(u32::MAX as usize) as u32;
+        let mut read_bytes: u32 = 0;
+        let ok = unsafe {
+            ReadFile(
+                self.handle,
+                buf.as_mut_ptr(),
+                to_read,
+                &mut read_bytes,
+                &mut ov,
+            )
+        };
+        if ok != 0 {
+            return Ok(read_bytes as usize);
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_BROKEN_PIPE {
+            return Ok(0);
+        }
+        if err != ERROR_IO_PENDING {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+        let wait = unsafe { WaitForSingleObject(ev.0, wait_ms) };
+        if wait == WAIT_OBJECT_0 {
+            if unsafe { GetOverlappedResult(self.handle, &ov, &mut read_bytes, 0) } != 0 {
+                return Ok(read_bytes as usize);
+            }
+            let rerr = unsafe { GetLastError() };
+            if rerr == ERROR_BROKEN_PIPE {
+                return Ok(0);
+            }
+            return Err(io::Error::from_raw_os_error(rerr as i32));
+        }
+        unsafe {
+            CancelIoEx(self.handle, &ov);
+            let mut dummy: u32 = 0;
+            GetOverlappedResult(self.handle, &ov, &mut dummy, 1);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "读取 TUN Named Pipe 响应超时",
+        ))
+    }
+}
+
+#[cfg(windows)]
+impl Write for &ClientPipe {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_IO_PENDING, WAIT_OBJECT_0};
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let wait_ms = self.remaining_ms()?;
+        let ev = PipeEvent::new_manual_reset()?;
+        let mut ov = OVERLAPPED {
+            hEvent: ev.0,
+            ..Default::default()
+        };
+        let to_write = buf.len().min(u32::MAX as usize) as u32;
+        let mut written: u32 = 0;
+        let ok = unsafe {
+            WriteFile(
+                self.handle,
+                buf.as_ptr(),
+                to_write,
+                &mut written,
+                &mut ov,
+            )
+        };
+        if ok != 0 {
+            return Ok(written as usize);
+        }
+        let err = unsafe { GetLastError() };
+        if err != ERROR_IO_PENDING {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+        let wait = unsafe { WaitForSingleObject(ev.0, wait_ms) };
+        if wait == WAIT_OBJECT_0 {
+            if unsafe { GetOverlappedResult(self.handle, &ov, &mut written, 0) } != 0 {
+                return Ok(written as usize);
+            }
+            return Err(io::Error::from_raw_os_error(unsafe { GetLastError() } as i32));
+        }
+        unsafe {
+            CancelIoEx(self.handle, &ov);
+            let mut dummy: u32 = 0;
+            GetOverlappedResult(self.handle, &ov, &mut dummy, 1);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "发送 TUN Named Pipe 请求超时",
+        ))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub fn send_pipe_http_raw(
+    pipe_name: &str,
+    raw_request: &[u8],
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), String> {
+    let pipe = ClientPipe::connect(pipe_name, timeout)?;
+    let mut writer = &pipe;
+    writer
+        .write_all(raw_request)
+        .map_err(|e| format!("发送 TUN 服务请求失败: {e}"))?;
+    let _ = writer.flush();
+
+    let mut reader = BufReader::new(&pipe);
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("读取 TUN 服务响应状态失败: {e}"))?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| "TUN 服务返回无效 HTTP 响应".to_string())?;
+
+    let mut content_len: Option<usize> = None;
+    loop {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("读取 TUN 服务响应头失败: {e}"))?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_len = v.trim().parse::<usize>().ok();
+        }
+    }
+
+    let mut resp_body = Vec::new();
+    if let Some(len) = content_len {
+        let capped = len.min(256 * 1024);
+        resp_body.resize(capped, 0);
+        reader
+            .read_exact(&mut resp_body)
+            .map_err(|e| format!("读取 TUN 服务响应体失败: {e}"))?;
+    } else {
+        reader
+            .take(256 * 1024)
+            .read_to_end(&mut resp_body)
+            .map_err(|e| format!("读取 TUN 服务响应失败: {e}"))?;
+    }
+
+    Ok((status, resp_body))
+}
+
+#[cfg(windows)]
+fn send_pipe_http(
+    pipe_name: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), String> {
+    let payload = body.unwrap_or(&[]);
+    let header = if payload.is_empty() {
+        format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    } else {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+    };
+    let mut raw = Vec::with_capacity(header.len() + payload.len());
+    raw.extend_from_slice(header.as_bytes());
+    raw.extend_from_slice(payload);
+    send_pipe_http_raw(pipe_name, &raw, timeout)
+}
+
+#[cfg(windows)]
+pub fn helper_ping_at(pipe_name: &str) -> Result<HelperPingResponse, String> {
+    let (status, body) = send_pipe_http(pipe_name, "GET", "/ping", None, Duration::from_secs(2))?;
+    if status != 200 {
+        return Err(format!("TUN 服务拒绝访问 (HTTP {status})"));
+    }
+    let parsed: HelperPingResponse =
+        serde_json::from_slice(&body).map_err(|e| format!("解析 TUN 服务状态失败: {e}"))?;
+    if parsed.version != HELPER_PROTOCOL_VERSION {
+        return Err("TUN 服务协议版本不匹配，需要重新安装".to_string());
+    }
+    Ok(parsed)
+}
+
+#[cfg(windows)]
+pub fn helper_ping() -> Result<HelperPingResponse, String> {
+    helper_ping_at(WINDOWS_HELPER_PIPE_NAME)
+}
+
+#[cfg(windows)]
+pub fn helper_start_at(pipe_name: &str, req: &HelperStartRequest) -> Result<u32, String> {
+    let payload =
+        serde_json::to_vec(req).map_err(|e| format!("序列化 TUN 服务启动请求失败: {e}"))?;
+    let (status, body) = send_pipe_http(
+        pipe_name,
+        "POST",
+        "/start",
+        Some(&payload),
+        Duration::from_secs(6),
+    )?;
+    if status != 200 {
+        return Err(format!("TUN 服务拒绝启动请求 (HTTP {status})"));
+    }
+    let parsed: HelperStartResponse =
+        serde_json::from_slice(&body).map_err(|e| format!("解析 TUN 服务响应失败: {e}"))?;
+    if parsed.ok {
+        Ok(parsed.core_pid.unwrap_or(0))
+    } else {
+        Err(parsed
+            .error
+            .unwrap_or_else(|| "TUN 服务启动内核失败".to_string()))
+    }
+}
+
+#[cfg(windows)]
+pub fn helper_start(home_dir: &Path, config_path: &Path) -> Result<u32, String> {
+    let req = HelperStartRequest {
+        home_dir: home_dir.to_string_lossy().into_owned(),
+        config_path: config_path.to_string_lossy().into_owned(),
+        client_pid: std::process::id(),
+    };
+    helper_start_at(WINDOWS_HELPER_PIPE_NAME, &req)
+}
+
+#[cfg(windows)]
+pub fn helper_stop_at(pipe_name: &str) -> Result<(), String> {
+    let (status, body) = send_pipe_http(pipe_name, "POST", "/stop", None, Duration::from_secs(4))?;
+    if status != 200 {
+        return Err(format!("停止 TUN 服务失败 (HTTP {status})"));
+    }
+    let _ = serde_json::from_slice::<HelperStopResponse>(&body);
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn helper_stop() -> Result<(), String> {
+    helper_stop_at(WINDOWS_HELPER_PIPE_NAME)
 }
 
 #[cfg(target_os = "macos")]

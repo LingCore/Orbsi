@@ -2202,7 +2202,10 @@ pub fn settings(s: Style) -> AnyElement {
     let service = dynamic(move || {
         let (state, busy) = helper.get();
         let status = match state {
-            HelperServiceState::Running { port: 0 } => "运行中 (LaunchDaemon)".into(),
+            HelperServiceState::Running { port: 0 } if cfg!(target_os = "macos") => {
+                "运行中 (LaunchDaemon)".into()
+            }
+            HelperServiceState::Running { port: 0 } => "运行中 (Named Pipe)".into(),
             HelperServiceState::Running { port } => format!("运行中 (:{port})"),
             HelperServiceState::InstalledStopped => "已安装未启动".into(),
             HelperServiceState::NotInstalled if is_process_elevated() => "管理员模式".into(),
