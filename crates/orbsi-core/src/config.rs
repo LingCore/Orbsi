@@ -336,11 +336,10 @@ impl UserRule {
 /// Extracts a clean hostname or IP from a connection target like `api.example.com:443` or `[::1]:443`.
 pub fn extract_target_host(target: &str) -> String {
     let trimmed = target.trim();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        if let Some((ip, _)) = rest.split_once(']') {
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((ip, _)) = rest.split_once(']') {
             return ip.to_string();
         }
-    }
     if let Some((host, port)) = trimmed.rsplit_once(':')
         && !host.contains(':')
         && port.chars().all(|c| c.is_ascii_digit())
@@ -809,11 +808,10 @@ impl AppPaths {
     /// Ensures `global-rules.yaml` exists and reads its current contents (including any user edits)
     /// in a single disk read on the steady-state path.
     pub fn load_global_rules_yaml(&self) -> Result<String, String> {
-        if let Ok(existing) = fs::read_to_string(&self.global_rules_file) {
-            if !crate::global_rules::is_previous_unmodified_default(&existing) {
+        if let Ok(existing) = fs::read_to_string(&self.global_rules_file)
+            && !crate::global_rules::is_previous_unmodified_default(&existing) {
                 return Ok(existing);
             }
-        }
         atomic_write(
             &self.global_rules_file,
             crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.as_bytes(),
@@ -946,9 +944,11 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("orbsi-cfg-test-{}", std::process::id()));
         let paths = AppPaths::from_root(dir.clone()).unwrap();
-        let mut s = AppSettings::default();
-        s.launch_on_startup = true;
-        s.last_connected = true;
+        let s = AppSettings {
+            launch_on_startup: true,
+            last_connected: true,
+            ..Default::default()
+        };
         paths.save_settings(&s).unwrap();
         let loaded = paths.load_settings();
         assert!(loaded.launch_on_startup);

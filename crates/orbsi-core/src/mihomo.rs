@@ -650,11 +650,10 @@ impl ProxyEngine {
         {
             Ok(ver) => ver,
             Err(err) => {
-                if using_helper {
-                    if let Some(hport) = helper_port {
+                if using_helper
+                    && let Some(hport) = helper_port {
                         let _ = self.helper_stop(hport).await;
                     }
-                }
                 self.stop_locked().await;
                 let summary = format_mihomo_log_summary(&launch_log_path);
                 return Err(if summary.is_empty() {
@@ -814,8 +813,8 @@ impl ProxyEngine {
                 }
             }
 
-            if sess.using_helper {
-                if let Some(hport) = sess.helper_port {
+            if sess.using_helper
+                && let Some(hport) = sess.helper_port {
                     let stopped = self.helper_stop(hport).await.is_ok();
                     #[cfg(any(target_os = "macos", windows))]
                     if stopped {
@@ -824,7 +823,6 @@ impl ProxyEngine {
                     }
                     let _ = stopped;
                 }
-            }
         }
 
         let mut guard = self.inner.lock().await;
@@ -859,21 +857,18 @@ impl ProxyEngine {
         }
         #[cfg(target_os = "macos")]
         {
-            if let Ok(ping) = self.helper_ping(0).await {
-                if ping.core_running {
+            if let Ok(ping) = self.helper_ping(0).await
+                && ping.core_running {
                     let _ = self.helper_stop(0).await;
                 }
-            }
-            return;
         }
         #[cfg(not(target_os = "macos"))]
-        if let HelperServiceState::Running { port } = query_helper_state() {
-            if let Ok(ping) = self.helper_ping(port).await {
-                if ping.core_running {
-                    let _ = self.helper_stop(port).await;
-                    flush_windows_dns_cache();
-                }
-            }
+        if let HelperServiceState::Running { port } = query_helper_state()
+            && let Ok(ping) = self.helper_ping(port).await
+            && ping.core_running
+        {
+            let _ = self.helper_stop(port).await;
+            flush_windows_dns_cache();
         }
     }
 
@@ -1136,6 +1131,7 @@ impl ProxyEngine {
     /// On-demand exit IP & AI reachability verification via Cloudflare edge `/cdn-cgi/trace`:
     /// - `cloudflare.com/cdn-cgi/trace` travels through the daily `PROXY` outlet.
     /// - `claude.ai/cdn-cgi/trace` travels through the `AI` outlet (`Orbsi-AI` or `PROXY`).
+    ///
     /// Never runs automatically; only invoked when explicitly requested by the user.
     pub async fn verify_outlets(&self) -> OutletVerification {
         let client = reqwest::Client::builder()
@@ -1370,9 +1366,12 @@ impl ProxyEngine {
             .and_then(|selected| nodes.iter().position(|node| node.name == selected))
             .unwrap_or(0);
         if use_live_session && let Some(sess) = self.active_session().await {
-            return Ok(self
+            return {
+                let _: () = self
                 .measure_delays_against(&sess.controller_addr, &sess.controller_secret, nodes, first, progress)
-                .await);
+                .await;
+                Ok(())
+            };
         }
 
         // Give overlapping generations separate files while the cancelled child exits.
@@ -1650,11 +1649,10 @@ impl ProxyEngine {
         let url = format!("http://{addr}/version");
         let mut poll_ms = 25u64;
         loop {
-            if let Some(op) = operation {
-                if !self.operation_is_current(op) {
+            if let Some(op) = operation
+                && !self.operation_is_current(op) {
                     return Err("连接请求已取消".to_string());
                 }
-            }
             if let Ok(resp) = self
                 .http
                 .get(&url)
@@ -1662,8 +1660,7 @@ impl ProxyEngine {
                 .timeout(Duration::from_millis(600))
                 .send()
                 .await
-            {
-                if resp.status().is_success() {
+                && resp.status().is_success() {
                     let ver = resp
                         .json::<MihomoVersionResp>()
                         .await
@@ -1672,7 +1669,6 @@ impl ProxyEngine {
                         .unwrap_or_else(|| "v1.19.34".to_string());
                     return Ok(ver);
                 }
-            }
             if tokio::time::Instant::now() >= deadline {
                 return Err("Mihomo 内核启动超时，未能打开控制接口".to_string());
             }
@@ -1754,10 +1750,10 @@ impl ProxyEngine {
         allow_uac: bool,
     ) -> Result<Option<u16>, String> {
         // 1. If OrbsiTunHelper service is already running & healthy -> use it immediately (0 UAC!)
-        if let HelperServiceState::Running { port } = query_helper_state() {
-            if self.helper_ping(port).await.is_ok() {
-                return Ok(Some(port));
-            }
+        if let HelperServiceState::Running { port } = query_helper_state()
+            && self.helper_ping(port).await.is_ok()
+        {
+            return Ok(Some(port));
         }
 
         // 2. If user already ran orbsi.exe as Administrator -> direct TUN launch works without UAC
@@ -1782,10 +1778,10 @@ impl ProxyEngine {
         // Wait up to 6 seconds for the newly installed service to publish its volatile port
         let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
         loop {
-            if let HelperServiceState::Running { port } = query_helper_state() {
-                if self.helper_ping(port).await.is_ok() {
-                    return Ok(Some(port));
-                }
+            if let HelperServiceState::Running { port } = query_helper_state()
+                && self.helper_ping(port).await.is_ok()
+            {
+                return Ok(Some(port));
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err("Orbsi TUN 服务安装完成但未能就绪，请重试".to_string());
@@ -2043,8 +2039,8 @@ fn spawn_persistent_traffic_reader(
                     Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
                     Ok(Ok(_)) => {
                         let t = line.trim();
-                        if t.starts_with('{') {
-                            if let Ok(parsed) = serde_json::from_str::<MihomoTrafficResp>(t) {
+                        if t.starts_with('{')
+                            && let Ok(parsed) = serde_json::from_str::<MihomoTrafficResp>(t) {
                                 if !got_frame {
                                     got_frame = true;
                                     consecutive_failures = 0;
@@ -2054,7 +2050,6 @@ fn spawn_persistent_traffic_reader(
                                 shared.down_bps.store(parsed.down, Ordering::Relaxed);
                                 shared.last_seen_ms.store(now_epoch_ms(), Ordering::Release);
                             }
-                        }
                     }
                 }
             }
@@ -2206,10 +2201,9 @@ fn parse_single_log_routing_line(line: &str, idx: usize) -> Option<ConnectionTra
 
     let (network, rest) = if let Some(r) = msg.strip_prefix("[TCP] ") {
         ("TCP", r)
-    } else if let Some(r) = msg.strip_prefix("[UDP] ") {
-        ("UDP", r)
     } else {
-        return None;
+        let r = msg.strip_prefix("[UDP] ")?;
+        ("UDP", r)
     };
 
     let (src, dst_and_decision) = rest.split_once(" --> ")?;
@@ -2694,11 +2688,10 @@ fn fill_os_random(dst: &mut [u8]) -> bool {
     #[cfg(unix)]
     {
         use std::io::Read;
-        if let Ok(mut f) = fs::File::open("/dev/urandom") {
-            if f.read_exact(dst).is_ok() {
+        if let Ok(mut f) = fs::File::open("/dev/urandom")
+            && f.read_exact(dst).is_ok() {
                 return true;
             }
-        }
         false
     }
     #[cfg(windows)]
@@ -2745,11 +2738,10 @@ fn generate_secret() -> String {
 fn cleanup_empty_geodb_files(home_dir: &Path) {
     for name in ["country.mmdb", "Country.mmdb", "geoip.dat", "geosite.dat", "ASN.mmdb"] {
         let p = home_dir.join(name);
-        if let Ok(meta) = fs::metadata(&p) {
-            if meta.is_file() && meta.len() == 0 {
+        if let Ok(meta) = fs::metadata(&p)
+            && meta.is_file() && meta.len() == 0 {
                 let _ = fs::remove_file(&p);
             }
-        }
     }
 }
 
@@ -2827,11 +2819,10 @@ fn summarize_mihomo_log_text(raw: &str) -> String {
 }
 
 fn strip_mihomo_time_prefix(line: &str) -> &str {
-    if let Some(rest) = line.strip_prefix("time=\"") {
-        if let Some(end_quote) = rest.find('"') {
+    if let Some(rest) = line.strip_prefix("time=\"")
+        && let Some(end_quote) = rest.find('"') {
             return rest[end_quote + 1..].trim_start();
         }
-    }
     line
 }
 
@@ -3471,8 +3462,10 @@ mod tests {
         assert_eq!(traces[2].target, "www.baidu.com:443");
         assert!(traces[2].is_direct);
 
-        let mut settings = AppSettings::default();
-        settings.subscription_user_agent = Some("my-secret-ua".into());
+        let settings = AppSettings {
+            subscription_user_agent: Some("my-secret-ua".into()),
+            ..Default::default()
+        };
         let node = NodeItem {
             name: "HK-Secret-Node-01".into(),
             protocol: "VLESS".into(),

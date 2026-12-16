@@ -376,28 +376,29 @@ pub fn acquire_single_instance(
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
-            if let Ok(mini_hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(mini_w.as_ptr())) {
-                if !mini_hwnd.0.is_null() && IsWindowVisible(mini_hwnd).as_bool() {
-                    let _ = AllowSetForegroundWindow(ASFW_ANY);
-                    let _ = PostMessageW(Some(mini_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    let _ = windows::Win32::Foundation::CloseHandle(handle);
-                    return None;
-                }
+            if let Ok(mini_hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(mini_w.as_ptr()))
+                && !mini_hwnd.0.is_null()
+                && IsWindowVisible(mini_hwnd).as_bool()
+            {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = PostMessageW(Some(mini_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+                return None;
             }
             let title_w: Vec<u16> = main_title
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
-            if let Ok(existing) = FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())) {
-                if !existing.0.is_null() {
-                    let _ = AllowSetForegroundWindow(ASFW_ANY);
-                    if IsIconic(existing).as_bool() {
-                        let _ = ShowWindow(existing, SW_RESTORE);
-                    } else {
-                        let _ = ShowWindow(existing, SW_SHOW);
-                    }
-                    let _ = SetForegroundWindow(existing);
+            if let Ok(existing) = FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr()))
+                && !existing.0.is_null()
+            {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                if IsIconic(existing).as_bool() {
+                    let _ = ShowWindow(existing, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(existing, SW_SHOW);
                 }
+                let _ = SetForegroundWindow(existing);
             }
             let _ = windows::Win32::Foundation::CloseHandle(handle);
             return None;

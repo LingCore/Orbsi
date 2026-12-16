@@ -193,15 +193,14 @@ fn swap_in(
 
     let mut done = 0usize;
     let mut step = |from: &Path, to: &Path| -> bool {
-        if let Some(limit) = fail_after {
-            if done >= limit {
+        if let Some(limit) = fail_after
+            && done >= limit {
                 append_log(
                     log_file,
                     &format!("injected test failure at move #{done}: {}", from.display()),
                 );
                 return false;
             }
-        }
         done += 1;
         move_with_retry(from, to, log_file)
     };

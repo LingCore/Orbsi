@@ -83,11 +83,10 @@ pub(crate) fn serialize_yaml_or_json(val: &Value) -> Result<String, String> {
 }
 
 pub(crate) fn parse_value_fast(trimmed: &str) -> Result<Value, ()> {
-    if trimmed.starts_with('{') {
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+    if trimmed.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed) {
             return Ok(val);
         }
-    }
     serde_yaml_ng::from_str::<Value>(trimmed).map_err(|_| ())
 }
 
@@ -151,21 +150,17 @@ pub fn subscription_nodes(raw: &str) -> Result<Vec<NodeItem>, String> {
     // Fast path: deserialize only `proxies: [{name, type}]`, skipping large `rules:` /
     // `proxy-groups:` blocks completely when no `proxy-providers` or YAML merge anchors exist.
     if trimmed.starts_with('{') {
-        if let Ok(doc) = serde_json::from_str::<LightNodesDoc>(trimmed) {
-            if let Some(nodes) = nodes_from_light_doc(doc) {
+        if let Ok(doc) = serde_json::from_str::<LightNodesDoc>(trimmed)
+            && let Some(nodes) = nodes_from_light_doc(doc) {
                 return Ok(nodes);
             }
-        }
     } else if !looks_like_proxy_uri_list(trimmed)
         && !trimmed.contains("proxy-providers")
         && !trimmed.contains("<<:")
-    {
-        if let Ok(doc) = serde_yaml_ng::from_str::<LightNodesDoc>(trimmed) {
-            if let Some(nodes) = nodes_from_light_doc(doc) {
+        && let Ok(doc) = serde_yaml_ng::from_str::<LightNodesDoc>(trimmed)
+            && let Some(nodes) = nodes_from_light_doc(doc) {
                 return Ok(nodes);
             }
-        }
-    }
     let mut map = subscription_mapping(raw)?;
     crate::providers::expand(&mut map)?;
     checked_nodes(&map)
@@ -191,16 +186,14 @@ pub(crate) fn subscription_mapping(raw: &str) -> Result<Mapping, String> {
     }
 
     // 1. Check plain proxy URI list before invoking YAML parser on non-YAML input.
-    if !looks_like_proxy_uri_list(trimmed) {
-        if let Ok(Value::Mapping(mut map)) = parse_value_fast(trimmed) {
-            if map.contains_key(Value::String("proxies".into()))
-                || map.contains_key(Value::String("proxy-providers".into()))
+    if !looks_like_proxy_uri_list(trimmed)
+        && let Ok(Value::Mapping(mut map)) = parse_value_fast(trimmed)
+            && (map.contains_key(Value::String("proxies".into()))
+                || map.contains_key(Value::String("proxy-providers".into())))
             {
                 apply_provider_merges(&mut map, trimmed.contains("<<:"))?;
                 return Ok(map);
             }
-        }
-    }
 
     // 2. Try plain URI lines or Base64-decoded URI lines / YAML
     let decoded_text = if looks_like_proxy_uri_list(trimmed) {
@@ -208,14 +201,12 @@ pub(crate) fn subscription_mapping(raw: &str) -> Result<Mapping, String> {
     } else if let Some(decoded) = try_decode_base64_text(trimmed) {
         // Sometimes subscriptions base64-encode a full YAML or JSON config!
         let dec_trimmed = decoded.trim().trim_start_matches('\u{feff}');
-        if !looks_like_proxy_uri_list(dec_trimmed) {
-            if let Ok(Value::Mapping(mut map)) = parse_value_fast(dec_trimmed) {
-                if map.contains_key("proxies") || map.contains_key("proxy-providers") {
+        if !looks_like_proxy_uri_list(dec_trimmed)
+            && let Ok(Value::Mapping(mut map)) = parse_value_fast(dec_trimmed)
+                && (map.contains_key("proxies") || map.contains_key("proxy-providers")) {
                     apply_provider_merges(&mut map, dec_trimmed.contains("<<:"))?;
                     return Ok(map);
                 }
-            }
-        }
         decoded
     } else {
         return Err("无法识别该配置格式：请提供标准 Clash / Mihomo YAML 或通用订阅链接".to_string());
@@ -1874,8 +1865,8 @@ fn rewrite_compound_geo_atoms(
             } else {
                 None
             };
-            if let Some((kind, prefix_len)) = atom_kind {
-                if let Some(close_rel) = rest.find(')') {
+            if let Some((kind, prefix_len)) = atom_kind
+                && let Some(close_rel) = rest.find(')') {
                     let arg_raw = &rest[prefix_len..close_rel];
                     let (code, suffix) = match arg_raw.split_once(',') {
                         Some((c, s)) => (c.trim(), Some(s.trim())),
@@ -1896,7 +1887,6 @@ fn rewrite_compound_geo_atoms(
                     i += 1 + close_rel + 1;
                     continue;
                 }
-            }
         }
         let ch = rule[i..].chars().next()?;
         out.push(ch);
@@ -2174,8 +2164,8 @@ fn detect_or_inject_primary_group(map: &mut Mapping, nodes: &[NodeItem]) -> Stri
                 })
             });
         }
-        if let Some(idx) = target_idx {
-            if let Some(gm) = groups[idx].as_mapping_mut() {
+        if let Some(idx) = target_idx
+            && let Some(gm) = groups[idx].as_mapping_mut() {
                 let gname = gm
                     .get(Value::String("name".into()))
                     .and_then(|v| v.as_str())
@@ -2198,7 +2188,6 @@ fn detect_or_inject_primary_group(map: &mut Mapping, nodes: &[NodeItem]) -> Stri
                 }
                 return gname;
             }
-        }
     }
 
     // A node or an existing non-select group may already own the default name.
@@ -2419,7 +2408,7 @@ pub fn infer_region_code(name: &str) -> String {
         for (dst, &b) in stack_buf.iter_mut().zip(bytes.iter()) {
             let lb = b.to_ascii_lowercase();
             *dst = lb;
-            if lb >= b'a' && lb <= b'z' {
+            if lb.is_ascii_lowercase() {
                 letter_mask |= 1u32 << (lb - b'a');
             } else if lb >= 0x80 {
                 has_non_ascii = true;
@@ -2431,7 +2420,7 @@ pub fn infer_region_code(name: &str) -> String {
         for &b in bytes {
             let lb = b.to_ascii_lowercase();
             heap_buf.push(lb);
-            if lb >= b'a' && lb <= b'z' {
+            if lb.is_ascii_lowercase() {
                 letter_mask |= 1u32 << (lb - b'a');
             } else if lb >= 0x80 {
                 has_non_ascii = true;
@@ -2446,7 +2435,8 @@ pub fn infer_region_code(name: &str) -> String {
         return "GLOBAL".to_string();
     }
 
-    const CHECKS: &[(&str, &[&str], &[(&str, u32)])] = &[
+    type RegionCheck<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, u32)]);
+    const CHECKS: &[RegionCheck<'static>] = &[
         (
             "JP",
             &["日本", "东京", "大阪", "🇯🇵"],
@@ -2708,28 +2698,26 @@ fn apply_user_rule_dns_overrides(
                 policy.insert(Value::String(pattern), Value::Sequence(domestic_dns.clone()));
             }
             UserRuleAction::Proxy => {
-                if is_fake_ip {
-                    if let Some(Value::Sequence(filter_seq)) =
+                if is_fake_ip
+                    && let Some(Value::Sequence(filter_seq)) =
                         dns_map.get_mut(Value::String("fake-ip-filter".into()))
                     {
                         filter_seq.retain(|v| {
                             !v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&pattern))
                         });
                     }
-                }
                 let policy = mapping_entry(dns_map, "nameserver-policy");
                 policy.insert(Value::String(pattern), Value::Sequence(primary_dns.clone()));
             }
             UserRuleAction::Ai => {
-                if is_fake_ip {
-                    if let Some(Value::Sequence(filter_seq)) =
+                if is_fake_ip
+                    && let Some(Value::Sequence(filter_seq)) =
                         dns_map.get_mut(Value::String("fake-ip-filter".into()))
                     {
                         filter_seq.retain(|v| {
                             !v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&pattern))
                         });
                     }
-                }
                 let policy = mapping_entry(dns_map, "nameserver-policy");
                 policy.insert(Value::String(pattern), Value::Sequence(ai_dns.clone()));
             }
@@ -3123,12 +3111,12 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
     // Support legacy full-base64 Shadowsocks URIs: ss://<base64(method:pass@host:port)>#name
     if let Some(rest) = strip_prefix_ascii_ci(line, "ss://") {
         let (main_part, frag_part) = rest.split_once('#').unwrap_or((rest, ""));
-        if !main_part.contains('@') {
-            if let Some(decoded) = try_decode_base64_text(main_part) {
-                if let Some((creds, host_port)) = decoded.rsplit_once('@') {
-                    if let Some((cipher, password)) = creds.split_once(':') {
-                        if let Some((host, port_str)) = host_port.rsplit_once(':') {
-                            if let Ok(port) = port_str.parse::<u64>() {
+        if !main_part.contains('@')
+            && let Some(decoded) = try_decode_base64_text(main_part)
+                && let Some((creds, host_port)) = decoded.rsplit_once('@')
+                    && let Some((cipher, password)) = creds.split_once(':')
+                        && let Some((host, port_str)) = host_port.rsplit_once(':')
+                            && let Ok(port) = port_str.parse::<u64>() {
                                 let name = if frag_part.is_empty() {
                                     format!("SS {idx:02}")
                                 } else {
@@ -3144,11 +3132,6 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
                                 m.insert("udp".into(), Value::Bool(true));
                                 return Some(m);
                             }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     let url = Url::parse(line).ok()?;
@@ -3182,8 +3165,8 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
             if security.eq_ignore_ascii_case("tls") || security.eq_ignore_ascii_case("reality") {
                 m.insert("tls".into(), Value::Bool(true));
             }
-            if security.eq_ignore_ascii_case("reality") {
-                if let Some(pbk) = query_get("pbk") {
+            if security.eq_ignore_ascii_case("reality")
+                && let Some(pbk) = query_get("pbk") {
                     let mut ropts = Mapping::new();
                     ropts.insert("public-key".into(), pbk.into());
                     if let Some(sid) = query_get("sid") {
@@ -3191,7 +3174,6 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
                     }
                     m.insert("reality-opts".into(), Value::Mapping(ropts));
                 }
-            }
             if let Some(sni) = query_get("sni") {
                 m.insert("servername".into(), sni.into());
             }
@@ -3367,13 +3349,10 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
                     percent_decode_simple(url.username()),
                     percent_decode_simple(pw),
                 )
-            } else if let Some(dec) =
-                try_decode_base64_text(&percent_decode_simple(url.username()))
-            {
+            } else {
+                let dec = try_decode_base64_text(&percent_decode_simple(url.username()))?;
                 let (c, p) = dec.split_once(':')?;
                 (c.to_string(), p.to_string())
-            } else {
-                return None;
             };
             let mut m = Mapping::new();
             m.insert("name".into(), fragment.into());

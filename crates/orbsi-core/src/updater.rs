@@ -92,7 +92,7 @@ pub enum CheckOutcome {
     UpToDate { etag: Option<String> },
     NotModified,
     UpdateAvailable {
-        release: ReleaseInfo,
+        release: Box<ReleaseInfo>,
         asset: Option<ReleaseAsset>,
         etag: Option<String>,
     },
@@ -268,15 +268,12 @@ pub fn is_loopback_http_url(raw: &str) -> bool {
 }
 
 pub fn safe_release_page_url(page_url: &str) -> String {
-    if let Ok(u) = url::Url::parse(page_url.trim()) {
-        if u.scheme() == "https" && u.username().is_empty() && u.password().is_none() {
-            if let Some(host) = u.host_str() {
-                if host.eq_ignore_ascii_case("github.com") {
+    if let Ok(u) = url::Url::parse(page_url.trim())
+        && u.scheme() == "https" && u.username().is_empty() && u.password().is_none()
+            && let Some(host) = u.host_str()
+                && host.eq_ignore_ascii_case("github.com") {
                     return u.to_string();
                 }
-            }
-        }
-    }
     PROJECT_PAGE_URL.to_string()
 }
 
@@ -569,7 +566,7 @@ pub async fn check_for_update(
     }
     let asset = select_asset(&info, kind);
     Ok(CheckOutcome::UpdateAvailable {
-        release: info,
+        release: Box::new(info),
         asset,
         etag: new_etag,
     })
@@ -621,16 +618,13 @@ where
 
     // Reuse an already-downloaded file if its size & SHA-256 match exactly!
     if target_path.is_file() {
-        if let Ok(meta) = fs::metadata(target_path) {
-            if meta.len() == asset.size {
-                if let Ok(existing_sha) = crate::core_binary::sha256_file(target_path) {
-                    if existing_sha.eq_ignore_ascii_case(&asset.sha256) {
+        if let Ok(meta) = fs::metadata(target_path)
+            && meta.len() == asset.size
+                && let Ok(existing_sha) = crate::core_binary::sha256_file(target_path)
+                    && existing_sha.eq_ignore_ascii_case(&asset.sha256) {
                         on_progress(asset.size, asset.size);
                         return Ok(target_path.to_path_buf());
                     }
-                }
-            }
-        }
         let _ = fs::remove_file(target_path);
     }
 
@@ -1072,22 +1066,20 @@ pub fn startup_post_update_check(paths: &AppPaths, current_version: &str) -> Opt
     }
 
     // Clean up old downloaded artifacts if the swap helper is no longer running.
-    if !is_updater_helper_running() {
-        if let Ok(entries) = fs::read_dir(&paths.updates_dir) {
+    if !is_updater_helper_running()
+        && let Ok(entries) = fs::read_dir(&paths.updates_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if name.ends_with(".partial")
+                if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && (name.ends_with(".partial")
                         || name.ends_with("-setup.exe")
                         || name.ends_with("-portable.zip")
-                        || name.eq_ignore_ascii_case("orbsi-updater.exe")
+                        || name.eq_ignore_ascii_case("orbsi-updater.exe"))
                     {
                         let _ = fs::remove_file(&p);
                     }
-                }
             }
         }
-    }
 
     notice
 }

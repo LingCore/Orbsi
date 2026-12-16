@@ -341,7 +341,7 @@ pub fn flush_windows_dns_cache() {
         if module.is_null() {
             return;
         }
-        if let Some(proc_fn) = GetProcAddress(module, b"DnsFlushResolverCache\0".as_ptr()) {
+        if let Some(proc_fn) = GetProcAddress(module, c"DnsFlushResolverCache".as_ptr().cast()) {
             let flush: DnsFlushFn = std::mem::transmute(proc_fn);
             let _ = flush();
         }

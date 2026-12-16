@@ -284,9 +284,8 @@ async fn live_subscription_isolated_verification() {
             .bearer_auth(secret)
             .send()
             .await
-        {
-            if let Ok(body) = resp.json::<Value>().await {
-                if let Some(provs) = body["providers"].as_object() {
+            && let Ok(body) = resp.json::<Value>().await
+                && let Some(provs) = body["providers"].as_object() {
                     let loaded = provs
                         .values()
                         .filter(|p| p["ruleCount"].as_u64().unwrap_or(0) > 0)
@@ -296,8 +295,6 @@ async fn live_subscription_isolated_verification() {
                         break;
                     }
                 }
-            }
-        }
         assert!(Instant::now() < ready_deadline, "mihomo failed to become ready");
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
@@ -334,12 +331,11 @@ async fn live_subscription_isolated_verification() {
             .await
         {
             Ok(r) if r.status().is_success() => {
-                if let Some(ms) = r.json::<Value>().await.ok().and_then(|v| v["delay"].as_u64()) {
-                    if ms > 0 {
+                if let Some(ms) = r.json::<Value>().await.ok().and_then(|v| v["delay"].as_u64())
+                    && ms > 0 {
                         ok_nodes.push((node.name.clone(), node.region_code.clone(), ms as u32));
                         continue;
                     }
-                }
                 failed += 1;
             }
             Ok(r) if r.status().as_u16() == 504 => timed_out += 1,

@@ -170,12 +170,10 @@ async fn macos_helper_enforces_security_boundaries_and_kqueue_crash_teardown() {
             .bearer_auth("helper-test-sec")
             .send()
             .await
-        {
-            if resp.status().is_success() {
+            && resp.status().is_success() {
                 ready = true;
                 break;
             }
-        }
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
     assert!(ready, "mihomo controller did not answer /version");

@@ -127,10 +127,7 @@ pub fn parse_http_request_head<R: BufRead>(
     let mut content_type: Option<String> = None;
     let mut header_count = 0usize;
 
-    loop {
-        let Some(line) = read_bounded_line(reader, MAX_HEADER_LINE_BYTES)? else {
-            break;
-        };
+    while let Some(line) = read_bounded_line(reader, MAX_HEADER_LINE_BYTES)? {
         if line == "\r\n" || line == "\n" {
             break;
         }
@@ -158,11 +155,10 @@ pub fn parse_http_request_head<R: BufRead>(
             if parsed > MAX_BODY_BYTES {
                 return Err(HttpParseError::PayloadTooLarge("request body too large"));
             }
-            if let Some(prev) = content_length {
-                if prev != parsed {
+            if let Some(prev) = content_length
+                && prev != parsed {
                     return Err(HttpParseError::BadRequest("conflicting content-length"));
                 }
-            }
             content_length = Some(parsed);
         } else if key.eq_ignore_ascii_case("content-type") {
             content_type = Some(val.to_string());
@@ -255,6 +251,7 @@ pub fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+#[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn render_launchd_plist(
     label: &str,

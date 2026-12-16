@@ -806,10 +806,7 @@ fn prefilter_domain_regex(prefix: &str) -> Option<String> {
     // Walk backwards extracting `\.label` segments (ASCII hostname labels).
     let mut labels = Vec::new();
     let mut rem = core;
-    loop {
-        let Some(pos) = rem.rfind("\\.") else {
-            break;
-        };
+    while let Some(pos) = rem.rfind("\\.") {
         let label = &rem[pos + 2..];
         if !label.is_empty()
             && label

@@ -109,24 +109,20 @@ pub fn sha256_file_cached(path: &Path) -> Result<String, String> {
     let mut file = File::open(path).map_err(|e| format!("无法打开内核文件 {}: {e}", path.display()))?;
     let fp = file.metadata().ok().and_then(|m| FileFingerprint::from_metadata(&m));
     let key = path.to_path_buf();
-    if let Some(ref fp) = fp {
-        if let Ok(guard) = sha256_cache().lock() {
-            if let Some((cached_fp, hex)) = guard.get(&key) {
-                if cached_fp == fp {
+    if let Some(ref fp) = fp
+        && let Ok(guard) = sha256_cache().lock()
+            && let Some((cached_fp, hex)) = guard.get(&key)
+                && cached_fp == fp {
                     return Ok(hex.clone());
                 }
-            }
-        }
-    }
     let hex = hash_open_file(&mut file)?;
-    if let Some(fp) = fp {
-        if let Ok(mut guard) = sha256_cache().lock() {
+    if let Some(fp) = fp
+        && let Ok(mut guard) = sha256_cache().lock() {
             if guard.len() >= 16 && !guard.contains_key(&key) {
                 guard.clear();
             }
             guard.insert(key, (fp, hex.clone()));
         }
-    }
     Ok(hex)
 }
 
@@ -139,13 +135,13 @@ pub const WINDOWS_MIHOMO_SHA256: &str =
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 pub fn locate_and_verify_core(paths: &AppPaths) -> Result<LocatedCore, String> {
     let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("core").join("mihomo.exe"));
-            candidates.push(dir.join("mihomo.exe"));
-            if let Some(parent) = dir.parent().and_then(|p| p.parent()) {
-                candidates.push(parent.join("core").join("mihomo.exe"));
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("core").join("mihomo.exe"));
+        candidates.push(dir.join("mihomo.exe"));
+        if let Some(parent) = dir.parent().and_then(|p| p.parent()) {
+            candidates.push(parent.join("core").join("mihomo.exe"));
         }
     }
     candidates.push(paths.core_dir.join("mihomo.exe"));

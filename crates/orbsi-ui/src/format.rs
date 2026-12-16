@@ -7,11 +7,10 @@ pub fn format_delay(ms: Option<u32>, error: Option<orbsi_core::config::DelayErro
 }
 
 pub fn infer_name_from_url(url: &str) -> String {
-    if let Ok(parsed) = url::Url::parse(url) {
-        if let Some(host) = parsed.host_str() {
+    if let Ok(parsed) = url::Url::parse(url)
+        && let Some(host) = parsed.host_str() {
             return host.to_string();
         }
-    }
     "远程订阅".to_string()
 }
 

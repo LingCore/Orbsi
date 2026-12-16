@@ -2284,7 +2284,7 @@ impl OrbsiApp {
                 Err(e) => self.set_banner_err(e),
             },
             Message::CopyDiagHost(host) => {
-                let _ = nsh_core::element::set_clipboard(host.clone());
+                drop(nsh_core::element::set_clipboard(host.clone()));
                 self.set_banner_ok(format!("已复制：{host}"));
             }
             Message::QuickRouteRule {
@@ -2440,7 +2440,7 @@ impl OrbsiApp {
                 let cmd = format!(
                     "export https_proxy=http://127.0.0.1:{port} http_proxy=http://127.0.0.1:{port} all_proxy=socks5://127.0.0.1:{port}"
                 );
-                let _ = nsh_core::element::set_clipboard(cmd);
+                drop(nsh_core::element::set_clipboard(cmd));
                 self.set_banner_ok(format!("已复制终端代理命令（端口 {port}）"));
             }
 
@@ -2596,7 +2596,6 @@ impl OrbsiApp {
                             if self.is_connected() || self.is_connecting() {
                                 self.set_banner_info("正在热切换 AI 出口…");
                                 self.hot_reload_or_reconnect(None, Some(msg.into()), false);
-                                return;
                             } else {
                                 self.set_banner_ok(msg);
                             }
@@ -2642,7 +2641,6 @@ impl OrbsiApp {
                                     Some(format!("已启用 AI 专线：{prof_name} · {node_name}")),
                                     false,
                                 );
-                                return;
                             } else {
                                 self.set_banner_ok(format!("已设置 AI 专线：{prof_name} · {node_name}"));
                             }
@@ -2797,7 +2795,7 @@ impl OrbsiApp {
                     core_ver,
                     &self.diag_connections,
                 );
-                let _ = nsh_core::element::set_clipboard(summary);
+                drop(nsh_core::element::set_clipboard(summary));
                 self.set_banner_ok("已复制脱敏诊断摘要到剪贴板（不含订阅地址与节点凭据）");
             }
             #[cfg(target_os = "android")]
@@ -2935,12 +2933,12 @@ impl OrbsiApp {
                         let name = explicit_name
                             .or_else(|| fetched.suggested_name.clone())
                             .unwrap_or_else(|| infer_name_from_url(&url));
-                        return self.prepare_import(
+                        self.prepare_import(
                             None,
                             Some(name),
                             ProfileSource::Url { url, user_agent },
                             ImportInput::Remote(fetched),
-                        );
+                        )
                     }
                     Err(e) => self.import_error(e),
                 }
@@ -3370,7 +3368,7 @@ impl OrbsiApp {
                         }
                         self.update_error = None;
                         self.update_status_msg = None;
-                        self.update_available = Some((release, asset));
+                        self.update_available = Some((*release, asset));
                         let _ = self.update_state.save(&self.paths);
                     }
                     Err(e) => {
@@ -3705,7 +3703,7 @@ impl OrbsiApp {
                     && self.diag_selected_id.is_none()
                 {
                     self.diag_tick = self.diag_tick.wrapping_add(1);
-                    if self.diag_tick % 2 == 0 {
+                    if self.diag_tick.is_multiple_of(2) {
                         self.refresh_diagnostics();
                     }
                 }
@@ -3786,12 +3784,12 @@ impl OrbsiApp {
                     // Actively tear down any hung core/Wintun & flush Windows DNS cache!
                     let engine = self.engine.clone();
                     let operation = engine.reserve_tun_operation();
-                    return self.perform(
+                    self.perform(
                         async move {
                             engine.stop_reserved_tun(operation).await;
                         },
                         |_| Message::DisconnectDone,
-                    );
+                    )
                 }
             }
             Message::ResetPollClock => {

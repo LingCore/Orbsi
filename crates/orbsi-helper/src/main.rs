@@ -175,12 +175,12 @@ mod win_service {
         fn stop_core_if_generation(&self, gen_id: u64) {
             let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
             let mut guard = self.managed.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.as_ref().is_some_and(|mc| mc.generation == gen_id) {
-                if let Some(mut mc) = guard.take() {
-                    let _ = mc.child.kill();
-                    let _ = mc.child.wait();
-                    orbsi_core::win_net::flush_windows_dns_cache();
-                }
+            if guard.as_ref().is_some_and(|mc| mc.generation == gen_id)
+                && let Some(mut mc) = guard.take()
+            {
+                let _ = mc.child.kill();
+                let _ = mc.child.wait();
+                orbsi_core::win_net::flush_windows_dns_cache();
             }
         }
 
@@ -1398,11 +1398,10 @@ mod mac_service {
         if let Some(parent) = socket_path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建 socket 目录失败: {e}"))?;
         }
-        if let Ok(meta) = fs::symlink_metadata(&socket_path) {
-            if !meta.is_dir() {
+        if let Ok(meta) = fs::symlink_metadata(&socket_path)
+            && !meta.is_dir() {
                 let _ = fs::remove_file(&socket_path);
             }
-        }
 
         let is_root = unsafe { libc::geteuid() == 0 };
         if is_root {
@@ -1511,13 +1510,11 @@ mod mac_service {
             }
         }
         state.stop_core();
-        if let Some((dev, ino)) = bound_sock_id {
-            if let Ok(cur) = fs::symlink_metadata(&socket_path) {
-                if cur.dev() == dev && cur.ino() == ino {
+        if let Some((dev, ino)) = bound_sock_id
+            && let Ok(cur) = fs::symlink_metadata(&socket_path)
+                && cur.dev() == dev && cur.ino() == ino {
                     let _ = fs::remove_file(&socket_path);
                 }
-            }
-        }
         Ok(())
     }
 
@@ -2141,6 +2138,21 @@ mod mac_service {
         Ok(())
     }
 
+    fn write_json_response(stream: &mut UnixStream, status: &str, json: &str) {
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            json.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    }
+
+    fn flag_value(args: &[String], flag: &str) -> Option<String> {
+        args.windows(2)
+            .find(|w| w[0] == flag)
+            .map(|w| w[1].clone())
+    }
+
     #[cfg(test)]
     mod mac_security_tests {
         use super::*;
@@ -2199,21 +2211,6 @@ mod mac_service {
 
             let _ = fs::remove_dir_all(&base);
         }
-    }
-
-    fn write_json_response(stream: &mut UnixStream, status: &str, json: &str) {
-        let resp = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
-            json.len()
-        );
-        let _ = stream.write_all(resp.as_bytes());
-        let _ = stream.flush();
-    }
-
-    fn flag_value(args: &[String], flag: &str) -> Option<String> {
-        args.windows(2)
-            .find(|w| w[0] == flag)
-            .map(|w| w[1].clone())
     }
 }
 

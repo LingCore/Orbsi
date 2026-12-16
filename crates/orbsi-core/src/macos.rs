@@ -72,11 +72,10 @@ fn send_unix_http(
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse::<usize>().ok();
             }
-        }
     }
 
     let mut resp_body = Vec::new();

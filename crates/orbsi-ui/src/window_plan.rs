@@ -7,6 +7,7 @@ use orbsi_core::config::MiniStyle;
 /// - Unified Hero:     108 pt+ (88x88 globe + airy status & telemetry, expands cleanly for AI badge)
 /// - Lower workspace:  404 pt  -> Mode 36 + AI bar 30 + Subhead 32 + Search 34 + ~7x38 Node rows
 /// - Bottom footer:     40 pt  (3-segment view switcher + Theme pill)
+///
 /// Total:              424 x 592 design pt (freely resizable on desktop)
 pub const DESIGN_WIDTH: f32 = 424.0;
 pub const DESIGN_HEIGHT: f32 = 592.0;

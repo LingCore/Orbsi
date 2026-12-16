@@ -1165,6 +1165,7 @@ fn draw_bezel_ticks(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_breathing_ripple(
     frame: &mut Frame,
     cx: f32,
@@ -1380,11 +1381,10 @@ fn clip_polygon_to_circle_into(
             out.push((cx + (a.0 - cx) / d * r, cy + (a.1 - cy) / d * r));
         }
 
-        if a_in != b_in {
-            if let Some(hit) = segment_circle_hit(a, b, cx, cy, r) {
+        if a_in != b_in
+            && let Some(hit) = segment_circle_hit(a, b, cx, cy, r) {
                 out.push(hit);
             }
-        }
     }
 }
 
