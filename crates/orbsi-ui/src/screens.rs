@@ -311,6 +311,7 @@ fn settings_button(s: Style, c: Chrome, pane: Memo<ActivePane>) -> AnyElement {
     })
 }
 
+#[cfg(target_os = "macos")]
 fn about_button(s: Style, c: Chrome, pane: Memo<ActivePane>) -> AnyElement {
     let ui = Ui::get();
     let p = s.pal;

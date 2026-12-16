@@ -235,11 +235,12 @@ pub fn validate_macos_install_params(
     if owner_uid == 0 || owner_gid == 0 {
         return Err("不允许将 root 或 wheel 设为服务所有者".to_string());
     }
-    if !allowed_root.is_absolute()
+    let raw = allowed_root.to_string_lossy();
+    let has_parent_dir = raw.split('/').any(|seg| seg == "..")
         || allowed_root
             .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
+            .any(|c| matches!(c, Component::ParentDir));
+    if !raw.starts_with('/') || has_parent_dir {
         return Err("允许的数据目录必须是无相对跳转的绝对路径".to_string());
     }
     Ok(())

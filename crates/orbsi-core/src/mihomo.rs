@@ -790,6 +790,7 @@ impl ProxyEngine {
             guard.session.take()
         };
 
+        #[allow(unused_mut)]
         let mut flushed_by_helper = false;
         if let Some(sess) = &session {
             // Ask Mihomo to cleanly tear down TUN adapter first
@@ -815,12 +816,13 @@ impl ProxyEngine {
 
             if sess.using_helper {
                 if let Some(hport) = sess.helper_port {
-                    let _ = self.helper_stop(hport).await;
-                    #[cfg(target_os = "macos")]
-                    {
-                        // macOS helper `stop_core()` already flushes both dscacheutil and mDNSResponder.
+                    let stopped = self.helper_stop(hport).await.is_ok();
+                    #[cfg(any(target_os = "macos", windows))]
+                    if stopped {
+                        // Helper `stop_core()` already flushes OS DNS resolver caches.
                         flushed_by_helper = true;
                     }
+                    let _ = stopped;
                 }
             }
         }
