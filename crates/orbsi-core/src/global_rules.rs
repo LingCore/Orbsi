@@ -850,7 +850,8 @@ fn udp_fail_closed_guard(prefix: &str, flags: &str) -> String {
 fn is_os_unreachable_process(proc_name: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
-        if proc_name.len() > 4 && proc_name[proc_name.len() - 4..].eq_ignore_ascii_case(".exe") {
+        let b = proc_name.as_bytes();
+        if b.len() > 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".exe") {
             return true;
         }
     }
@@ -988,6 +989,28 @@ mod tests {
             rewrite_rule_target("DOMAIN-SUFFIX,claude.ai,PROXY", "节点选择"),
             "DOMAIN-SUFFIX,claude.ai,节点选择"
         );
+    }
+
+    #[test]
+    fn non_ascii_cjk_process_names_never_panic_on_macos() {
+        // 6-byte ("微信"), 12-byte ("百度网盘"), 15-byte ("网易云音乐") all have len-4 mid-UTF8!
+        assert!(!is_os_unreachable_process("微信"));
+        assert!(!is_os_unreachable_process("钉钉"));
+        assert!(!is_os_unreachable_process("百度网盘"));
+        assert!(!is_os_unreachable_process("网易云音乐"));
+        #[cfg(target_os = "macos")]
+        assert!(is_os_unreachable_process("微信.exe"));
+
+        let mut map = Mapping::new();
+        let yaml = "rules:\n  - PROCESS-NAME,微信,DIRECT\n  - PROCESS-NAME,钉钉,AI\n  - MATCH,PROXY\n";
+        apply_global_rules_with_options(&mut map, yaml, "PROXY", Some("Orbsi-AI"), true).unwrap();
+        let rules = map.get("rules").and_then(Value::as_sequence).unwrap();
+        assert!(rules.iter().any(|v| v.as_str() == Some("PROCESS-NAME,微信,DIRECT")));
+        assert!(rules.iter().any(|v| v.as_str() == Some("PROCESS-NAME,钉钉,Orbsi-AI")));
+    }
+
+    #[test]
+    fn rewrites_proxy_target_across_all_mihomo_rule_forms_continued() {
         assert_eq!(
             rewrite_rule_target("IP-CIDR,160.79.104.0/21,PROXY,no-resolve", "节点选择"),
             "IP-CIDR,160.79.104.0/21,节点选择,no-resolve"

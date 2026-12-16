@@ -382,10 +382,21 @@ impl ProxyEngine {
         }
         let suggested_name = extract_subscription_title(resp.headers());
         let info = subscription_info(resp.headers());
-        let text = resp
-            .text()
+        const MAX_SUBSCRIPTION_BYTES: usize = 16 * 1024 * 1024;
+        let mut resp = resp;
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| format!("读取订阅响应内容失败: {}", e.without_url()))?;
+            .map_err(|e| format!("读取订阅响应内容失败: {}", e.without_url()))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_SUBSCRIPTION_BYTES {
+                return Err("订阅内容超过 16 MiB 安全上限".to_string());
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8(buf)
+            .map_err(|_| "订阅返回内容包含无效 UTF-8 编码".to_string())?;
         if text.trim().is_empty() {
             return Err("订阅链接返回内容为空".to_string());
         }
@@ -563,7 +574,7 @@ impl ProxyEngine {
         cleanup_empty_geodb_files(&launch_home_dir);
         built.prepare_home(&launch_home_dir)?;
 
-        fs::write(&launch_cfg_path, built.yaml.as_bytes())
+        crate::config::atomic_write(&launch_cfg_path, built.yaml.as_bytes())
             .map_err(|e| format!("写入运行配置失败: {e}"))?;
 
         if !self.operation_is_current(operation) {
@@ -629,7 +640,12 @@ impl ProxyEngine {
         // Wait until Mihomo REST controller answers `/version` (20s ceiling covers cold remote
         // rule-provider downloads; warm starts still return in ~200-600ms via 160ms polling).
         let core_version = match self
-            .wait_controller_ready(&controller_addr, &controller_secret, Duration::from_secs(20))
+            .wait_controller_ready(
+                Some(operation),
+                &controller_addr,
+                &controller_secret,
+                Duration::from_secs(20),
+            )
             .await
         {
             Ok(ver) => ver,
@@ -651,7 +667,14 @@ impl ProxyEngine {
 
         // Wait until Mihomo confirms TUN is active AND Windows brings the `Orbsi` Wintun adapter UP,
         // so the very first browser request / DNS lookup never races ahead of Wintun route binding.
-        let ready = self.wait_tun_ready(&controller_addr, &controller_secret, Duration::from_secs(3)).await;
+        let ready = self
+            .wait_tun_ready(
+                operation,
+                &controller_addr,
+                &controller_secret,
+                Duration::from_secs(3),
+            )
+            .await;
         if !ready {
             // The session has not been published yet, so stop_locked cannot find this helper.
             if let Some(port) = helper_port {
@@ -719,6 +742,7 @@ impl ProxyEngine {
         let effective_node = settings
             .selected_node
             .as_deref()
+            .filter(|sel| built.nodes.iter().any(|n| n.name == *sel))
             .or(fallback_node.as_deref());
         if let Some(node) = effective_node {
             let _ = self.sync_initial_node(&session, node).await;
@@ -912,9 +936,10 @@ impl ProxyEngine {
         self.reload_session_config(operation, raw, settings, None).await
     }
 
-    /// Zero-drop hot-reload (`PUT /configs?force=false`) for profile changes, rule edits,
+    /// Zero-drop hot-reload (`PUT /configs?force=true`) for profile changes, rule edits,
     /// DNS/port toggles, AI profile changes, and Rule<->Global DNS alignment.
-    /// Keeps the active TUN descriptor intact so healthy connections survive uninterrupted.
+    /// Mihomo diffs `tunConf.Equal(LastTunConf)` and listener `RawAddress()`, keeping unchanged
+    /// TUN descriptors and listeners intact while applying `mixed-port` and `allow-lan` updates.
     pub async fn reload_session_config(
         &self,
         operation: u64,
@@ -954,7 +979,7 @@ impl ProxyEngine {
         } else {
             Vec::new()
         };
-        let url = format!("http://{}/configs?force=false", session.controller_addr);
+        let url = format!("http://{}/configs?force=true", session.controller_addr);
         if !self.operation_is_current(operation) {
             return Err("连接已更换".into());
         }
@@ -971,7 +996,7 @@ impl ProxyEngine {
             return Err("连接已更换".into());
         }
         if !session.config_path.as_os_str().is_empty() {
-            let _ = fs::write(&session.config_path, built.yaml.as_bytes());
+            let _ = crate::config::atomic_write(&session.config_path, built.yaml.as_bytes());
         }
         session.primary_group = built.primary_group;
         session.ai_group = built.ai_group;
@@ -993,6 +1018,12 @@ impl ProxyEngine {
             active.ai_group = session.ai_group.clone();
             active.ai_node_map = session.ai_node_map.clone();
         }
+        #[cfg(target_os = "android")]
+        self.publish_android_state(
+            ANDROID_STATE_CONNECTED,
+            Some(session.core_version.clone()),
+            effective_node.map(str::to_string),
+        );
         let _ = self.flush_core_dns(&session).await;
         flush_windows_dns_cache();
         if !prior_host.is_empty() {
@@ -1043,7 +1074,7 @@ impl ProxyEngine {
         let subset: Vec<String> = candidates.iter().take(12).cloned().collect();
         let addr = sess.controller_addr.clone();
         let secret = sess.controller_secret.clone();
-        let results: Vec<(String, DelayResult)> = stream::iter(subset)
+        let mut results: Vec<(String, DelayResult)> = stream::iter(subset.clone())
             .map(|name| {
                 let http = self.http.clone();
                 let addr = addr.clone();
@@ -1058,6 +1089,26 @@ impl ProxyEngine {
             .await;
         if !self.operation_is_current(operation) {
             return None;
+        }
+        if !results.iter().any(|(_, res)| res.is_ok()) {
+            // Primary target may be blocked/throttled; retry once against ALTERNATE_TARGET before giving up.
+            results = stream::iter(subset)
+                .map(|name| {
+                    let http = self.http.clone();
+                    let addr = addr.clone();
+                    let secret = secret.clone();
+                    async move {
+                        let delay =
+                            probe_delay(&http, &addr, &secret, &name, ALTERNATE_TARGET, 2600, 3200).await;
+                        (name, delay)
+                    }
+                })
+                .buffer_unordered(12)
+                .collect()
+                .await;
+            if !self.operation_is_current(operation) {
+                return None;
+            }
         }
         let best = results
             .iter()
@@ -1347,12 +1398,13 @@ impl ProxyEngine {
                 ai_outlet: None,
             },
         )?;
-        fs::write(&cfg_path, built.yaml.as_bytes()).map_err(|e| format!("写入测速配置失败: {e}"))?;
+        crate::config::atomic_write(&cfg_path, built.yaml.as_bytes())
+            .map_err(|e| format!("写入测速配置失败: {e}"))?;
 
         let log_guard = create_session_log(&log_path)?;
         let (child, _job) = spawn_mihomo_direct(&core.path, probe_dir, &cfg_path, &log_path, #[cfg(target_os = "android")] None)?;
         let _child = ProbeChild(child);
-        self.wait_controller_ready(&addr, &secret, Duration::from_secs(6)).await
+        self.wait_controller_ready(None, &addr, &secret, Duration::from_secs(6)).await
             .map_err(|_| "启动临时测速内核失败".to_owned())?;
         tokio::select! {
             _ = self.measure_delays_against(&addr, &secret, nodes, first, progress) => Ok(()),
@@ -1587,6 +1639,7 @@ impl ProxyEngine {
 
     async fn wait_controller_ready(
         &self,
+        operation: Option<u64>,
         addr: &str,
         secret: &str,
         timeout: Duration,
@@ -1595,6 +1648,11 @@ impl ProxyEngine {
         let url = format!("http://{addr}/version");
         let mut poll_ms = 25u64;
         loop {
+            if let Some(op) = operation {
+                if !self.operation_is_current(op) {
+                    return Err("连接请求已取消".to_string());
+                }
+            }
             if let Ok(resp) = self
                 .http
                 .get(&url)
@@ -1621,10 +1679,19 @@ impl ProxyEngine {
         }
     }
 
-    async fn wait_tun_ready(&self, addr: &str, secret: &str, timeout: Duration) -> bool {
+    async fn wait_tun_ready(
+        &self,
+        operation: u64,
+        addr: &str,
+        secret: &str,
+        timeout: Duration,
+    ) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut poll_ms = 30u64;
         loop {
+            if !self.operation_is_current(operation) {
+                return false;
+            }
             if self.tun_enabled(addr, secret).await == Some(true) && is_tun_adapter_up("Orbsi") {
                 #[cfg(windows)]
                 {
@@ -1930,17 +1997,25 @@ fn spawn_persistent_traffic_reader(
 
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
-            // Drain HTTP response headers
+            // Drain HTTP response headers and verify HTTP 200 status
+            let mut status_ok = false;
             let mut headers_ok = false;
-            for _ in 0..32 {
+            for idx in 0..32 {
                 line.clear();
                 match tokio::time::timeout(Duration::from_millis(2000), reader.read_line(&mut line))
                     .await
                 {
                     Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
                     Ok(Ok(_)) => {
+                        if idx == 0 {
+                            status_ok = line.starts_with("HTTP/")
+                                && line.split_whitespace().nth(1) == Some("200");
+                            if !status_ok {
+                                break;
+                            }
+                        }
                         if line == "\r\n" || line == "\n" {
-                            headers_ok = true;
+                            headers_ok = status_ok;
                             break;
                         }
                     }
@@ -1956,11 +2031,8 @@ fn spawn_persistent_traffic_reader(
                 continue;
             }
 
-            consecutive_failures = 0;
-            shared.alive.store(true, Ordering::Release);
-            shared.last_seen_ms.store(now_epoch_ms(), Ordering::Release);
-
             // Continuously read newline-delimited (or chunked) `{ "up": ..., "down": ... }` JSON frames
+            let mut got_frame = false;
             loop {
                 line.clear();
                 match tokio::time::timeout(Duration::from_millis(3500), reader.read_line(&mut line))
@@ -1971,6 +2043,11 @@ fn spawn_persistent_traffic_reader(
                         let t = line.trim();
                         if t.starts_with('{') {
                             if let Ok(parsed) = serde_json::from_str::<MihomoTrafficResp>(t) {
+                                if !got_frame {
+                                    got_frame = true;
+                                    consecutive_failures = 0;
+                                    shared.alive.store(true, Ordering::Release);
+                                }
                                 shared.up_bps.store(parsed.up, Ordering::Relaxed);
                                 shared.down_bps.store(parsed.down, Ordering::Relaxed);
                                 shared.last_seen_ms.store(now_epoch_ms(), Ordering::Release);
@@ -1979,7 +2056,14 @@ fn spawn_persistent_traffic_reader(
                     }
                 }
             }
-            // Stream ended unexpectedly; retry once after short pause before marking dead
+            if !got_frame {
+                consecutive_failures += 1;
+                if consecutive_failures >= 6 {
+                    shared.alive.store(false, Ordering::Release);
+                    return;
+                }
+            }
+            // Stream ended unexpectedly; retry after short pause before marking dead
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
     });
@@ -2136,7 +2220,13 @@ fn parse_single_log_routing_line(line: &str, idx: usize) -> Option<ConnectionTra
         (t.trim(), format_log_rule_display(rule_raw.trim()), chain.trim())
     } else {
         let (t, chain) = dst_and_decision.split_once(" using ")?;
-        (t.trim(), "GLOBAL".to_string(), chain.trim())
+        let trimmed_chain = chain.trim().trim_end_matches('"');
+        let inferred_rule = if trimmed_chain.eq_ignore_ascii_case("DIRECT") {
+            "DIRECT"
+        } else {
+            "GLOBAL"
+        };
+        (t.trim(), inferred_rule.to_string(), chain.trim())
     };
 
     if target_raw.is_empty() || chain_raw.is_empty() {
@@ -2598,12 +2688,56 @@ fn pick_ephemeral_port() -> Result<u16, String> {
         .map_err(|e| format!("读取本地控制端口失败: {e}"))
 }
 
+fn fill_os_random(dst: &mut [u8]) -> bool {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            if f.read_exact(dst).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                dst.as_mut_ptr(),
+                dst.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            ) == 0
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dst;
+        false
+    }
+}
+
 fn generate_secret() -> String {
+    let mut bytes = [0u8; 32];
+    if fill_os_random(&mut bytes) {
+        return format!("orbsi-{}", crate::core_binary::digest_to_hex(&bytes));
+    }
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("orbsi-{:x}-{:x}", std::process::id(), nanos)
+    let fallback = format!("orbsi-{:x}-{:x}", std::process::id(), nanos);
+    format!("orbsi-{}", crate::core_binary::sha256_hex(fallback.as_bytes()))
 }
 
 fn cleanup_empty_geodb_files(home_dir: &Path) {
@@ -2640,11 +2774,17 @@ fn summarize_mihomo_log_text(raw: &str) -> String {
     for raw_line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let cleaned = strip_mihomo_time_prefix(raw_line);
         let lower = cleaned.to_ascii_lowercase();
-        // A controller error may quote a complete subscription URL or an entire node.
-        // Suppress the whole line rather than attempting to redact arbitrary URL paths.
-        let formatted = if ["://", "password", "uuid", "token", "secret", "authorization", "short-id",
-            "private-key", "public-key", "bearer ", "subscription-userinfo", "api-key"]
-            .iter().any(|key| lower.contains(key)) {
+        // A controller or dial error may quote a subscription URL, visited host, node name, or IP.
+        // Suppress the whole line rather than leaking sensitive routing details into UI banners.
+        let sensitive = [
+            "://", "password", "uuid", "token", "secret", "authorization", "short-id",
+            "private-key", "public-key", "bearer ", "subscription-userinfo", "api-key",
+            "[tcp] ", "[udp] ", "[dns] ", " --> ", "dial tcp ", "dial udp ", "lookup ",
+            "proxy '", "proxy \"",
+        ]
+        .iter()
+        .any(|key| lower.contains(key));
+        let formatted = if sensitive {
             "内核配置或连接异常（敏感信息已隐藏）".to_string()
         } else {
             format_compact_log_line(cleaned)
@@ -3410,5 +3550,30 @@ mod tests {
         assert_eq!(traces.len(), 1);
         assert_eq!(traces[0].host, "api.anthropic.com");
         assert_eq!(traces[0].process, "Claude");
+    }
+
+    #[test]
+    fn secret_is_high_entropy_and_log_summary_hides_dial_warnings() {
+        let s1 = generate_secret();
+        let s2 = generate_secret();
+        assert!(s1.starts_with("orbsi-"));
+        assert_eq!(s1.len(), "orbsi-".len() + 64);
+        assert_ne!(s1, s2);
+
+        let leaky_log = concat!(
+            "time=\"2026-12-16T00:00:00Z\" level=warning msg=\"[TCP] dial PROXY (match RuleSet/gfw) 198.18.0.1:5000 --> secret-bank.example:443 error: dial tcp 1.2.3.4:443: i/o timeout\"\n",
+            "time=\"2026-12-16T00:00:01Z\" level=error msg=\"Parse config error: proxy 'My-VIP-Node' invalid\"\n",
+            "time=\"2026-12-16T00:00:02Z\" level=warning msg=\"lookup private-airport.example: no such host\"\n",
+        );
+        let summary = summarize_mihomo_log_text(leaky_log);
+        assert!(!summary.contains("secret-bank.example"), "visited host leaked: {summary}");
+        assert!(!summary.contains("1.2.3.4"), "server IP leaked: {summary}");
+        assert!(!summary.contains("My-VIP-Node"), "node name leaked: {summary}");
+        assert!(!summary.contains("private-airport.example"), "lookup host leaked: {summary}");
+
+        let direct_line = "time=\"2026-12-16T00:00:03Z\" level=info msg=\"[TCP] 198.18.0.1:51234 --> baidu.com:443 using DIRECT\"";
+        let trace = parse_single_log_routing_line(direct_line, 0).unwrap();
+        assert_eq!(trace.rule, "DIRECT");
+        assert!(trace.is_direct);
     }
 }

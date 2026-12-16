@@ -923,7 +923,7 @@ proxy-groups:
         "rejected domain must not reach upstream proxy"
     );
 
-    // 3. Hot-reload back to PROXY and verify immediate recovery without restarting Mihomo
+    // 3. Hot-reload back to PROXY via `?force=true` and verify immediate recovery without restarting Mihomo
     let proxy_cfg = build_cfg(vec![
         UserRule::new(
             UserRuleKind::DomainSuffix,
@@ -932,7 +932,7 @@ proxy-groups:
         )
         .unwrap(),
     ]);
-    http.put(format!("http://{control}/configs?force=false"))
+    http.put(format!("http://{control}/configs?force=true"))
         .bearer_auth("test")
         .json(&json!({"payload": proxy_cfg.to_string()}))
         .send()
@@ -946,5 +946,71 @@ proxy-groups:
     )
     .await
     .unwrap();
-    eprintln!("Live hot-reload UserRule (PROXY -> REJECT -> PROXY) + DELETE /connections OK");
+
+    // 4. Verify `?force=true` actually applies `allow-lan` and `mixed-port` (`open -> closed -> open`)!
+    let mut lan_on = proxy_cfg.clone();
+    lan_on["allow-lan"] = json!(true);
+    http.put(format!("http://{control}/configs?force=true"))
+        .bearer_auth("test")
+        .json(&json!({"payload": lan_on.to_string()}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let cfg_resp: serde_json::Value = http
+        .get(format!("http://{control}/configs"))
+        .bearer_auth("test")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cfg_resp["allow-lan"].as_bool(), Some(true), "allow-lan must hot-reload to true");
+
+    // Disable allow-lan and close mixed-port (0) via `?force=true`
+    let mut port_off = lan_on.clone();
+    port_off["allow-lan"] = json!(false);
+    port_off["mixed-port"] = json!(0);
+    http.put(format!("http://{control}/configs?force=true"))
+        .bearer_auth("test")
+        .json(&json!({"payload": port_off.to_string()}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let cfg_off: serde_json::Value = http
+        .get(format!("http://{control}/configs"))
+        .bearer_auth("test")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cfg_off["allow-lan"].as_bool(), Some(false), "allow-lan must hot-reload back to false");
+    assert_eq!(cfg_off["mixed-port"].as_u64(), Some(0), "mixed-port must hot-reload to 0");
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", mixed)).await.is_err(),
+        "closed mixed-port must refuse TCP connections"
+    );
+
+    // Re-open mixed-port via `?force=true` and verify live traffic flows again
+    http.put(format!("http://{control}/configs?force=true"))
+        .bearer_auth("test")
+        .json(&json!({"payload": proxy_cfg.to_string()}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        check_tcp(mixed, &upstream, &http, &control),
+    )
+    .await
+    .unwrap();
+    eprintln!("Live hot-reload UserRule + allow-lan + mixed-port (open -> 0 -> open) + DELETE /connections OK");
 }

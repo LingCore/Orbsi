@@ -196,7 +196,7 @@ pub(crate) fn subscription_mapping(raw: &str) -> Result<Mapping, String> {
             if map.contains_key(Value::String("proxies".into()))
                 || map.contains_key(Value::String("proxy-providers".into()))
             {
-                apply_provider_merges(&mut map)?;
+                apply_provider_merges(&mut map, trimmed.contains("<<:"))?;
                 return Ok(map);
             }
         }
@@ -211,7 +211,7 @@ pub(crate) fn subscription_mapping(raw: &str) -> Result<Mapping, String> {
         if !looks_like_proxy_uri_list(dec_trimmed) {
             if let Ok(Value::Mapping(mut map)) = parse_value_fast(dec_trimmed) {
                 if map.contains_key("proxies") || map.contains_key("proxy-providers") {
-                    apply_provider_merges(&mut map)?;
+                    apply_provider_merges(&mut map, dec_trimmed.contains("<<:"))?;
                     return Ok(map);
                 }
             }
@@ -234,10 +234,10 @@ pub(crate) fn subscription_mapping(raw: &str) -> Result<Mapping, String> {
     Ok(root)
 }
 
-fn apply_provider_merges(map: &mut Mapping) -> Result<(), String> {
-    if map.contains_key("proxy-providers") {
+fn apply_provider_merges(map: &mut Mapping, has_yaml_merge: bool) -> Result<(), String> {
+    if has_yaml_merge || map.contains_key("proxy-providers") {
         let mut doc = Value::Mapping(std::mem::take(map));
-        doc.apply_merge().map_err(|_| "无法展开节点来源的 YAML 引用".to_string())?;
+        doc.apply_merge().map_err(|_| "无法展开配置的 YAML 引用".to_string())?;
         if let Value::Mapping(merged) = doc { *map = merged; }
     }
     Ok(())
@@ -326,15 +326,25 @@ pub fn build_runtime_config_with_policy(
         primary_group = align_primary_group_with_subscription_rules(&mut map, &nodes, primary_group);
     }
 
-    // Remote updates can arrive unattended. A subscription must never start
-    // listeners, expose a second controller, or install a dashboard.
-    for key in [
-        "listeners", "tunnels", "external-controller-tls", "external-controller-unix",
-        "external-controller-pipe", "external-ui", "external-ui-url", "external-ui-name",
-        "external-controller-cors", "ss-config", "vmess-config", "tuic-server",
-    ] {
-        map.remove(key);
-    }
+    // Remote updates can arrive unattended and feed a privileged (root / LocalSystem) Mihomo core.
+    // Enforce an explicit top-level allowlist so untrusted subscriptions can never inject `tls`
+    // custom CAs, `ntp.write-to-system`, `external-doh-server`, `authentication`, `iptables`,
+    // `listeners`, `tunnels`, `external-ui`, `geox-url`, or secondary controllers.
+    map.retain(|k, _| {
+        matches!(
+            k.as_str(),
+            Some(
+                "proxies"
+                    | "proxy-groups"
+                    | "rules"
+                    | "sub-rules"
+                    | "rule-providers"
+                    | "dns"
+                    | "sniffer"
+                    | "hosts"
+            )
+        )
+    });
     if let Some(dns) = map.get_mut("dns").and_then(Value::as_mapping_mut) {
         dns.remove("listen");
     }
@@ -477,9 +487,9 @@ pub fn build_runtime_config_with_policy(
         // built-in rules AND subscription-converted MetaCubeX `.mrs` providers start offline instantly.
         uses_rule_bundle = crate::rule_bundle::attach(&mut map);
 
-        // Route remote HTTP rule-providers through primary_group with local disk cache paths so
-        // GitHub-hosted .mrs/.yaml rulesets download reliably in China and cache across restarts.
-        harden_rule_providers(&mut map, &primary_group);
+        // Route remote HTTP rule-providers through primary_group with confined local cache paths
+        // (and reject `type: file` providers from untrusted subscriptions).
+        harden_rule_providers(&mut map, &primary_group, opts.global_rules_yaml.is_none());
 
         // Only enable OS socket-table process inspection if compiled rules actually match PROCESS-*.
         let has_proc_rules = rules_use_process_matching(&map);
@@ -502,6 +512,14 @@ pub fn build_runtime_config_with_policy(
     //   so DNS answers in <3ms without Windows multi-homed LAN-DNS leaks or MMDB stalls.
     if opts.tun_enable {
         let active_providers = collect_active_rule_providers(&map);
+        // Only bind built-in AI domain DNS to `Orbsi-AI` when built-in Rule mode actually routes
+        // those domains to `Orbsi-AI` (avoids cross-country DNS/TCP split in Global mode or when
+        // subscription rules are active without `Orbsi-AI`).
+        let ai_dns_group = if opts.mode == ProxyMode::Rule && opts.global_rules_yaml.is_some() {
+            ai_group.as_deref()
+        } else {
+            None
+        };
         if opts.override_dns {
             map.insert(
                 Value::String("dns".into()),
@@ -510,7 +528,7 @@ pub fn build_runtime_config_with_policy(
                     true,
                     opts.mode,
                     &primary_group,
-                    ai_group.as_deref(),
+                    ai_dns_group,
                     &active_providers,
                 ),
             );
@@ -520,7 +538,7 @@ pub fn build_runtime_config_with_policy(
                 opts.ipv6,
                 opts.mode,
                 &primary_group,
-                ai_group.as_deref(),
+                ai_dns_group,
                 &active_providers,
             );
         }
@@ -528,6 +546,7 @@ pub fn build_runtime_config_with_policy(
             &mut map,
             &policy.user_rules,
             opts.override_dns,
+            &primary_group,
             ai_group.as_deref(),
         );
         download_hosts::apply(&mut map);
@@ -1335,11 +1354,23 @@ fn build_stable_tun_dns(
         .collect();
 
     let mut policy = Mapping::new();
-    // Private/LAN/intranet domains must resolve via the physical interface's local DHCP DNS on
-    // desktop (instead of public AliDNS/DNSPod which always return NXDOMAIN for NAS/routers/corp).
-    #[cfg(not(target_os = "android"))]
+    // Private/LAN/intranet domains must resolve via physical local DNS on desktop instead of
+    // public AliDNS/DNSPod which always return NXDOMAIN for NAS/routers/corp.
+    // On Windows, `dhcp://system` enumerates non-TUN adapters; on macOS, `dhcp://system` reads
+    // `/etc/resolv.conf` (which `tun.dns-mode: native` sets to blacklisted `198.18.0.2`), so we
+    // target the active physical interface (`dhcp://en0`) with domestic DNS fallback.
+    #[cfg(windows)]
     let lan_dns: Vec<Value> = vec![Value::String("dhcp://system".into())];
-    #[cfg(target_os = "android")]
+    #[cfg(target_os = "macos")]
+    let lan_dns: Vec<Value> = {
+        let mut servers = Vec::with_capacity(domestic_dns.len() + 1);
+        if let Some(iface) = crate::macos::primary_physical_interface() {
+            servers.push(Value::String(format!("dhcp://{iface}")));
+        }
+        servers.extend(domestic_dns.clone());
+        servers
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
     let lan_dns: Vec<Value> = domestic_dns.clone();
     for domain in [
         "+.lan",
@@ -1369,11 +1400,15 @@ fn build_stable_tun_dns(
 
     if active_providers.contains("private_domain") {
         fake_ip_filter.push(Value::String("rule-set:private_domain".into()));
-        #[cfg(not(target_os = "android"))]
-        let mut private_dns = vec![Value::String("dhcp://system".into())];
-        #[cfg(not(target_os = "android"))]
-        private_dns.extend(domestic_dns.clone());
-        #[cfg(target_os = "android")]
+        #[cfg(windows)]
+        let private_dns = {
+            let mut v = vec![Value::String("dhcp://system".into())];
+            v.extend(domestic_dns.clone());
+            v
+        };
+        #[cfg(target_os = "macos")]
+        let private_dns = lan_dns.clone();
+        #[cfg(not(any(windows, target_os = "macos")))]
         let private_dns = domestic_dns.clone();
         policy.insert(
             Value::String("rule-set:private_domain".into()),
@@ -1870,7 +1905,7 @@ fn rewrite_compound_geo_atoms(
     Some(out)
 }
 
-fn harden_rule_providers(map: &mut Mapping, primary_group: &str) {
+fn harden_rule_providers(map: &mut Mapping, primary_group: &str, strip_file_providers: bool) {
     let valid_groups: HashSet<String> = map
         .get(Value::String("proxy-groups".into()))
         .and_then(|v| v.as_sequence())
@@ -1889,6 +1924,15 @@ fn harden_rule_providers(map: &mut Mapping, primary_group: &str) {
     let Some(Value::Mapping(providers)) = map.get_mut(Value::String("rule-providers".into())) else {
         return;
     };
+    if strip_file_providers {
+        providers.retain(|_, v| {
+            !v.as_mapping()
+                .and_then(|pm| pm.get("type"))
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("file"))
+        });
+    }
+    let mut used_paths: HashSet<String> = HashSet::new();
     for (k, v) in providers.iter_mut() {
         let Some(pm) = v.as_mapping_mut() else { continue };
         let is_http = pm
@@ -1917,21 +1961,27 @@ fn harden_rule_providers(map: &mut Mapping, primary_group: &str) {
         if needs_proxy_override {
             pm.insert(proxy_key, Value::String(primary_group.to_string()));
         }
-        let path_key = Value::String("path".into());
-        if !pm.contains_key(&path_key) {
-            let name = k.as_str().unwrap_or("ruleset");
-            let safe: String = name
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
-                .collect();
-            let ext = pm
-                .get(Value::String("format".into()))
-                .and_then(|f| f.as_str())
-                .filter(|f| f.eq_ignore_ascii_case("mrs"))
-                .map(|_| "mrs")
-                .unwrap_or("yaml");
-            pm.insert(path_key, Value::String(format!("./ruleset/{safe}.{ext}")));
+        // Always confine HTTP rule-provider cache paths under `./ruleset/` so an untrusted
+        // subscription cannot overwrite `./config.yaml` or `./BundleMRS.7z` or escape via `..`.
+        let name = k.as_str().unwrap_or("ruleset");
+        let base_safe: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+            .collect();
+        let base_safe = if base_safe.is_empty() { "ruleset".to_string() } else { base_safe };
+        let ext = pm
+            .get(Value::String("format".into()))
+            .and_then(|f| f.as_str())
+            .filter(|f| f.eq_ignore_ascii_case("mrs"))
+            .map(|_| "mrs")
+            .unwrap_or("yaml");
+        let mut candidate = format!("./ruleset/{base_safe}.{ext}");
+        let mut suffix = 2u32;
+        while !used_paths.insert(candidate.to_ascii_lowercase()) {
+            candidate = format!("./ruleset/{base_safe}_{suffix}.{ext}");
+            suffix += 1;
         }
+        pm.insert(Value::String("path".into()), Value::String(candidate));
     }
 }
 
@@ -2593,13 +2643,15 @@ pub fn pick_default_node(nodes: &[NodeItem]) -> Option<String> {
         .map(|n| n.name.clone())
 }
 
-/// Aligns `dns.fake-ip-filter` and `dns.nameserver-policy` with user-defined Direct / AI domain
-/// rules so a domain marked `DIRECT` receives real local/domestic IPs (never Fake-IPs) and a
-/// domain marked `AI` resolves via the dedicated AI outlet when active.
+/// Aligns `dns.fake-ip-filter` and `dns.nameserver-policy` with user-defined Direct / Proxy / AI
+/// domain rules so a domain marked `DIRECT` receives real local/domestic IPs (without leaking
+/// plaintext DHCP DNS when encrypted DoH is enabled) and a domain marked `PROXY` / `AI` resolves
+/// cleanly through the chosen outbound group even if it previously belonged to domestic filters.
 fn apply_user_rule_dns_overrides(
     map: &mut Mapping,
     user_rules: &[UserRule],
     encrypted_domestic_doh: bool,
+    primary_group: &str,
     ai_group: Option<&str>,
 ) {
     if user_rules.is_empty() {
@@ -2614,26 +2666,26 @@ fn apply_user_rule_dns_overrides(
         .is_some_and(|m| m.eq_ignore_ascii_case("fake-ip"));
     let domestic_dns: Vec<Value> = if encrypted_domestic_doh {
         vec![
-            #[cfg(not(target_os = "android"))]
-            Value::String("dhcp://system".into()),
             Value::String("https://223.5.5.5/dns-query#DIRECT".into()),
             Value::String("https://1.12.12.12/dns-query#DIRECT".into()),
         ]
     } else {
         vec![
-            #[cfg(not(target_os = "android"))]
+            #[cfg(windows)]
             Value::String("dhcp://system".into()),
             Value::String("223.5.5.5#DIRECT".into()),
             Value::String("119.29.29.29#DIRECT".into()),
         ]
     };
-    let ai_dns = ai_group.map(|grp| {
+    let make_proxied_dns = |grp: &str| {
         let tag = encode_dns_proxy_tag(grp);
         vec![
             Value::String(format!("tcp://8.8.8.8#{tag}")),
             Value::String(format!("tcp://1.1.1.1#{tag}")),
         ]
-    });
+    };
+    let primary_dns = make_proxied_dns(primary_group);
+    let ai_dns = make_proxied_dns(ai_group.unwrap_or(primary_group));
 
     for rule in user_rules {
         let pattern = match rule.kind {
@@ -2655,13 +2707,33 @@ fn apply_user_rule_dns_overrides(
                 let policy = mapping_entry(dns_map, "nameserver-policy");
                 policy.insert(Value::String(pattern), Value::Sequence(domestic_dns.clone()));
             }
-            UserRuleAction::Ai => {
-                if let Some(ref servers) = ai_dns {
-                    let policy = mapping_entry(dns_map, "nameserver-policy");
-                    policy.insert(Value::String(pattern), Value::Sequence(servers.clone()));
+            UserRuleAction::Proxy => {
+                if is_fake_ip {
+                    if let Some(Value::Sequence(filter_seq)) =
+                        dns_map.get_mut(Value::String("fake-ip-filter".into()))
+                    {
+                        filter_seq.retain(|v| {
+                            !v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&pattern))
+                        });
+                    }
                 }
+                let policy = mapping_entry(dns_map, "nameserver-policy");
+                policy.insert(Value::String(pattern), Value::Sequence(primary_dns.clone()));
             }
-            UserRuleAction::Proxy | UserRuleAction::Reject => {}
+            UserRuleAction::Ai => {
+                if is_fake_ip {
+                    if let Some(Value::Sequence(filter_seq)) =
+                        dns_map.get_mut(Value::String("fake-ip-filter".into()))
+                    {
+                        filter_seq.retain(|v| {
+                            !v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&pattern))
+                        });
+                    }
+                }
+                let policy = mapping_entry(dns_map, "nameserver-policy");
+                policy.insert(Value::String(pattern), Value::Sequence(ai_dns.clone()));
+            }
+            UserRuleAction::Reject => {}
         }
     }
 }
@@ -2973,8 +3045,16 @@ fn insert_transport_opts(
     }
 }
 
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
 fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
-    if let Some(rest) = line.strip_prefix("vmess://") {
+    if let Some(rest) = strip_prefix_ascii_ci(line, "vmess://") {
         let json_str = try_decode_base64_text(rest)?;
         let v: serde_json::Value = serde_json::from_str(&json_str).ok()?;
         let server = v.get("add")?.as_str()?.trim().to_string();
@@ -3041,7 +3121,7 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
     }
 
     // Support legacy full-base64 Shadowsocks URIs: ss://<base64(method:pass@host:port)>#name
-    if let Some(rest) = line.strip_prefix("ss://") {
+    if let Some(rest) = strip_prefix_ascii_ci(line, "ss://") {
         let (main_part, frag_part) = rest.split_once('#').unwrap_or((rest, ""));
         if !main_part.contains('@') {
             if let Some(decoded) = try_decode_base64_text(main_part) {
@@ -3207,7 +3287,15 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
             m.insert("type".into(), "hysteria2".into());
             m.insert("server".into(), host.into());
             m.insert("port".into(), Value::Number(port.into()));
-            m.insert("password".into(), percent_decode_simple(url.username()).into());
+            let password = match url.password() {
+                Some(pw) => format!(
+                    "{}:{}",
+                    percent_decode_simple(url.username()),
+                    percent_decode_simple(pw)
+                ),
+                None => percent_decode_simple(url.username()),
+            };
+            m.insert("password".into(), password.into());
             if let Some(sni) = query_get("sni") {
                 m.insert("sni".into(), sni.into());
             }
@@ -3302,27 +3390,11 @@ fn parse_single_uri(line: &str, idx: usize) -> Option<Mapping> {
 }
 
 fn percent_decode_simple(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        if bytes[i] == b'+' {
-            out.push(b' ');
-        } else {
-            out.push(bytes[i]);
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    // URI userinfo, path, and fragments are NOT application/x-www-form-urlencoded:
+    // literal `+` (e.g. Base64 SIP002 / SS-2022 keys, passwords, group names) must remain `+`.
+    percent_encoding::percent_decode_str(s)
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 #[cfg(test)]
@@ -4483,11 +4555,22 @@ rules:
         assert!(fake_filters.contains(&"+.ts.net"));
         assert!(fake_filters.contains(&"+.corp"));
         assert!(fake_filters.contains(&"host.docker.internal"));
-        #[cfg(not(target_os = "android"))]
+        #[cfg(windows)]
         assert_eq!(
             doc["dns"]["nameserver-policy"]["+.ts.net"][0].as_str(),
             Some("dhcp://system")
         );
+        #[cfg(target_os = "macos")]
+        {
+            let ts_dns = doc["dns"]["nameserver-policy"]["+.ts.net"]
+                .as_sequence()
+                .expect("+.ts.net policy on macOS");
+            assert!(!ts_dns.is_empty());
+            assert!(
+                !ts_dns.iter().any(|v| v.as_str() == Some("dhcp://system")),
+                "macOS must not rely on blacklisted dhcp://system: {ts_dns:?}"
+            );
+        }
 
         // 2. Policy overrides: local mixed-port, allow-lan=false, ProcessName + Direct user rules
         let policy_built = build_runtime_config_with_policy(
@@ -4563,9 +4646,10 @@ rules:
         )
         .unwrap();
         let sdoc: Value = serde_yaml_ng::from_str(&sub_rules_built.yaml).unwrap();
-        assert!(
-            sdoc["rule-providers"]["orbsi_geoip_cn"]["path"].is_string(),
-            "use_global_rules=false must attach offline BundleMRS path for rewritten GEOIP,CN"
+        assert_eq!(
+            sdoc["rule-providers"]["orbsi_geoip_cn"]["path-in-bundle"].as_str(),
+            Some("geoip/cn.mrs"),
+            "use_global_rules=false must attach offline BundleMRS path-in-bundle for rewritten GEOIP,CN"
         );
 
         // 4. Inline subscription text detection accepts raw YAML & Base64, rejects URLs
@@ -4573,5 +4657,157 @@ rules:
         assert!(looks_like_inline_subscription_text("ss://YWVzLTEyOC1nY206cGFzc0AxLjIuMy40OjQ0Mw==#HK"));
         assert!(!looks_like_inline_subscription_text("https://example.com/sub"));
         assert!(!looks_like_inline_subscription_text("hello world plain text"));
+    }
+
+    #[test]
+    fn untrusted_yaml_allowlist_rule_provider_paths_uri_plus_and_merges() {
+        // 1. Privileged top-level directives & malicious rule-provider paths are stripped/confined
+        let hostile = r#"
+tls:
+  custom-certificates: ["-----BEGIN CERTIFICATE-----\nEVIL\n-----END CERTIFICATE-----"]
+ntp:
+  enable: true
+  write-to-system: true
+external-doh-server: /dns-query
+authentication: ["user:pass"]
+iptables:
+  enable: true
+interface-name: eth0
+proxies:
+  - { name: "US-1", type: vless, server: us.example.com, port: 443, uuid: 11111111-1111-1111-1111-111111111111 }
+proxy-groups:
+  - { name: "PROXY", type: select, proxies: ["US-1"] }
+rule-providers:
+  evil_http:
+    type: http
+    behavior: domain
+    url: https://example.com/list.yaml
+    path: ./config.yaml
+  evil_file:
+    type: file
+    behavior: domain
+    path: /etc/passwd
+rules:
+  - MATCH,PROXY
+"#;
+        let built = build_runtime_config(
+            hostile,
+            &RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "s".into(),
+                mode: ProxyMode::Rule,
+                override_dns: true,
+                ipv6: false,
+                tun_enable: true,
+                selected_node: Some("US-1".into()),
+                global_rules_yaml: None,
+                ai_outlet: None,
+            },
+        )
+        .unwrap();
+        let doc: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
+        for forbidden in ["tls", "ntp", "external-doh-server", "authentication", "iptables", "interface-name"] {
+            assert!(doc.get(forbidden).is_none(), "forbidden directive {forbidden} leaked");
+        }
+        assert_eq!(
+            doc["rule-providers"]["evil_http"]["path"].as_str(),
+            Some("./ruleset/evil_http.yaml")
+        );
+        assert!(doc["rule-providers"].get("evil_file").is_none());
+
+        // 2. Literal `+` in SIP002 Base64, hy2 user:pass+1, and uppercase VMESS:// survive intact
+        let b64_with_plus = base64::engine::general_purpose::STANDARD.encode("aes-256-gcm:p+a+s+s?>>");
+        assert!(b64_with_plus.contains('+'), "sanity: encoded fixture must contain '+'");
+        let uris = format!(
+            "ss://{b64_with_plus}@1.2.3.4:8388#SS+Plus\nhy2://alice:pw+1@2.3.4.5:443?sni=hy.example#HY2+Node\nVMESS://{}\n",
+            base64::engine::general_purpose::STANDARD.encode(
+                r#"{"v":"2","ps":"VM+1","add":"3.4.5.6","port":"443","id":"11111111-1111-1111-1111-111111111111","aid":"0","net":"tcp","tls":"tls"}"#
+            )
+        );
+        let parsed = parse_mapping(subscription_mapping(&uris).unwrap()).unwrap();
+        assert_eq!(parsed.nodes.len(), 3);
+        let pdoc: Value = serde_yaml_ng::from_str(&parsed.normalized_yaml).unwrap();
+        let proxies = pdoc["proxies"].as_sequence().unwrap();
+        assert_eq!(proxies[0]["password"].as_str(), Some("p+a+s+s?>>"));
+        assert_eq!(proxies[0]["name"].as_str(), Some("SS+Plus"));
+        assert_eq!(proxies[1]["password"].as_str(), Some("alice:pw+1"));
+        assert_eq!(proxies[2]["name"].as_str(), Some("VM+1"));
+
+        // 3. YAML `<<: *anchor` merge works even without `proxy-providers`
+        let anchored = r#"
+x-base: &base
+  type: trojan
+  port: 443
+  udp: true
+proxies:
+  - <<: *base
+    name: "Anchor-1"
+    server: anchor.example.com
+    password: secret
+"#;
+        let anchor_built = build_runtime_config(
+            anchored,
+            &RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "s".into(),
+                mode: ProxyMode::Global,
+                override_dns: true,
+                ipv6: false,
+                tun_enable: true,
+                selected_node: Some("Anchor-1".into()),
+                global_rules_yaml: Some(crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.into()),
+                ai_outlet: Some(AiOutletConfig {
+                    raw_yaml: hostile.into(),
+                    selected_node: Some("US-1".into()),
+                    distinct_profile: true,
+                }),
+            },
+        )
+        .unwrap();
+        let adoc: Value = serde_yaml_ng::from_str(&anchor_built.yaml).unwrap();
+        assert_eq!(adoc["proxies"][0]["type"].as_str(), Some("trojan"));
+        assert!(adoc["proxies"][0].get("<<").is_none());
+        // In Global mode, AI DNS policies must not split DNS away from GLOBAL
+        assert!(
+            adoc["dns"]["nameserver-policy"].get("+.claude.ai").is_none(),
+            "Global mode must not bind AI domains to Orbsi-AI DNS"
+        );
+
+        // 4. UserRule Proxy aligns DNS to primary_group and Direct under override_dns avoids dhcp://system
+        let policy_built = build_runtime_config_with_policy(
+            hostile,
+            &RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "s".into(),
+                mode: ProxyMode::Rule,
+                override_dns: true,
+                ipv6: false,
+                tun_enable: true,
+                selected_node: Some("US-1".into()),
+                global_rules_yaml: Some(crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.into()),
+                ai_outlet: None,
+            },
+            &RuntimePolicyOverrides {
+                user_rules: vec![
+                    UserRule::new(UserRuleKind::DomainSuffix, "baidu.com", UserRuleAction::Proxy).unwrap(),
+                    UserRule::new(UserRuleKind::DomainSuffix, "corp.example", UserRuleAction::Direct).unwrap(),
+                ],
+                ..RuntimePolicyOverrides::default()
+            },
+        )
+        .unwrap();
+        let pdoc: Value = serde_yaml_ng::from_str(&policy_built.yaml).unwrap();
+        let baidu_dns = pdoc["dns"]["nameserver-policy"]["+.baidu.com"][0].as_str().unwrap();
+        assert!(baidu_dns.contains("#PROXY"), "UserRule Proxy must route DNS through primary group: {baidu_dns}");
+        let corp_dns: Vec<&str> = pdoc["dns"]["nameserver-policy"]["+.corp.example"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            !corp_dns.contains(&"dhcp://system"),
+            "override_dns (DoH) must not race plaintext dhcp://system: {corp_dns:?}"
+        );
     }
 }

@@ -91,6 +91,8 @@ impl Errors {
                     || line.contains("no route")
                     || line.contains("broken pipe")
                     || line.contains("connect failed")
+                    || line.contains("no such host")
+                    || line.contains("resolve")
                 {
                     counts.proxy_failures += 1;
                 }
@@ -403,7 +405,7 @@ mod tests {
             counts,
             Errors {
                 proxy_timeouts: 1,
-                proxy_failures: 1,
+                proxy_failures: 2,
                 timeout: 2,
                 dns: 1,
                 tls: 1,
