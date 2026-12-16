@@ -229,8 +229,14 @@ echo '{helper_sha}  orbsi-helper' | /usr/bin/shasum -a 256 -c - >/dev/null
 
 /// Uninstalls the persistent macOS LaunchDaemon and cleans up `/Library/Application Support/Orbsi`.
 pub fn uninstall_helper_via_prompt(helper_exe: Option<&Path>) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
     let installed_helper = Path::new(MACOS_HELPER_INSTALL_DIR).join("orbsi-helper");
-    let script = if installed_helper.is_file() {
+    let trusted_installed = fs::symlink_metadata(&installed_helper)
+        .ok()
+        .is_some_and(|m| {
+            !m.file_type().is_symlink() && m.is_file() && m.uid() == 0 && m.gid() == 0
+        });
+    let script = if trusted_installed {
         format!(
             "set -eu\n{} --uninstall",
             quote_sh(&installed_helper.to_string_lossy())
@@ -593,14 +599,15 @@ pub fn is_tun_adapter_up() -> bool {
     found
 }
 
-/// Checks whether at least one physical Ethernet / Wi-Fi interface (`en*`) is UP, RUNNING,
-/// and holds a usable non-link-local IP address.
-pub fn has_operational_physical_nic() -> bool {
+/// Returns the first UP, RUNNING physical Ethernet / Wi-Fi interface (`en*`) holding a usable
+/// non-link-local IP address (e.g. `"en0"`), so macOS LAN DNS can query interface DHCP directly
+/// instead of reading `/etc/resolv.conf` (which `tun.dns-mode: native` sets to `198.18.0.2`).
+pub fn primary_physical_interface() -> Option<String> {
     let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut addrs) } != 0 || addrs.is_null() {
-        return true;
+        return None;
     }
-    let mut found = false;
+    let mut found: Option<String> = None;
     let mut cur = addrs;
     while !cur.is_null() {
         let ifa = unsafe { &*cur };
@@ -617,7 +624,7 @@ pub fn has_operational_physical_nic() -> bool {
                         let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
                         let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                         if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
-                            found = true;
+                            found = Some(name.into_owned());
                             break;
                         }
                     }
@@ -627,7 +634,7 @@ pub fn has_operational_physical_nic() -> bool {
                         let seg0 = ip.segments()[0];
                         let is_link_local = (seg0 & 0xffc0) == 0xfe80;
                         if !ip.is_loopback() && !is_link_local && !ip.is_unspecified() {
-                            found = true;
+                            found = Some(name.into_owned());
                             break;
                         }
                     }
@@ -639,6 +646,12 @@ pub fn has_operational_physical_nic() -> bool {
     }
     unsafe { libc::freeifaddrs(addrs) };
     found
+}
+
+/// Checks whether at least one physical Ethernet / Wi-Fi interface (`en*`) is UP, RUNNING,
+/// and holds a usable non-link-local IP address.
+pub fn has_operational_physical_nic() -> bool {
+    primary_physical_interface().is_some()
 }
 
 /// Sums received and transmitted bytes across operational physical interfaces (`en*`)

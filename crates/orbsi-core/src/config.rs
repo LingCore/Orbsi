@@ -245,31 +245,38 @@ impl UserRule {
         if trimmed.is_empty() || trimmed.len() > 253 {
             return Err("规则匹配值不能为空且不超过 253 个字符".to_string());
         }
-        if trimmed.chars().any(|c| c.is_control() || matches!(c, ',' | '\n' | '\r')) {
-            return Err("规则匹配值不能包含逗号或换行符".to_string());
+        if trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ',' | '\n' | '\r' | '(' | ')'))
+        {
+            return Err("规则匹配值不能包含逗号、括号或换行符".to_string());
         }
         let normalized = match kind {
             UserRuleKind::DomainSuffix | UserRuleKind::Domain => {
-                let cleaned = trimmed
-                    .trim_start_matches("http://")
-                    .trim_start_matches("https://")
+                let lowered = trimmed.to_ascii_lowercase();
+                let cleaned = lowered
+                    .strip_prefix("http://")
+                    .or_else(|| lowered.strip_prefix("https://"))
+                    .unwrap_or(&lowered)
                     .split('/')
                     .next()
                     .unwrap_or("")
                     .trim_start_matches("*.")
                     .trim_start_matches("+.")
-                    .trim_matches('.')
-                    .to_ascii_lowercase();
-                // Strip optional :port suffix if pasted from connection target
+                    .trim_matches('.');
+                // Strip optional :port suffix if pasted from connection target (require non-empty port!)
                 let host = cleaned
                     .rsplit_once(':')
-                    .filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit()))
+                    .filter(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
                     .map(|(h, _)| h)
-                    .unwrap_or(&cleaned);
-                if host.is_empty()
-                    || host.contains(' ')
-                    || host.parse::<std::net::IpAddr>().is_ok()
-                {
+                    .unwrap_or(cleaned);
+                let valid_host = !host.is_empty()
+                    && host.parse::<std::net::IpAddr>().is_err()
+                    && !host.contains("..")
+                    && host.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')
+                    });
+                if !valid_host {
                     return Err("请输入有效域名（例如 example.com）".to_string());
                 }
                 host.to_string()
@@ -682,9 +689,11 @@ impl StagedProfileYaml {
 impl AppPaths {
     pub fn stage_profile_yaml(&self, id: &str, yaml: &str) -> Result<StagedProfileYaml, String> {
         use std::io::Write;
+        let dest = self.validated_profile_yaml_path(id)?;
         let mut file = tempfile::NamedTempFile::new_in(&self.profiles_dir).map_err(|e| format!("创建配置临时文件失败: {e}"))?;
         file.write_all(yaml.as_bytes()).map_err(|e| format!("写入配置失败: {e}"))?;
-        Ok(StagedProfileYaml { pending: file.into_temp_path(), destination: self.profile_yaml_path(id) })
+        let _ = file.as_file().sync_data();
+        Ok(StagedProfileYaml { pending: file.into_temp_path(), destination: dest })
     }
 
     pub fn default_app() -> Result<Self, String> {
@@ -730,8 +739,31 @@ impl AppPaths {
         })
     }
 
+    fn is_safe_profile_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= 128
+            && id != "."
+            && id != ".."
+            && !id.contains('/')
+            && !id.contains('\\')
+            && !id.contains('\0')
+            && !id.contains("..")
+    }
+
+    fn validated_profile_yaml_path(&self, id: &str) -> Result<PathBuf, String> {
+        if !Self::is_safe_profile_id(id) {
+            return Err("无效的订阅配置标识".to_string());
+        }
+        Ok(self.profiles_dir.join(format!("{id}.yaml")))
+    }
+
     pub fn profile_yaml_path(&self, id: &str) -> PathBuf {
-        self.profiles_dir.join(format!("{id}.yaml"))
+        let safe = if Self::is_safe_profile_id(id) {
+            id
+        } else {
+            "_invalid_"
+        };
+        self.profiles_dir.join(format!("{safe}.yaml"))
     }
 
     pub fn runtime_config_path(&self) -> PathBuf {
@@ -825,18 +857,22 @@ impl AppPaths {
     }
 
     pub fn save_profile_yaml(&self, id: &str, raw_yaml: &str) -> Result<(), String> {
-        atomic_write(&self.profile_yaml_path(id), raw_yaml.as_bytes())
+        let path = self.validated_profile_yaml_path(id)?;
+        atomic_write(&path, raw_yaml.as_bytes())
     }
 
     pub fn load_profile_yaml(&self, id: &str) -> Result<String, String> {
-        fs::read_to_string(self.profile_yaml_path(id))
+        let path = self.validated_profile_yaml_path(id)?;
+        fs::read_to_string(path)
             .map_err(|e| format!("读取配置文件失败: {e}"))
     }
 
     pub fn remove_profile(&self, id: &str) -> Result<Vec<ProfileMeta>, String> {
         let mut profiles = self.load_profiles();
         profiles.retain(|p| p.id != id);
-        let _ = fs::remove_file(self.profile_yaml_path(id));
+        if let Ok(path) = self.validated_profile_yaml_path(id) {
+            let _ = fs::remove_file(path);
+        }
         self.save_profiles_index(&profiles)?;
         Ok(profiles)
     }
@@ -860,7 +896,7 @@ pub fn new_profile_id() -> String {
     format!("p-{nanos:x}-{:x}", SEQUENCE.fetch_add(1, Ordering::Relaxed))
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let parent = path
         .parent()
@@ -868,6 +904,11 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)
         .map_err(|e| format!("创建临时文件失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tmp.as_file().set_permissions(fs::Permissions::from_mode(0o600));
+    }
     tmp.write_all(bytes)
         .map_err(|e| format!("写入临时文件失败: {e}"))?;
     let _ = tmp.as_file().sync_data();
@@ -879,6 +920,22 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_rule_validates_schemes_ipv6_brackets_and_parens() {
+        let r = UserRule::new(
+            UserRuleKind::DomainSuffix,
+            "HTTPS://Example.COM:443/path",
+            UserRuleAction::Direct,
+        )
+        .unwrap();
+        assert_eq!(r.value, "example.com");
+
+        assert!(UserRule::new(UserRuleKind::Domain, "[2001:db8::1]:443", UserRuleAction::Direct).is_err());
+        assert!(UserRule::new(UserRuleKind::DomainSuffix, "foo)bar.com", UserRuleAction::Proxy).is_err());
+        assert!(UserRule::new(UserRuleKind::ProcessName, "app(1)", UserRuleAction::Proxy).is_err());
+        assert!(UserRule::new(UserRuleKind::ProcessName, "微信", UserRuleAction::Direct).is_ok());
+    }
 
     #[test]
     fn settings_last_connected_defaults_false_and_persists_cleanly() {

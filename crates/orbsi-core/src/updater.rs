@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -127,17 +127,7 @@ impl UpdateState {
     pub fn save(&self, paths: &AppPaths) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("序列化更新状态失败: {e}"))?;
-        if let Some(parent) = paths.update_state_file.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建更新目录失败: {e}"))?;
-        }
-        let tmp = paths.update_state_file.with_extension("tmp");
-        fs::write(&tmp, json.as_bytes()).map_err(|e| format!("写入更新状态失败: {e}"))?;
-        if paths.update_state_file.exists() {
-            let _ = fs::remove_file(&paths.update_state_file);
-        }
-        fs::rename(&tmp, &paths.update_state_file)
-            .map_err(|e| format!("保存更新状态失败: {e}"))?;
-        Ok(())
+        crate::config::atomic_write(&paths.update_state_file, json.as_bytes())
     }
 }
 
@@ -223,6 +213,7 @@ pub fn same_version(a: &str, b: &str) -> bool {
 }
 
 pub fn build_feed_url(kind: InstallKind) -> String {
+    #[cfg(any(test, debug_assertions))]
     if let Some(custom) = std::env::var("ORBSI_UPDATE_FEED")
         .ok()
         .map(|s| s.trim().to_string())
@@ -235,14 +226,32 @@ pub fn build_feed_url(kind: InstallKind) -> String {
         }
         return url;
     }
+    #[cfg(not(any(test, debug_assertions)))]
+    let _ = kind;
     DEFAULT_FEED_BASE.to_string()
 }
 
 pub fn loopback_http_allowed() -> bool {
-    std::env::var("ORBSI_UPDATE_FEED")
-        .ok()
-        .map(|u| is_loopback_http_url(u.trim()))
-        .unwrap_or(false)
+    #[cfg(any(test, debug_assertions))]
+    {
+        std::env::var("ORBSI_UPDATE_FEED")
+            .ok()
+            .map(|u| is_loopback_http_url(u.trim()))
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        false
+    }
+}
+
+pub fn is_safe_feed_url(raw: &str, allow_loopback_http: bool) -> bool {
+    let trimmed = raw.trim();
+    let Ok(u) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    (u.scheme() == "https" && u.host_str().is_some())
+        || (allow_loopback_http && is_loopback_http_url(trimmed))
 }
 
 pub fn is_loopback_http_url(raw: &str) -> bool {
@@ -471,6 +480,7 @@ pub fn select_asset(info: &ReleaseInfo, kind: InstallKind) -> Option<ReleaseAsse
                     && (a.name.ends_with(".zip") || a.name.ends_with(".dmg"))
                     && a.size > 0
                     && a.size <= MAX_PACKAGE_BYTES
+                    && a.sha256.len() == 64
             })
             .cloned();
     }
@@ -498,6 +508,9 @@ pub async fn check_for_update(
     etag: Option<&str>,
 ) -> Result<CheckOutcome, String> {
     let feed_url = build_feed_url(kind);
+    if !is_safe_feed_url(&feed_url, loopback_http_allowed()) {
+        return Err("更新源地址不安全（仅允许 HTTPS）".to_string());
+    }
     let client = reqwest::Client::builder()
         .user_agent(format!(
             "Orbsi/{current_version} ({}; {})",
@@ -536,10 +549,20 @@ pub async fn check_for_update(
         return Err(format!("更新服务返回异常状态 HTTP {status}"));
     }
 
-    let body = resp
-        .text()
+    const MAX_FEED_JSON_BYTES: usize = 1024 * 1024;
+    let mut raw_bytes = Vec::new();
+    let mut resp = resp;
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("读取更新响应失败: {e}"))?;
+        .map_err(|e| format!("读取更新响应失败: {e}"))?
+    {
+        if raw_bytes.len().saturating_add(chunk.len()) > MAX_FEED_JSON_BYTES {
+            return Err("更新响应体积超出安全限制".to_string());
+        }
+        raw_bytes.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8(raw_bytes).map_err(|_| "更新响应包含无效 UTF-8".to_string())?;
     let info = parse_release_json(&body)?;
     if !is_newer(&info.version, current_version) {
         return Ok(CheckOutcome::UpToDate { etag: new_etag });
@@ -694,7 +717,7 @@ where
             continue;
         }
 
-        let digest = hex_lower(&hasher.finalize());
+        let digest = crate::core_binary::digest_to_hex(&hasher.finalize());
         if !digest.eq_ignore_ascii_case(&asset.sha256) {
             let _ = fs::remove_file(&partial);
             last_err = "安装包 SHA-256 校验不匹配，已拒绝使用".to_string();
@@ -722,15 +745,6 @@ where
     }
 
     Err(last_err)
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }
 
 /* ============================================================================
@@ -844,6 +858,12 @@ fn parse_zip_central_directory(data: &[u8]) -> Result<Vec<ZipEntryMeta>, String>
 /// Safely unpacks a verified portable ZIP into `stage_dir`, stripping a single common top-level
 /// directory (e.g. `Orbsi/`), never touching `data/`, and verifying `orbsi.exe` is present.
 pub fn unpack_portable_zip(zip_path: &Path, stage_dir: &Path) -> Result<(), String> {
+    let zip_len = fs::metadata(zip_path)
+        .map_err(|e| format!("读取便携版更新包元数据失败: {e}"))?
+        .len();
+    if zip_len == 0 || zip_len > MAX_PACKAGE_BYTES {
+        return Err("便携版更新包体积超出安全限制".to_string());
+    }
     let data = fs::read(zip_path).map_err(|e| format!("读取便携版更新包失败: {e}"))?;
     let entries = parse_zip_central_directory(&data)?;
 
@@ -870,7 +890,8 @@ pub fn unpack_portable_zip(zip_path: &Path, stage_dir: &Path) -> Result<(), Stri
     };
 
     if stage_dir.exists() {
-        let _ = fs::remove_dir_all(stage_dir);
+        fs::remove_dir_all(stage_dir)
+            .map_err(|e| format!("清理旧的临时解压目录失败: {e}"))?;
     }
     fs::create_dir_all(stage_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
 
@@ -900,13 +921,15 @@ pub fn unpack_portable_zip(zip_path: &Path, stage_dir: &Path) -> Result<(), Stri
             continue;
         }
 
-        // Validate every path component strictly (zip-slip, drive letters, reserved device names)
+        // Validate every path component strictly (zip-slip, drive letters, trailing dot/space NTFS normalization, reserved device names)
         let mut rel_path = PathBuf::new();
         let mut first_comp: Option<&str> = None;
         for part in rel_trimmed.split('/') {
             if part.is_empty()
                 || part == "."
                 || part == ".."
+                || part.ends_with('.')
+                || part.ends_with(char::is_whitespace)
                 || part.contains(':')
                 || part.contains('\0')
                 || is_windows_reserved_name(part)
@@ -919,9 +942,13 @@ pub fn unpack_portable_zip(zip_path: &Path, stage_dir: &Path) -> Result<(), Stri
             rel_path.push(part);
         }
 
-        // Never stage `data/` — portable user data must always remain untouched!
+        // Never stage `data/` or updater internal folders!
         if first_comp
-            .map(|c| c.eq_ignore_ascii_case("data"))
+            .map(|c| {
+                c.eq_ignore_ascii_case("data")
+                    || c.eq_ignore_ascii_case(STAGE_FOLDER_NAME)
+                    || c.eq_ignore_ascii_case(BACKUP_FOLDER_NAME)
+            })
             .unwrap_or(false)
         {
             continue;
@@ -936,8 +963,8 @@ pub fn unpack_portable_zip(zip_path: &Path, stage_dir: &Path) -> Result<(), Stri
         if e.uncompressed_size > MAX_ZIP_ENTRY_BYTES {
             return Err(format!("更新包内文件过大: {}", e.name));
         }
-        total_unpacked = total_unpacked.saturating_add(e.uncompressed_size);
-        if total_unpacked > MAX_ZIP_TOTAL_BYTES {
+        let remaining_budget = MAX_ZIP_TOTAL_BYTES.saturating_sub(total_unpacked);
+        if e.uncompressed_size > remaining_budget {
             return Err("更新包解压总大小超出安全限制".to_string());
         }
 
@@ -960,17 +987,34 @@ pub fn unpack_portable_zip(zip_path: &Path, stage_dir: &Path) -> Result<(), Stri
             File::create(&dst).map_err(|err| format!("写入解压文件失败 {}: {err}", dst.display()))?;
         let mut out_file = io::BufWriter::with_capacity(128 * 1024, raw_out);
 
+        let entry_cap = e.uncompressed_size.min(remaining_budget);
         let written = match e.compression {
             0 => {
+                if payload.len() as u64 != e.uncompressed_size {
+                    return Err(format!("解压文件大小校验失败: {}", e.name));
+                }
                 out_file
                     .write_all(payload)
                     .map_err(|err| format!("写入解压数据失败: {err}"))?;
                 payload.len() as u64
             }
             8 => {
-                let mut dec = DeflateDecoder::new(payload);
-                io::copy(&mut dec, &mut out_file)
-                    .map_err(|err| format!("解压 Deflate 流失败 ({}): {err}", e.name))?
+                let mut dec = DeflateDecoder::new(payload).take(entry_cap.saturating_add(1));
+                let n = io::copy(&mut dec, &mut out_file)
+                    .map_err(|err| format!("解压 Deflate 流失败 ({}): {err}", e.name))?;
+                if n > entry_cap {
+                    return Err(format!("ZIP 条目实际解压体积超出声明大小: {}", e.name));
+                }
+                let mut extra = [0u8; 1];
+                if dec
+                    .into_inner()
+                    .read(&mut extra)
+                    .map_err(|err| format!("校验 Deflate 结束失败 ({}): {err}", e.name))?
+                    > 0
+                {
+                    return Err(format!("ZIP 条目实际解压体积超出声明大小: {}", e.name));
+                }
+                n
             }
             other => {
                 return Err(format!("不支持的 ZIP 压缩方式 ({other}): {}", e.name));
@@ -982,6 +1026,7 @@ pub fn unpack_portable_zip(zip_path: &Path, stage_dir: &Path) -> Result<(), Stri
         if written != e.uncompressed_size {
             return Err(format!("解压文件大小校验失败: {}", e.name));
         }
+        total_unpacked = total_unpacked.saturating_add(written);
     }
 
     if !stage_dir.join("orbsi.exe").is_file() {
@@ -1076,11 +1121,12 @@ pub fn launch_prepared_update(
     let updater_copy = paths.updates_dir.join("orbsi-updater.exe");
     let log_file = paths.updates_dir.join("update.log");
 
-    // Persist pending version so next startup confirms success or reports failure
-    let mut state = UpdateState::load(paths);
-    state.pending_version = Some(target_version.to_string());
-    state.last_checked_secs = now_epoch_secs();
-    let _ = state.save(paths);
+    let persist_pending = || {
+        let mut state = UpdateState::load(paths);
+        state.pending_version = Some(target_version.to_string());
+        state.last_checked_secs = now_epoch_secs();
+        let _ = state.save(paths);
+    };
 
     match kind {
         InstallKind::Portable => {
@@ -1136,6 +1182,7 @@ pub fn launch_prepared_update(
             if wait != WAIT_OBJECT_0 {
                 return Err("便携更新器未就绪，已取消替换".to_string());
             }
+            persist_pending();
             Ok(())
         }
         InstallKind::AllUsers | InstallKind::CurrentUser => {
@@ -1174,6 +1221,7 @@ pub fn launch_prepared_update(
             if ok == 0 {
                 return Err("启动安装程序失败（用户取消 UAC 或被安全软件拦截）".to_string());
             }
+            persist_pending();
 
             let setup_pid = if !sei.hProcess.is_null() {
                 let p = unsafe { GetProcessId(sei.hProcess) };
@@ -1457,5 +1505,65 @@ mod tests {
         )
         .unwrap();
         assert!(unpack_portable_zip(&res_zip, &dir.path().join("res_stage")).is_err());
+
+        // Trailing-dot NTFS bypass (`data.`) must be rejected!
+        let dot_zip = dir.path().join("dot_bypass.zip");
+        fs::write(
+            &dot_zip,
+            build_test_zip(&[
+                ("Orbsi/orbsi.exe", b"OK", false),
+                ("Orbsi/data./settings.json", b"OVERWRITE", false),
+            ]),
+        )
+        .unwrap();
+        assert!(unpack_portable_zip(&dot_zip, &dir.path().join("dot_stage")).is_err());
+
+        // Forged small uncompressed_size Deflate zip-bomb must abort immediately without full write!
+        let bomb_payload = vec![b'A'; 64 * 1024];
+        let mut bomb_zip_bytes = build_test_zip(&[("Orbsi/orbsi.exe", &bomb_payload, true)]);
+        // Forge uncompressed_size in the Central Directory header (offset +24 from PK\x01\x02) to 16 bytes
+        let cd_pos = bomb_zip_bytes
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .unwrap();
+        bomb_zip_bytes[cd_pos + 24..cd_pos + 28].copy_from_slice(&16u32.to_le_bytes());
+        let bomb_zip = dir.path().join("bomb.zip");
+        fs::write(&bomb_zip, &bomb_zip_bytes).unwrap();
+        let bomb_stage = dir.path().join("bomb_stage");
+        assert!(
+            unpack_portable_zip(&bomb_zip, &bomb_stage).is_err(),
+            "forged Deflate zip-bomb must be rejected"
+        );
+        // Verify we capped disk write to at most declared + 1 bytes (17 bytes), NOT 64 KiB!
+        let written_len = fs::metadata(bomb_stage.join("orbsi.exe")).map(|m| m.len()).unwrap_or(0);
+        assert!(written_len <= 17, "deflate decoder wrote {written_len} bytes past forged cap");
+    }
+
+    #[test]
+    fn feed_url_enforces_https_and_macos_asset_requires_sha256() {
+        assert!(is_safe_feed_url("https://api.github.com/repos/LingCore/Orbsi/releases/latest", false));
+        assert!(!is_safe_feed_url("http://evil.example.com/feed.json", false));
+        assert!(!is_safe_feed_url("http://127.0.0.1:8080/feed.json", false));
+        assert!(is_safe_feed_url("http://127.0.0.1:8080/feed.json", true));
+
+        if cfg!(target_os = "macos") {
+            let info = ReleaseInfo {
+                version: "0.4.0".into(),
+                page_url: PROJECT_PAGE_URL.into(),
+                notes: String::new(),
+                published_at: String::new(),
+                urgent: false,
+                summary: String::new(),
+                highlights: Vec::new(),
+                assets: vec![ReleaseAsset {
+                    name: "Orbsi-0.4.0-macOS-arm64-preview.zip".into(),
+                    url: "https://github.com/LingCore/Orbsi/releases/download/v0.4.0/Orbsi-0.4.0-macOS-arm64-preview.zip".into(),
+                    mirrors: Vec::new(),
+                    size: 1024,
+                    sha256: String::new(),
+                }],
+            };
+            assert!(select_asset(&info, InstallKind::None).is_none());
+        }
     }
 }

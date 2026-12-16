@@ -20,6 +20,10 @@ pub struct HelperPingResponse {
     pub service: String,
     pub core_running: bool,
     pub core_pid: Option<u32>,
+    #[serde(default)]
+    pub helper_version: Option<String>,
+    #[serde(default)]
+    pub core_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

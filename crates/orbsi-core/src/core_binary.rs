@@ -74,7 +74,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     digest_to_hex(&digest)
 }
 
-fn digest_to_hex(digest: &[u8]) -> String {
+pub(crate) fn digest_to_hex(digest: &[u8]) -> String {
     let mut hex = String::with_capacity(digest.len() * 2);
     for b in digest {
         use std::fmt::Write;
@@ -130,7 +130,12 @@ pub fn sha256_file_cached(path: &Path) -> Result<String, String> {
     Ok(hex)
 }
 
-/// Searches standard locations for `mihomo.exe` and validates against `core-manifest.json` if present.
+/// Pinned SHA-256 of the official Mihomo v1.19.34 windows-amd64-compatible core binary.
+pub const WINDOWS_MIHOMO_SHA256: &str =
+    "5a0231811a80b27477ebdee15684b41946d01afbd2114534e9a4b256125ca147";
+
+/// Searches standard locations for `mihomo.exe` and validates unconditionally against
+/// `WINDOWS_MIHOMO_SHA256` (and `core-manifest.json` when present).
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 pub fn locate_and_verify_core(paths: &AppPaths) -> Result<LocatedCore, String> {
     let mut candidates = Vec::new();
@@ -144,6 +149,7 @@ pub fn locate_and_verify_core(paths: &AppPaths) -> Result<LocatedCore, String> {
         }
     }
     candidates.push(paths.core_dir.join("mihomo.exe"));
+    #[cfg(debug_assertions)]
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("core").join("mihomo.exe"));
     }
@@ -162,13 +168,20 @@ pub fn locate_and_verify_core(paths: &AppPaths) -> Result<LocatedCore, String> {
                 .map_err(|e| format!("读取内核校验清单失败: {e}"))?;
             let manifest: CoreManifest = serde_json::from_str(&raw)
                 .map_err(|e| format!("内核校验清单格式无效: {e}"))?;
-            if !manifest.sha256.eq_ignore_ascii_case(&actual_sha) {
+            if !manifest.sha256.eq_ignore_ascii_case(WINDOWS_MIHOMO_SHA256)
+                || !manifest.sha256.eq_ignore_ascii_case(&actual_sha)
+            {
                 return Err(format!(
                     "Mihomo 内核校验失败（SHA-256 不匹配）：期望 {}，实际 {}",
-                    manifest.sha256, actual_sha
+                    WINDOWS_MIHOMO_SHA256, actual_sha
                 ));
             }
             version = manifest.version;
+        } else if !actual_sha.eq_ignore_ascii_case(WINDOWS_MIHOMO_SHA256) {
+            return Err(format!(
+                "Mihomo 内核校验失败（SHA-256 不匹配）：期望 {}，实际 {}",
+                WINDOWS_MIHOMO_SHA256, actual_sha
+            ));
         }
         return Ok(LocatedCore {
             path: candidate,
@@ -227,4 +240,22 @@ pub fn locate_and_verify_core(_: &AppPaths) -> Result<LocatedCore, String> {
     let sha256 = sha256_file_cached(&path)?;
     if sha256 != checksum { return Err("应用内的 Mihomo 内核校验失败".into()); }
     Ok(LocatedCore { path, sha256, version: "v1.19.34".into() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_windows_sha256_matches_core_manifest() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/core-manifest.json");
+        let raw = std::fs::read_to_string(&manifest_path).expect("read core/core-manifest.json");
+        let manifest: CoreManifest = serde_json::from_str(&raw).expect("parse core-manifest.json");
+        assert!(
+            manifest.sha256.eq_ignore_ascii_case(WINDOWS_MIHOMO_SHA256),
+            "WINDOWS_MIHOMO_SHA256 pin ({WINDOWS_MIHOMO_SHA256}) drifted from core-manifest.json ({})",
+            manifest.sha256
+        );
+        assert_eq!(MACOS_MIHOMO_SHA256.len(), 64);
+    }
 }

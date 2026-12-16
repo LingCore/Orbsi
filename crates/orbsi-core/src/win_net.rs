@@ -104,15 +104,20 @@ pub fn current_user_sid() -> Result<String, String> {
 }
 
 /// Reads the volatile registry port published by `OrbsiTunHelper` and checks SCM state.
+/// Verifies SCM actually reports `SERVICE_RUNNING` before trusting the volatile registry port
+/// so a crashed helper can never be impersonated on a stale port.
 #[cfg(windows)]
 pub fn query_helper_state() -> HelperServiceState {
-    if let Some(port) = read_helper_runtime_port() {
-        return HelperServiceState::Running { port };
-    }
-    if is_helper_service_installed() {
-        HelperServiceState::InstalledStopped
-    } else {
-        HelperServiceState::NotInstalled
+    match query_helper_scm_status() {
+        Some(true) => {
+            if let Some(port) = read_helper_runtime_port() {
+                HelperServiceState::Running { port }
+            } else {
+                HelperServiceState::InstalledStopped
+            }
+        }
+        Some(false) => HelperServiceState::InstalledStopped,
+        None => HelperServiceState::NotInstalled,
     }
 }
 
@@ -160,25 +165,32 @@ pub fn read_helper_runtime_port() -> Option<u16> {
     }
 }
 
+/// Returns `None` if service is not installed, `Some(true)` if `SERVICE_RUNNING`,
+/// or `Some(false)` if installed in another state.
 #[cfg(windows)]
-fn is_helper_service_installed() -> bool {
+fn query_helper_scm_status() -> Option<bool> {
     use windows_sys::Win32::System::Services::{
-        CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS,
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
+        SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
     };
 
     let svc_name = to_wide(HELPER_SERVICE_NAME);
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
         if scm.is_null() {
-            return false;
+            return None;
         }
         let svc = OpenServiceW(scm, svc_name.as_ptr(), SERVICE_QUERY_STATUS);
-        let found = !svc.is_null();
-        if found {
-            CloseServiceHandle(svc);
+        if svc.is_null() {
+            CloseServiceHandle(scm);
+            return None;
         }
+        let mut status: SERVICE_STATUS = std::mem::zeroed();
+        let running = QueryServiceStatus(svc, &mut status) != 0
+            && status.dwCurrentState == SERVICE_RUNNING;
+        CloseServiceHandle(svc);
         CloseServiceHandle(scm);
-        found
+        Some(running)
     }
 }
 
@@ -202,10 +214,8 @@ pub fn uninstall_helper_via_uac(helper_exe: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn run_elevated_and_wait(exe: &Path, args: &str) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED};
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, WaitForSingleObject, INFINITE,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
@@ -233,7 +243,11 @@ fn run_elevated_and_wait(exe: &Path, args: &str) -> Result<(), String> {
         if sei.hProcess.is_null() {
             return Err("无法跟踪提权安装进程".to_string());
         }
-        WaitForSingleObject(sei.hProcess, INFINITE);
+        let wait_rc = WaitForSingleObject(sei.hProcess, 180_000);
+        if wait_rc == WAIT_TIMEOUT {
+            CloseHandle(sei.hProcess);
+            return Err("TUN 权限服务安装超时，请重试".to_string());
+        }
         let mut exit_code: u32 = 1;
         GetExitCodeProcess(sei.hProcess, &mut exit_code);
         CloseHandle(sei.hProcess);
@@ -317,11 +331,13 @@ pub fn detect_system_proxy_warning() -> Option<String> {
 #[cfg(windows)]
 pub fn flush_windows_dns_cache() {
     use windows_sys::Win32::Foundation::FreeLibrary;
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
     type DnsFlushFn = unsafe extern "system" fn() -> i32;
     let dll = to_wide("dnsapi.dll");
     unsafe {
-        let module = LoadLibraryW(dll.as_ptr());
+        let module = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
         if module.is_null() {
             return;
         }

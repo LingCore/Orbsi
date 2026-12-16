@@ -7,14 +7,22 @@
 //! - `--watch-setup --pid <pid> --start <exe> --log <file>`
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(windows), allow(dead_code))]
 
+#[cfg(windows)]
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(windows)]
+use std::path::PathBuf;
+use std::path::Path;
+#[cfg(windows)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
 const UPDATING_MUTEX: &str = "Local\\Orbsi.Updating";
+#[cfg(windows)]
 const DEFAULT_INSTANCE_MUTEX: &str = "Local\\OrbsiSingleInstanceMutex";
 
 #[derive(Default)]
@@ -37,6 +45,16 @@ fn append_log(log_file: Option<&Path>, msg: &str) {
     }
 }
 
+fn is_protected_entry_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    trimmed.is_empty()
+        || name == "."
+        || name == ".."
+        || trimmed.eq_ignore_ascii_case("data")
+        || trimmed.eq_ignore_ascii_case(".orbsi-update-new")
+        || trimmed.eq_ignore_ascii_case(".orbsi-update-old")
+}
+
 fn staged_entry_names(stage: &Path) -> Vec<String> {
     let mut names = Vec::new();
     let Ok(rd) = fs::read_dir(stage) else {
@@ -44,13 +62,31 @@ fn staged_entry_names(stage: &Path) -> Vec<String> {
     };
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.eq_ignore_ascii_case("data") || name == "." || name == ".." {
+        if is_protected_entry_name(&name) {
             continue;
         }
         names.push(name);
     }
     names.sort();
     names
+}
+
+fn normalize_windows_folder_prefix(s: &str) -> String {
+    s.replace('/', "\\")
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn starts_with_folder(image: &str, folder: &Path) -> bool {
+    let resolved = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let mut pfx = normalize_windows_folder_prefix(&resolved.to_string_lossy());
+    if pfx.is_empty() {
+        return false;
+    }
+    pfx.push('\\');
+    normalize_windows_folder_prefix(image).starts_with(&pfx)
 }
 
 #[cfg(windows)]
@@ -140,6 +176,13 @@ fn swap_in(
     log_file: Option<&Path>,
     fail_after: Option<usize>,
 ) -> bool {
+    if fs::symlink_metadata(backup).is_ok() && !remove_tree_safe(backup) {
+        append_log(
+            log_file,
+            &format!("cannot clean stale backup dir {}", backup.display()),
+        );
+        return false;
+    }
     if let Err(e) = fs::create_dir_all(backup) {
         append_log(
             log_file,
@@ -167,13 +210,17 @@ fn swap_in(
         let current = app.join(&name);
         if fs::symlink_metadata(&current).is_ok() {
             if !step(&current, &backup.join(&name)) {
-                roll_back(app, stage, backup, moves, log_file);
+                if roll_back(app, stage, backup, moves, log_file) {
+                    remove_tree_safe(backup);
+                }
                 return false;
             }
             moves.backed_up.push(name.clone());
         }
         if !step(&stage.join(&name), &current) {
-            roll_back(app, stage, backup, moves, log_file);
+            if roll_back(app, stage, backup, moves, log_file) {
+                remove_tree_safe(backup);
+            }
             return false;
         }
         moves.placed.push(name);
@@ -220,8 +267,8 @@ mod win_runner {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_ELEVATION_REQUIRED,
-        HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_CANCELLED,
+        ERROR_ELEVATION_REQUIRED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -263,19 +310,6 @@ mod win_runner {
             }
             GetLastError() == ERROR_ACCESS_DENIED
         }
-    }
-
-    fn starts_with_folder(image: &str, folder: &Path) -> bool {
-        let mut pfx = folder
-            .to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase();
-        pfx.push('\\');
-        image
-            .replace('/', "\\")
-            .to_ascii_lowercase()
-            .starts_with(&pfx)
     }
 
     /// Gracefully waits for, then terminates, any leftover process executing from inside `folder`
@@ -472,6 +506,13 @@ mod win_runner {
 
         let mutex_w = wide_z(UPDATING_MUTEX);
         let updating_mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_w.as_ptr()) };
+        if updating_mutex.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            if !updating_mutex.is_null() {
+                unsafe { CloseHandle(updating_mutex) };
+            }
+            append_log(log_ref, "another updater instance is already running; aborting");
+            return 5;
+        }
 
         let pid: u32 = opts
             .get("--pid")
@@ -681,18 +722,22 @@ mod tests {
         fs::create_dir_all(stage.join("data")).unwrap();
         fs::write(stage.join("data").join("settings.json"), b"WRONG").unwrap();
 
-        // 1. Mid-swap failure must roll back 100% cleanly!
-        let mut fail_moves = SwapMoves::default();
-        assert!(!swap_in(&app, &stage, &backup, &mut fail_moves, None, Some(2)));
-        assert_eq!(fs::read(app.join("orbsi.exe")).unwrap(), b"OLD_EXE");
-        assert_eq!(fs::read(app.join("orbsi-helper.exe")).unwrap(), b"OLD_HELPER");
-        assert_eq!(
-            fs::read(data.join("settings.json")).unwrap(),
-            b"{\"theme\":\"dark\"}"
-        );
+        // 1. Mid-swap failure must roll back 100% cleanly and clean backup so retries succeed!
+        for fail_idx in 0..=3 {
+            let mut fail_moves = SwapMoves::default();
+            assert!(!swap_in(&app, &stage, &backup, &mut fail_moves, None, Some(fail_idx)));
+            assert_eq!(fs::read(app.join("orbsi.exe")).unwrap(), b"OLD_EXE");
+            assert_eq!(fs::read(app.join("orbsi-helper.exe")).unwrap(), b"OLD_HELPER");
+            assert_eq!(
+                fs::read(data.join("settings.json")).unwrap(),
+                b"{\"theme\":\"dark\"}"
+            );
+            assert!(!backup.exists(), "clean rollback must remove backup dir (step {fail_idx})");
+        }
 
-        // 2. Full swap must install new files and NEVER touch `data/`!
-        let _ = fs::remove_dir_all(&backup);
+        // 2. Stale leftover backup dir must NOT brick a subsequent swap!
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("orbsi.exe"), b"STALE_OLD").unwrap();
         let mut ok_moves = SwapMoves::default();
         assert!(swap_in(&app, &stage, &backup, &mut ok_moves, None, None));
         assert_eq!(fs::read(app.join("orbsi.exe")).unwrap(), b"NEW_EXE");
@@ -704,5 +749,24 @@ mod tests {
         assert_eq!(fs::read(backup.join("orbsi.exe")).unwrap(), b"OLD_EXE");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn protected_names_and_folder_prefix_normalization() {
+        assert!(is_protected_entry_name("data"));
+        assert!(is_protected_entry_name("DATA."));
+        assert!(is_protected_entry_name("data "));
+        assert!(is_protected_entry_name(".orbsi-update-new"));
+        assert!(is_protected_entry_name(".orbsi-update-old"));
+        assert!(!is_protected_entry_name("orbsi.exe"));
+
+        assert!(starts_with_folder(
+            r"\\?\C:\Users\Alice\Orbsi\core\mihomo.exe",
+            Path::new(r"C:\Users\Alice\Orbsi")
+        ));
+        assert!(!starts_with_folder(
+            r"C:\Users\Alice\OrbsiEvil\orbsi.exe",
+            Path::new(r"C:\Users\Alice\Orbsi")
+        ));
     }
 }
