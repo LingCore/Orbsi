@@ -4,6 +4,7 @@ use orbsi_core::config::ThemeMode;
 /// Dual architectural Day/Night palette:
 /// - Light = 创意 3 · 瓷白钴蓝仪 (Porcelain & Klein Cobalt)
 /// - Dark  = 创意 1 · 赤曜红陆球 (Obsidian & Signal Vermilion)
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct OrbsiPalette {
     pub is_dark: bool,

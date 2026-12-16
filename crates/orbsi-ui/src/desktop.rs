@@ -18,6 +18,7 @@ pub struct Ui {
     changed: Signal<u64>,
     delays: Signal<u64>,
     traffic: Signal<u64>,
+    tray: Signal<u64>,
     tx: UnboundedSender<Message>,
 }
 
@@ -63,6 +64,17 @@ impl Ui {
         })
     }
 
+    pub fn observe_tray<T: PartialEq + 'static>(
+        &self,
+        read: impl Fn(&OrbsiApp) -> T + 'static,
+    ) -> Memo<T> {
+        let ui = self.clone();
+        computed(move || {
+            ui.tray.get();
+            read(&ui.model.borrow())
+        })
+    }
+
     pub fn send(&self, msg: Message) {
         let _ = self.tx.send(msg);
     }
@@ -99,14 +111,28 @@ pub fn Orbsi() -> impl IntoElement {
         changed: signal(0),
         delays: signal(0),
         traffic: signal(0),
+        tray: signal(0),
     };
     provide_context(ui.clone());
+    // Listen for OS deep-link events (`orbsi://` and `clash://`) on macOS & Android.
+    let link_ui = ui.clone();
+    spawn(async move {
+        loop {
+            let url = nsh_core::element::next_url_scheme_open().await;
+            if !url.is_empty() {
+                link_ui.send(Message::OpenDeepLink(url));
+            }
+        }
+    });
     let dispatch = ui.clone();
     spawn(async move {
         let classify = |msg: &Message, model: &OrbsiApp| -> u8 {
-            // 0 = silent, 1 = traffic, 2 = delays, 3 = general changed
+            // 0 = silent, 1 = traffic, 2 = delays, 3 = general changed, 4 = quiet health sample
             match msg {
-                Message::TrafficPollTick | Message::Noop | Message::FlushMiniStyleSave(_) => 0,
+                Message::TrafficPollTick
+                | Message::ResetPollClock
+                | Message::Noop
+                | Message::FlushMiniStyleSave(_) => 0,
                 Message::MiniSpeedPollTick | Message::TrafficSampleReady(..) => 1,
                 Message::DelayProgress(..)
                 | Message::AiDelayProgress(..)
@@ -115,39 +141,99 @@ pub fn Orbsi() -> impl IntoElement {
                 | Message::SingleNodePingDone { .. } => 2,
                 #[cfg(not(target_os = "android"))]
                 Message::Network(crate::app::network::Action::Sample(..)) => {
-                    // Only wake general UI if the health sample actually transitions state.
                     let _ = model;
                     4
                 }
                 _ => 3,
             }
         };
+        let affects_tray = |msg: &Message| -> bool {
+            matches!(
+                msg,
+                Message::ToggleMini
+                    | Message::ShowMain
+                    | Message::ToggleVisible
+                    | Message::AcceptDisclaimer
+                    | Message::ToggleConnect
+                    | Message::ConnectDone { .. }
+                    | Message::DisconnectDone
+                    | Message::WakeRecoveryDone(..)
+                    | Message::BootProfile(..)
+                    | Message::Activated(..)
+                    | Message::SelectMode(_)
+                    | Message::ModeApplied { .. }
+                    | Message::CycleMode
+                    | Message::SelectNode(_)
+                    | Message::NodeApplied(..)
+                    | Message::StepNode(_)
+                    | Message::SelectFastestNode
+                    | Message::FailoverDone { .. }
+                    | Message::SetAiProfile(_)
+                    | Message::AiProfileLoaded(..)
+                    | Message::SelectAiNode(_)
+                    | Message::AiNodeApplied(..)
+                    | Message::ToggleFavoriteNode(_)
+                    | Message::ConfigReloaded { .. }
+                    | Message::RefreshApplied(..)
+                    | Message::ProfilePrepared(..)
+                    | Message::UrlRefreshDone { .. }
+                    | Message::DeleteProfile(_)
+                    | Message::DelaysDone(..)
+                    | Message::AiDelaysDone(..)
+                    | Message::ActiveNodeProbeDone { .. }
+                    | Message::ActiveAiProbeDone { .. }
+                    | Message::SingleNodePingDone { .. }
+            )
+        };
         while let Some(first) = rx.recv().await {
             let mut dirty_changed = false;
             let mut dirty_delays = false;
             let mut dirty_traffic = false;
+            let mut dirty_tray = false;
             let mut cur = Some(first);
             while let Some(msg) = cur {
                 let kind = classify(&msg, &dispatch.model.borrow());
+                let maybe_tray = affects_tray(&msg);
+                let woke_visibility = matches!(
+                    msg,
+                    Message::ShowMain | Message::ToggleVisible | Message::ToggleMini
+                );
                 let prev_connected = dispatch.model.borrow().is_connected();
-                let prev_banner = if kind == 4 {
+                let prev_banner = if kind == 2 || kind == 4 {
                     Some(dispatch.model.borrow().banner_msg.clone())
                 } else {
                     None
                 };
                 dispatch.model.borrow_mut().update(msg);
-                let now_connected = dispatch.model.borrow().is_connected();
+                let (now_connected, surface_visible) = {
+                    let m = dispatch.model.borrow();
+                    (m.is_connected(), m.visible || m.mini)
+                };
+                if maybe_tray || prev_connected != now_connected {
+                    dirty_tray = true;
+                }
+                if woke_visibility {
+                    dirty_traffic = true;
+                }
                 match kind {
                     0 => {}
                     1 => {
                         if prev_connected == now_connected {
-                            dirty_traffic = true;
+                            // Never repaint background hidden canvases/sparklines every second while hidden to tray.
+                            if surface_visible {
+                                dirty_traffic = true;
+                            }
                         } else {
                             dirty_changed = true;
                         }
                     }
                     2 => {
                         dirty_delays = true;
+                        if prev_connected != now_connected
+                            || prev_banner.as_ref() != Some(&dispatch.model.borrow().banner_msg)
+                        {
+                            dirty_changed = true;
+                        }
                     }
                     4 => {
                         if prev_connected != now_connected
@@ -162,7 +248,7 @@ pub fn Orbsi() -> impl IntoElement {
                 }
                 cur = rx.try_recv().ok();
             }
-            if dirty_changed || dirty_delays || dirty_traffic {
+            if dirty_changed || dirty_delays || dirty_traffic || dirty_tray {
                 batch(|| {
                     if dirty_changed {
                         dispatch.changed.update(|n| *n += 1);
@@ -172,6 +258,9 @@ pub fn Orbsi() -> impl IntoElement {
                     }
                     if dirty_traffic {
                         dispatch.traffic.update(|n| *n += 1);
+                    }
+                    if dirty_tray {
+                        dispatch.tray.update(|n| *n += 1);
                     }
                 });
             }
@@ -201,6 +290,11 @@ pub fn Orbsi() -> impl IntoElement {
             && (!cfg!(target_os = "android")
                 || lifecycle() != nsh_core::platform::Lifecycle::Background)
         {
+            // Reset poll clock on resume (critical on Android so returning from background never
+            // falsely trips sleep-wake recovery and drops active VPN connections).
+            if connected {
+                tick.send(Message::ResetPollClock);
+            }
             set_interval(
                 Duration::from_secs(1),
                 tick.action(if connected {
@@ -584,7 +678,7 @@ fn set_size(win: &desktop::WindowRef, w: f32, h: f32, s: f32) {
 }
 
 fn install_tray(ui: &Ui) {
-    let state = ui.observe(|a| {
+    let state = ui.observe_tray(|a| {
         let active_name = a.active_node().map(|n| n.name.clone());
         let active_ms = a.active_node_delay().ms;
         let ai_active = a.active_ai_node().map(|n| n.name.clone());

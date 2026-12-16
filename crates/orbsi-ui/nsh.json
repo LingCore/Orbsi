@@ -6,6 +6,10 @@
   "icon": "../../assets/orbsi-256.png",
   "version": "0.3.0",
   "build": 12,
+  "schemes": [
+    "orbsi",
+    "clash"
+  ],
   "android": {
     "allowBackup": false,
     "libraries": [

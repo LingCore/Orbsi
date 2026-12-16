@@ -156,7 +156,7 @@ impl OrbsiApp {
         if complete && live && self.is_connected() {
             if counts.ok > 0 {
                 self.network.recovery.awaiting_success = false;
-            } else if counts.all_timed_out(self.nodes.len()) {
+            } else if counts.all_timed_out(self.real_node_count()) {
                 self.check_network(Reason::AllTimeout);
             }
         }

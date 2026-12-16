@@ -230,6 +230,7 @@ pub enum Message {
     DismissBanner,
     ImportFromClipboard,
     ClipboardReadDone(String),
+    OpenDeepLink(String),
     FileDragHover(bool),
     FileDropped(Vec<String>),
     RequestDeleteProfile(String),
@@ -356,10 +357,12 @@ pub enum Message {
     CancelUpdateDownload,
     UpdateProgressTick,
     UpdateDownloadDone {
+        gen_id: u64,
         version: String,
         result: Result<PathBuf, String>,
     },
     UpdateHandoffReady {
+        gen_id: u64,
         version: String,
         package_path: PathBuf,
     },
@@ -372,6 +375,7 @@ pub enum Message {
     UninstallHelper,
     HelperOpDone(Result<String, String>),
     TrafficPollTick,
+    ResetPollClock,
     TrafficSampleReady(u64, Option<TrafficSample>, bool),
     WakeRecoveryDone(u64, bool),
     Noop,
@@ -498,10 +502,25 @@ fn missed_health_check(misses: &mut u32, healthy: bool) -> bool {
 }
 
 /// Detects system sleep-wake jumps by comparing wall-clock progression against monotonic uptime
-/// (which pauses during macOS/Windows sleep) as well as severe process suspension gaps.
+/// (which pauses during OS sleep) as well as severe process suspension gaps on desktop.
+/// On Android, `Lifecycle::Background` intentionally stops UI traffic polling while the VPN
+/// service stays alive in the background, so `mono_elapsed > 25s` is normal backgrounding rather
+/// than OS deep sleep; only genuine wall-vs-monotonic skew indicates deep sleep there.
 fn detect_sleep_wake_jump(mono_elapsed: Duration, wall_elapsed: Duration) -> bool {
-    wall_elapsed > mono_elapsed.saturating_add(Duration::from_secs(15))
-        || mono_elapsed > Duration::from_secs(25)
+    detect_sleep_wake_jump_for_platform(mono_elapsed, wall_elapsed, cfg!(target_os = "android"))
+}
+
+fn detect_sleep_wake_jump_for_platform(
+    mono_elapsed: Duration,
+    wall_elapsed: Duration,
+    is_android: bool,
+) -> bool {
+    let wall_skew = wall_elapsed > mono_elapsed.saturating_add(Duration::from_secs(15));
+    if is_android {
+        wall_skew
+    } else {
+        wall_skew || mono_elapsed > Duration::from_secs(25)
+    }
 }
 
 pub struct OrbsiApp {
@@ -623,6 +642,7 @@ pub struct OrbsiApp {
     pub(super) update_status_msg: Option<String>,
     pub(super) update_stage: UpdateStage,
     update_cancel: Option<Arc<AtomicBool>>,
+    update_download_gen: u64,
     update_progress_shared: Arc<(AtomicU64, AtomicU64)>,
     pub(super) tutorial_step: Option<u8>,
     traffic_miss_count: u32,
@@ -792,6 +812,7 @@ impl OrbsiApp {
             update_status_msg: None,
             update_stage: UpdateStage::Idle,
             update_cancel: None,
+            update_download_gen: 0,
             update_progress_shared: Arc::new((AtomicU64::new(0), AtomicU64::new(0))),
             tutorial_step,
             traffic_miss_count: 0,
@@ -858,11 +879,14 @@ impl OrbsiApp {
             app.perform(async move { engine.cleanup_orphan_helper_core().await }, |_| Message::Noop);
         }
         if auto_updates {
+            #[cfg(any(test, debug_assertions))]
             let delay = if std::env::var_os("ORBSI_UPDATE_FEED").is_some() {
                 Duration::from_millis(600)
             } else {
                 Duration::from_secs(15)
             };
+            #[cfg(not(any(test, debug_assertions)))]
+            let delay = Duration::from_secs(15);
             app.perform(async move { tokio::time::sleep(delay).await }, |_| {
                 Message::CheckForUpdates(false)
             });
@@ -1058,6 +1082,24 @@ impl OrbsiApp {
     }
 
     /// Selects up to 12 diverse, non-placeholder backup candidate nodes for event-driven failover.
+    pub(super) fn real_node_count(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter(|n| !is_info_placeholder_node(&n.name))
+            .count()
+    }
+
+    fn cancel_failover(&mut self) {
+        self.failover_in_flight = false;
+        self.failover_gen = self.failover_gen.wrapping_add(1);
+    }
+
+    fn invalidate_outlet_check(&mut self) {
+        self.outlet_checking = false;
+        self.outlet_result = None;
+        self.outlet_check_gen = self.outlet_check_gen.wrapping_add(1);
+    }
+
     pub(super) fn has_dedicated_ai_outlet(&self) -> bool {
         self.settings.ai_profile_id.is_some() && !self.ai_nodes.is_empty()
     }
@@ -1134,12 +1176,25 @@ impl OrbsiApp {
             self.start_connect(raw);
             return;
         }
+        self.cancel_failover();
+        self.invalidate_outlet_check();
         self.reload_gen = self.reload_gen.wrapping_add(1);
         let reload_gen = self.reload_gen;
         let gen_id = self.connect_gen;
         self.applying_providers = true;
         let engine = self.engine.clone();
-        let settings = self.settings.clone();
+        // Resolve any in-flight desired node / AI node / mode into the hot-reload snapshot so
+        // concurrent clicks are never reverted behind the UI's back by `PUT /configs`.
+        let mut settings = self.settings.clone();
+        if let Some(desired) = self.node_switch.desired() {
+            settings.selected_node = Some(desired.to_string());
+        }
+        if let Some(desired_ai) = self.ai_node_switch.desired() {
+            settings.ai_selected_node = Some(desired_ai.to_string());
+        }
+        if let Some(desired_mode) = self.queued_mode.or(self.mode_request) {
+            settings.mode = desired_mode;
+        }
         let operation = engine.current_operation();
         let fallback_raw = raw.clone();
         self.perform(
@@ -1530,6 +1585,8 @@ impl OrbsiApp {
                             self.conn = ConnState::Connected { core_version: ver };
                             self.banner_msg = None;
                             self.traffic_miss_count = 0;
+                            self.last_poll_mono = Some(Instant::now());
+                            self.last_poll_wall = Some(SystemTime::now());
                         }
                         if let Some(node) = snap.node_name
                             && self.nodes.iter().any(|n| n.name == node)
@@ -1547,6 +1604,12 @@ impl OrbsiApp {
                     }
                     ANDROID_STATE_DISCONNECTED => {
                         if self.is_connected() || self.is_connecting() {
+                            self.settle_mode_preference();
+                            self.traffic_pending = false;
+                            self.wake_recovering = false;
+                            self.last_poll_mono = None;
+                            self.last_poll_wall = None;
+                            self.new_connection_generation();
                             self.conn = ConnState::Disconnected;
                             self.speed_down_bps = 0;
                             self.speed_up_bps = 0;
@@ -1775,7 +1838,12 @@ impl OrbsiApp {
                 best,
                 probed,
             } => {
-                if gen_id != self.connect_gen || failover_gen != self.failover_gen {
+                if gen_id != self.connect_gen
+                    || failover_gen != self.failover_gen
+                    || !self.is_connected()
+                    || self.wake_recovering
+                    || self.settings.mode == ProxyMode::Direct
+                {
                     return;
                 }
                 self.failover_in_flight = false;
@@ -1809,7 +1877,7 @@ impl OrbsiApp {
                 self.applying_providers = false;
                 match result {
                     Ok(()) => {
-                        self.outlet_result = None;
+                        self.invalidate_outlet_check();
                         if let Some(msg) = ok_banner {
                             self.set_banner_ok(msg);
                         }
@@ -1846,7 +1914,7 @@ impl OrbsiApp {
                 );
             }
             Message::OutletsVerified(check_gen, res) => {
-                if check_gen != self.outlet_check_gen {
+                if check_gen != self.outlet_check_gen || !self.is_connected() {
                     return;
                 }
                 self.outlet_checking = false;
@@ -1867,7 +1935,8 @@ impl OrbsiApp {
                 let prev_mode = self.settings.mode;
                 if self.is_connected() {
                     self.probe_id = self.probe_id.wrapping_add(1);
-                    self.outlet_result = None;
+                    self.cancel_failover();
+                    self.invalidate_outlet_check();
                     // Switching between Rule <-> Global changes DNS `fake-ip-filter` &
                     // `nameserver-policy` for domestic domains. Hot-reload via `PUT /configs?force=false`
                     // so DNS never desyncs (and fall back cleanly if unavailable).
@@ -1962,7 +2031,8 @@ impl OrbsiApp {
                 let connecting = self.is_connecting() || self.applying_providers;
                 if !self.node_switch.request(&name, &previous, connecting) { return; }
                 self.probe_id = self.probe_id.wrapping_add(1);
-                self.outlet_result = None;
+                self.cancel_failover();
+                self.invalidate_outlet_check();
                 let engine = self.engine.clone();
                 let operation = engine.current_operation();
                 let gen_id = self.connect_gen;
@@ -2242,7 +2312,7 @@ impl OrbsiApp {
                         self.settings.upsert_user_rule(rule);
                         self.save_settings_quiet();
                         self.diag_selected_id = None;
-                        if self.is_connected() {
+                        if self.is_connected() || self.is_connecting() {
                             self.set_banner_info("正在热应用自定义分流规则…");
                             self.hot_reload_or_reconnect(close_host, Some(summary), false);
                         } else {
@@ -2261,7 +2331,7 @@ impl OrbsiApp {
                     )
                     .then_some(removed.value.clone());
                     let msg = format!("已移除自定义规则「{}」", removed.value);
-                    if self.is_connected() {
+                    if self.is_connected() || self.is_connecting() {
                         self.hot_reload_or_reconnect(close_host, Some(msg), false);
                     } else {
                         self.set_banner_ok(msg);
@@ -2292,6 +2362,10 @@ impl OrbsiApp {
                 }
                 let kind = self.user_rule_kind;
                 let action = self.user_rule_action;
+                if let Err(e) = UserRule::new(kind, &draft, action) {
+                    self.set_banner_err(e);
+                    return;
+                }
                 self.user_rule_draft.clear();
                 self.update(Message::QuickRouteRule {
                     kind,
@@ -2300,7 +2374,7 @@ impl OrbsiApp {
                 });
             }
             Message::ReloadGlobalRules => {
-                if self.is_connected() {
+                if self.is_connected() || self.is_connecting() {
                     self.set_banner_info("正在热重载全局分流规则…");
                     self.hot_reload_or_reconnect(None, Some("已热重载全局分流规则".into()), false);
                 } else {
@@ -2319,7 +2393,7 @@ impl OrbsiApp {
                 } else {
                     "已关闭内置去广告规则"
                 };
-                if self.is_connected() && self.settings.use_global_rules {
+                if (self.is_connected() || self.is_connecting()) && self.settings.use_global_rules {
                     self.hot_reload_or_reconnect(None, Some(msg.into()), false);
                 } else {
                     self.set_banner_ok(msg);
@@ -2336,7 +2410,7 @@ impl OrbsiApp {
                     Some(p) => format!("已开启本地混合代理端口 127.0.0.1:{p}"),
                     None => "已关闭本地混合代理端口（仅纯 TUN）".to_string(),
                 };
-                if self.is_connected() {
+                if self.is_connected() || self.is_connecting() {
                     self.hot_reload_or_reconnect(None, Some(msg), false);
                 } else {
                     self.set_banner_ok(msg);
@@ -2345,7 +2419,9 @@ impl OrbsiApp {
             Message::ToggleAllowLan => {
                 self.settings.allow_lan = !self.settings.allow_lan;
                 self.save_settings_quiet();
-                if self.is_connected() && self.settings.local_proxy_port.is_some() {
+                if (self.is_connected() || self.is_connecting())
+                    && self.settings.local_proxy_port.is_some()
+                {
                     let msg = if self.settings.allow_lan {
                         "已允许局域网设备通过本地端口共享代理"
                     } else {
@@ -2511,6 +2587,9 @@ impl OrbsiApp {
                         self.ai_raw_yaml = None;
                         self.settings.ai_profile_id = None;
                         self.settings.ai_selected_node = None;
+                        if self.user_rule_action == UserRuleAction::Ai {
+                            self.user_rule_action = UserRuleAction::Direct;
+                        }
                         self.save_settings_quiet();
                         if was_set {
                             let msg = "已关闭独立 AI 专线，AI 流量将跟随日常主节点";
@@ -2593,7 +2672,7 @@ impl OrbsiApp {
                 if !self.ai_node_switch.request(&name, &previous, connecting) {
                     return;
                 }
-                self.outlet_result = None;
+                self.invalidate_outlet_check();
                 let engine = self.engine.clone();
                 let operation = engine.current_operation();
                 let gen_id = self.connect_gen;
@@ -2937,7 +3016,7 @@ impl OrbsiApp {
                 if epoch != self.profile_epoch.load(Ordering::Relaxed) || self.pending_profile.as_ref() != Some(&id) { return; }
                 self.pending_profile = None;
                 match result {
-                    Ok(profile) => self.apply_profile(id, profile),
+                    Ok(profile) => self.apply_profile(id, profile, true),
                     Err(err) => {
                         if self.active_raw_yaml.is_none() && (self.is_connected() || self.is_connecting()) {
                             self.start_disconnect();
@@ -2990,6 +3069,7 @@ impl OrbsiApp {
                 }
                 if let Some(mode) = self.queued_mode.take() { self.update(Message::SelectMode(mode)); }
                 if let Some(node) = self.node_switch.queued.take() { self.update(Message::SelectNode(node)); }
+                if let Some(ai_node) = self.ai_node_switch.queued.take() { self.update(Message::SelectAiNode(ai_node)); }
             }
             Message::RefreshUrlProfile(profile_id) => {
                 if self.importing_busy {
@@ -3072,6 +3152,9 @@ impl OrbsiApp {
                         self.ai_raw_yaml = None;
                         self.settings.ai_profile_id = None;
                         self.settings.ai_selected_node = None;
+                        if self.user_rule_action == UserRuleAction::Ai {
+                            self.user_rule_action = UserRuleAction::Direct;
+                        }
                         self.save_settings_quiet();
                         reload_for_ai_delete = self.is_connected() || self.is_connecting();
                     }
@@ -3099,7 +3182,7 @@ impl OrbsiApp {
             Message::ToggleGlobalRules => {
                 self.settings.use_global_rules = !self.settings.use_global_rules;
                 self.save_settings_quiet();
-                if self.is_connected() {
+                if self.is_connected() || self.is_connecting() {
                     let msg = if self.settings.use_global_rules {
                         "已热启用内置全局分流规则"
                     } else {
@@ -3121,7 +3204,7 @@ impl OrbsiApp {
                 let Some((_, content)) = picked else { return };
                 match content.and_then(|yaml| self.paths.import_global_rules(&yaml)) {
                     Ok(()) => {
-                        if self.is_connected() {
+                        if self.is_connected() || self.is_connecting() {
                             self.set_banner_info("正在热应用导入的分流规则…");
                             self.hot_reload_or_reconnect(None, Some("已热应用分流规则".into()), false);
                         } else {
@@ -3145,7 +3228,7 @@ impl OrbsiApp {
             },
             Message::ResetGlobalRulesFile => match self.paths.reset_global_rules_file() {
                 Ok(()) => {
-                    if self.is_connected() && self.settings.use_global_rules {
+                    if (self.is_connected() || self.is_connecting()) && self.settings.use_global_rules {
                         self.set_banner_info("正在热恢复默认全局规则…");
                         self.hot_reload_or_reconnect(None, Some("已恢复默认全局规则".into()), false);
                     } else {
@@ -3157,7 +3240,7 @@ impl OrbsiApp {
             Message::ToggleOverrideDns => {
                 self.settings.override_dns = !self.settings.override_dns;
                 self.save_settings_quiet();
-                if self.is_connected() {
+                if self.is_connected() || self.is_connecting() {
                     let msg = if self.settings.override_dns {
                         "已热切换为加密 DoH DNS"
                     } else {
@@ -3169,7 +3252,7 @@ impl OrbsiApp {
             Message::ToggleIpv6 => {
                 self.settings.ipv6 = !self.settings.ipv6;
                 self.save_settings_quiet();
-                if self.is_connected() {
+                if self.is_connected() || self.is_connecting() {
                     // macOS/Android change `tun.inet6-address`, which requires TUN recreate; Windows hot-reloads cleanly.
                     self.hot_reload_or_reconnect(
                         None,
@@ -3320,13 +3403,13 @@ impl OrbsiApp {
                     return;
                 }
 
+                self.update_download_gen = self.update_download_gen.wrapping_add(1);
+                let gen_id = self.update_download_gen;
                 let target = package_target_path(&self.paths, &release.version, self.install_kind);
                 let cancel = Arc::new(AtomicBool::new(false));
                 self.update_cancel = Some(cancel.clone());
-                self.update_progress_shared.0.store(0, Ordering::Relaxed);
-                self.update_progress_shared
-                    .1
-                    .store(asset.size, Ordering::Relaxed);
+                let shared = Arc::new((AtomicU64::new(0), AtomicU64::new(asset.size)));
+                self.update_progress_shared = shared.clone();
                 self.update_stage = UpdateStage::Downloading {
                     received: 0,
                     total: asset.size,
@@ -3334,7 +3417,6 @@ impl OrbsiApp {
                 self.update_error = None;
                 self.update_status_msg = Some("正在下载并校验更新包…".to_string());
 
-                let shared = self.update_progress_shared.clone();
                 let ver = release.version.clone();
                 self.perform(
                     async move {
@@ -3345,12 +3427,14 @@ impl OrbsiApp {
                         .await
                     },
                     move |result| Message::UpdateDownloadDone {
+                        gen_id,
                         version: ver,
                         result,
                     },
                 )
             }
             Message::CancelUpdateDownload => {
+                self.update_download_gen = self.update_download_gen.wrapping_add(1);
                 if let Some(flag) = &self.update_cancel {
                     flag.store(true, Ordering::Relaxed);
                 }
@@ -3368,7 +3452,14 @@ impl OrbsiApp {
                     };
                 }
             }
-            Message::UpdateDownloadDone { version, result } => {
+            Message::UpdateDownloadDone {
+                gen_id,
+                version,
+                result,
+            } => {
+                if gen_id != self.update_download_gen {
+                    return;
+                }
                 self.update_cancel = None;
                 match result {
                     Ok(package_path) => {
@@ -3382,7 +3473,8 @@ impl OrbsiApp {
                                 engine.stop_reserved_tun(operation).await;
                                 (version, package_path)
                             },
-                            |(version, package_path)| Message::UpdateHandoffReady {
+                            move |(version, package_path)| Message::UpdateHandoffReady {
+                                gen_id,
                                 version,
                                 package_path,
                             },
@@ -3396,9 +3488,13 @@ impl OrbsiApp {
                 }
             }
             Message::UpdateHandoffReady {
+                gen_id,
                 version,
                 package_path,
             } => {
+                if gen_id != self.update_download_gen {
+                    return;
+                }
                 match launch_prepared_update(
                     &self.paths,
                     self.install_kind,
@@ -3586,6 +3682,8 @@ impl OrbsiApp {
                     #[cfg(not(target_os = "android"))]
                     self.network.record(Event::Wake);
                     self.probe_id = self.probe_id.wrapping_add(1);
+                    self.cancel_failover();
+                    self.invalidate_outlet_check();
                     self.traffic_miss_count = 0;
                     self.traffic_pending = false;
                     let generation = self.connect_gen;
@@ -3694,6 +3792,23 @@ impl OrbsiApp {
                         },
                         |_| Message::DisconnectDone,
                     );
+                }
+            }
+            Message::ResetPollClock => {
+                if self.is_connected() {
+                    self.last_poll_mono = Some(Instant::now());
+                    self.last_poll_wall = Some(SystemTime::now());
+                }
+            }
+            Message::OpenDeepLink(uri) => {
+                if parse_deep_link_subscription_url(&uri).is_some() {
+                    self.visible = true;
+                    self.mini = false;
+                    if self.settings.disclaimer_accepted {
+                        self.update(Message::ClipboardReadDone(uri));
+                    } else {
+                        self.url_draft = uri;
+                    }
                 }
             }
             Message::Noop => {}
@@ -3976,9 +4091,11 @@ impl OrbsiApp {
         }, move |r| r.map_or(Message::Noop, |result| Message::Activated(epoch, id, result)));
     }
 
-    fn apply_profile(&mut self, id: String, profile: LoadedProfile) {
-        let reload = self.is_connected() || self.is_connecting();
+    fn apply_profile(&mut self, id: String, profile: LoadedProfile, trigger_reload: bool) {
+        let reload = trigger_reload && (self.is_connected() || self.is_connecting());
         self.batch_probe.invalidate();
+        self.cancel_failover();
+        self.invalidate_outlet_check();
         self.loading_initial = false;
         self.settings.active_profile_id = Some(id);
         self.settings.selected_node = profile.selected;
@@ -4067,7 +4184,7 @@ impl OrbsiApp {
             }
         }
         let reload = self.is_connected() || self.is_connecting();
-        self.apply_profile(id, import.profile);
+        self.apply_profile(id, import.profile, false);
         self.url_draft.clear();
         self.import_ua_draft.clear();
         self.import_ua_open = false;
@@ -4096,13 +4213,20 @@ impl OrbsiApp {
             return None;
         }
         let error = self.active_node_delay().err?;
-        let total = self.nodes.len();
-        let alive = self.node_delays.iter().filter(|d| d.ms.is_some()).count();
+        let real_delays: Vec<NodeDelay> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| !is_info_placeholder_node(&n.name))
+            .map(|(i, _)| self.node_delays.get(i).copied().unwrap_or_default())
+            .collect();
+        let total = real_delays.len();
+        let alive = real_delays.iter().filter(|d| d.ms.is_some()).count();
         let status = error.label_zh();
         if alive > 0 {
             Some(format!("{alive}/{total} 测速通过 · 当前节点测速{status}，可切换节点"))
-        } else if !self.node_delays.is_empty() && self.node_delays.iter().all(|d| d.err.is_some()) {
-            let all_timed_out = self.node_delays.iter().all(|d| d.err == Some(DelayError::TimedOut));
+        } else if total > 0 && real_delays.iter().all(|d| d.err.is_some()) {
+            let all_timed_out = real_delays.iter().all(|d| d.err == Some(DelayError::TimedOut));
             let status = if all_timed_out { "超时" } else { "失败" };
             #[cfg(not(target_os = "android"))]
             if self.network.session_checking() {
@@ -4183,15 +4307,20 @@ fn mac_monitor(display: &nsh_core::desktop::Display) -> crate::window_plan::Moni
 
 #[cfg(test)]
 mod batch_tests {
-    use super::{BatchProbe, NodeSwitch, detect_sleep_wake_jump, missed_health_check};
+    use super::{BatchProbe, NodeSwitch, detect_sleep_wake_jump_for_platform, missed_health_check};
     use std::time::Duration;
 
     #[test]
     fn sleep_wake_detector_distinguishes_normal_ticks_from_system_sleep() {
-        assert!(!detect_sleep_wake_jump(Duration::from_secs(1), Duration::from_secs(1)));
-        assert!(!detect_sleep_wake_jump(Duration::from_secs(1), Duration::from_secs(3)));
-        assert!(detect_sleep_wake_jump(Duration::from_secs(1), Duration::from_secs(30)));
-        assert!(detect_sleep_wake_jump(Duration::from_secs(30), Duration::from_secs(30)));
+        // Desktop: both wall-clock skew and long mono suspension trigger wake recovery
+        assert!(!detect_sleep_wake_jump_for_platform(Duration::from_secs(1), Duration::from_secs(1), false));
+        assert!(!detect_sleep_wake_jump_for_platform(Duration::from_secs(1), Duration::from_secs(3), false));
+        assert!(detect_sleep_wake_jump_for_platform(Duration::from_secs(1), Duration::from_secs(30), false));
+        assert!(detect_sleep_wake_jump_for_platform(Duration::from_secs(30), Duration::from_secs(30), false));
+        // Android: normal 60s backgrounding advances mono and wall together -> must NOT kill VPN!
+        assert!(!detect_sleep_wake_jump_for_platform(Duration::from_secs(60), Duration::from_secs(60), true));
+        // Android: true OS deep sleep advances wall clock >15s ahead of mono -> triggers recovery
+        assert!(detect_sleep_wake_jump_for_platform(Duration::from_secs(10), Duration::from_secs(60), true));
     }
 
     #[test]

@@ -26,7 +26,9 @@ pub const SCALE_PRESETS: [(Option<u16>, &str); 5] = [
 
 /// Design-space distance from the Windows main window's right edge to the center of the shrink (PiP) button:
 /// Right border 1 + right pad 6 + close 28 + gap 2 + min 28 + gap 2 + half mini 14 = 81 from right.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const MAIN_SHRINK_RIGHT_OFFSET: f32 = 81.0;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const MAIN_SHRINK_CENTER_Y: f32 = 20.0;
 
 /// Tokline-style floating speed strip design dimensions (clean multiples of 4).
@@ -44,17 +46,18 @@ pub fn mini_design_size(style: MiniStyle) -> (f32, f32) {
 }
 
 /// Center of the hover-overlay expand button inside the mini strip (design pt from top-left).
-/// Used for button-on-button swap so clicking again without moving the cursor toggles back.
+/// Matches `screens.rs` (`.left(s.p(2.)).w(s.p(22.))`, center `x = 13.0`) so button-on-button
+/// swap aligns clicking again without moving the cursor.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn mini_expand_center(style: MiniStyle) -> (f32, f32) {
     match style {
-        // Right overlay 28px wide (inset 1px): center is 15 from right; centered vertically in 32pt bar.
-        MiniStyle::Compact => (MINI_COMPACT_W - 15.0, MINI_COMPACT_H * 0.5),
-        // Top-right corner pill 28x20 (inset 1px): center is 15 from right, y = 11.
-        MiniStyle::Meter => (MINI_METER_W - 15.0, 11.0),
+        MiniStyle::Compact => (13.0, MINI_COMPACT_H * 0.5),
+        MiniStyle::Meter => (13.0, 11.0),
     }
 }
 
 /// Clamps `(x, y, w, h)` in physical screen pixels inside the given monitor's work area.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn clamp_to_work_area(
     x: i32,
     y: i32,
@@ -70,6 +73,7 @@ pub fn clamp_to_work_area(
 /// Places the mini strip so its expand button lands directly on the main window's shrink button
 /// (`main_origin + (main_phys_w - MAIN_SHRINK_RIGHT_OFFSET * eff, MAIN_SHRINK_CENTER_Y * eff)`),
 /// clamped inside `mon`'s work area. Works accurately even after user window resizing.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn place_mini_on_shrink_button(
     main_origin: (i32, i32),
     main_phys_w: i32,
@@ -93,6 +97,7 @@ pub fn place_mini_on_shrink_button(
 /// Computes the main window's top-left origin when expanding from the mini strip at `mini_origin`
 /// so the main window's shrink button lands directly under the mini strip's expand button,
 /// clamped cleanly into `mon`'s work area.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn place_main_on_expand_button(
     mini_origin: (i32, i32),
     main_phys_size: (i32, i32),

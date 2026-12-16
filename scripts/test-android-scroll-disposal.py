@@ -76,7 +76,9 @@ def run():
 
     # Leave the short nodes/settings return path first, so the cold measurement
     # includes just the nodes pane regardless of where the test started.
-    shell("input", "tap", *button(page(), "关于"))
+    shell("input", "tap", *button(page(), "设置"))
+    screen = page()
+    shell("input", "tap", *button(screen, "关于与更新"))
     screen = page()
     shell("input", "tap", *button(screen, "节点"))
     screen = check_page("直连", "覆写 DNS")
@@ -106,7 +108,7 @@ def run():
         raise AssertionError("切页后保留的 View 数异常")
 
     shell("input", "tap", *button(screen, "订阅"))
-    screen = check_page("选择文件…", "覆写 DNS")
+    screen = check_page("选择文件", "覆写 DNS")
     shell("input", "tap", *button(screen, "节点"))
     check_page("直连", "覆写 DNS")
     released = views()
@@ -121,7 +123,7 @@ def run():
         shell("input", "tap", *button(screen, search))
         screen = page()
         had_ime = "mInputShown=true" in shell("dumpsys", "input_method")
-        shell("input", "tap", *button(screen, "偏好设置"))
+        shell("input", "tap", *button(screen, "设置"))
         screen = check_page("覆写 DNS", search)
         if had_ime and "mInputShown=true" in shell("dumpsys", "input_method"):
             raise AssertionError("从筛选框进入设置后软键盘仍然显示")

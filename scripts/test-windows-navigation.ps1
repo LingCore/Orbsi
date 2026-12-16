@@ -81,31 +81,30 @@ try {
         Start-Sleep -Milliseconds 400
         $before = @(Visible-TestRows)
         if (!$before.Count -or 'QA-2499' -in $before) { throw 'The wheel did not move the list' }
-        Click '偏好设置'
+        Click '设置'
         [void](Control '覆写 DNS')
         if (@(Visible-TestRows).Count) { throw 'Hidden node buttons are still accessible' }
-        Click '返回节点'
-        if (($before -join ',') -ne ((Visible-TestRows) -join ',')) { throw 'Returning from settings lost the scroll position' }
         Click '节点'
+        if (($before -join ',') -ne ((Visible-TestRows) -join ',')) { throw 'Returning from settings lost the scroll position' }
+        Click '订阅'
         [void](Control '配置导入与管理')
-        Click '返回节点'
+        Click '节点'
         if ('QA-2499' -notin (Visible-TestRows)) { throw 'Remounting the list lost the selected row' }
         'Windows large-list navigation passed'
         return
     }
     for ($i = 0; $i -lt 5; $i++) {
-        Click '偏好设置'
+        Click '设置'
         [void](Control '覆写 DNS')
-        Click '偏好设置'
-        [void](Control '导入订阅链接')
+        Click '订阅'
+        [void](Control '导入链接')
     }
-    Click '节点'
-    [void](Control '配置导入与管理')
-    Click '订阅'
+    Click '连接'
+    [void](Control '连接与分流')
+    Click '设置'
     Click '覆写 DNS'
     if (!(Get-Content "$fixture/settings.json" | ConvertFrom-Json).override_dns) { throw "Settings did not persist" }
-    Click '选择视图'
-    Click '关于'
+    Click '关于与更新'
     [void](Control '关于 Orbsi')
     'Windows pointer navigation passed'
 } finally {

@@ -9,8 +9,9 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, FindWindowW, GetWindowRect, IsIconic, IsWindowVisible,
-    SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    ASFW_ANY, AllowSetForegroundWindow, EnumWindows, FindWindowW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+    ShowWindow,
 };
 
 use crate::window_plan::MonitorMetrics;
@@ -119,10 +120,42 @@ pub fn orbsi_hwnd() -> Option<isize> {
     named_hwnd(crate::app::MAIN_WINDOW_TITLE)
 }
 pub fn named_hwnd(title: &str) -> Option<isize> {
-    use windows::core::PCWSTR;
-    let title: Vec<_> = title.encode_utf16().chain([0]).collect();
-    let h = unsafe { FindWindowW(None, PCWSTR(title.as_ptr())) }.ok()?;
-    Some(h.0 as isize)
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::core::BOOL;
+    struct Search<'a> {
+        pid: u32,
+        target: &'a str,
+        found: Option<isize>,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(lparam.0 as *mut Search<'_>) };
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid != state.pid {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if len > 0 {
+            let text = String::from_utf16_lossy(&buf[..len as usize]);
+            if text == state.target {
+                state.found = Some(hwnd.0 as isize);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    let mut state = Search {
+        pid: unsafe { GetCurrentProcessId() },
+        target: title,
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut state as *mut Search<'_> as isize));
+    }
+    state.found
 }
 pub fn orbsi_monitor() -> MonitorMetrics {
     named_hwnd(crate::app::MINI_WINDOW_TITLE)
