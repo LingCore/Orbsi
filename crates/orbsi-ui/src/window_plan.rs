@@ -33,8 +33,8 @@ pub const MAIN_SHRINK_RIGHT_OFFSET: f32 = 81.0;
 pub const MAIN_SHRINK_CENTER_Y: f32 = 20.0;
 
 /// Tokline-style floating speed strip design dimensions (clean multiples of 4).
-/// Compact = 168x32 (above Windows SM_CYMIN floor); Meter = 120x44 (narrow stacked card).
-pub const MINI_COMPACT_W: f32 = 168.0;
+/// Compact = 176x32 (above Windows SM_CYMIN floor); Meter = 120x44 (narrow stacked card).
+pub const MINI_COMPACT_W: f32 = 176.0;
 pub const MINI_COMPACT_H: f32 = 32.0;
 pub const MINI_METER_W: f32 = 120.0;
 pub const MINI_METER_H: f32 = 44.0;

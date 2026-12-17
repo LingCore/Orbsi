@@ -3,7 +3,6 @@ use crate::{
     app::{ActivePane, Message},
     controls::Style,
     desktop::Ui,
-    format::truncate_visual,
     icons::PhosphorIcon as I,
 };
 use nsh_base::button;
@@ -220,15 +219,17 @@ pub fn app_proxy(s: Style) -> AnyElement {
                         .child(
                             view()
                                 .flex_1()
+                                .min_w(px(0.))
                                 .gap(s.p(2.))
                                 .child(
                                     s.row(5.)
+                                        .min_w(px(0.))
                                         .child(
                                             s.dyn_text(
                                                 move || {
                                                     item.with(|a| {
                                                         a.as_ref()
-                                                            .map(|app| SharedString::from(truncate_visual(&app.label, 24)))
+                                                            .map(|app| SharedString::from(app.label.clone()))
                                                             .unwrap_or_default()
                                                     })
                                                 },
@@ -240,6 +241,8 @@ pub fn app_proxy(s: Style) -> AnyElement {
                                                 move || checked_m.get(),
                                                 |st| st.font_weight(FontWeight::BOLD),
                                             )
+                                            .flex_shrink(1.)
+                                            .min_w(px(0.))
                                             .number_of_lines(1),
                                         )
                                         .child(when(
@@ -249,6 +252,7 @@ pub fn app_proxy(s: Style) -> AnyElement {
                                                     .px(s.p(4.))
                                                     .py(s.p(1.))
                                                     .rounded(s.p(4.))
+                                                    .flex_none()
                                                     .bg(p.pill_bg)
                                                     .child(s.text("系统", 10., p.text_muted, false))
                                             },
@@ -259,7 +263,7 @@ pub fn app_proxy(s: Style) -> AnyElement {
                                         move || {
                                             item.with(|a| {
                                                 a.as_ref()
-                                                    .map(|app| SharedString::from(truncate_visual(&app.package_name, 34)))
+                                                    .map(|app| SharedString::from(app.package_name.clone()))
                                                     .unwrap_or_default()
                                             })
                                         },
@@ -267,6 +271,7 @@ pub fn app_proxy(s: Style) -> AnyElement {
                                         p.text_muted,
                                         false,
                                     )
+                                    .min_w(px(0.))
                                     .number_of_lines(1),
                                 ),
                         )

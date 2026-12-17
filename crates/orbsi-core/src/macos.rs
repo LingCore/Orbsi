@@ -745,9 +745,67 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Acquires an exclusive, non-inheritable (`O_CLOEXEC`), symlink-safe (`O_NOFOLLOW`) advisory
+/// lock scoped to `runtime_dir` so launching a second `Orbsi.app` copy (e.g. from Downloads or
+/// AppTranslocation) never boots a duplicate tray/UI or tears down an active TUN session, while
+/// isolated `ORBSI_DATA_DIR` instances each own an independent lock.
+pub fn acquire_data_dir_instance_lock(runtime_dir: &Path) -> Option<fs::File> {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let _ = fs::create_dir_all(runtime_dir);
+    let lock_path = runtime_dir.join("instance.lock");
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(lock_path)
+        .ok()?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return None;
+    }
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = writeln!(file, "{}", std::process::id());
+    Some(file)
+}
+
+/// Brings an already-running `dev.lingcore.orbsi` bundle forward when a duplicate copy is opened.
+pub fn activate_running_bundle() {
+    let _ = Command::new("/usr/bin/osascript")
+        .args(["-e", "tell application id \"dev.lingcore.orbsi\" to activate"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_dir_instance_lock_blocks_same_dir_duplicate_and_allows_isolated_dir() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let guard_a = acquire_data_dir_instance_lock(dir_a.path()).expect("first lock succeeds");
+        assert!(
+            acquire_data_dir_instance_lock(dir_a.path()).is_none(),
+            "second lock on same runtime dir must fail closed"
+        );
+        let guard_b =
+            acquire_data_dir_instance_lock(dir_b.path()).expect("isolated data dir lock succeeds");
+        drop(guard_b);
+        drop(guard_a);
+        assert!(
+            acquire_data_dir_instance_lock(dir_a.path()).is_some(),
+            "lock releases cleanly when owning process handle drops"
+        );
+    }
 
     #[test]
     fn parses_scutil_proxy_states_accurately() {

@@ -3,7 +3,7 @@ use super::{banner, chip, header, sub_header};
 use super::export_button;
 use crate::{
     app::{ActivePane, DiagFilter, Message},
-    controls::Style,
+    controls::{Style, scroll_body},
     desktop::Ui,
     format::{format_bytes, truncate_visual},
     icons::PhosphorIcon as I,
@@ -260,6 +260,7 @@ pub fn diagnostics(s: Style) -> AnyElement {
                     };
                     list_col = list_col.child(
                         s.row(5.)
+                            .min_w(px(0.))
                             .px(s.p(6.))
                             .py(s.p(3.))
                             .rounded(s.p(5.))
@@ -269,19 +270,25 @@ pub fn diagnostics(s: Style) -> AnyElement {
                                     .px(s.p(5.))
                                     .py(s.p(1.))
                                     .rounded(s.p(4.))
+                                    .flex_none()
                                     .bg(bg)
                                     .child(s.text(r.action.label_zh(), 10., fg, true)),
                             )
-                            .child(s.text(r.kind.label_zh(), 10.5, p.text_muted, false))
                             .child(
-                                s.text(truncate_visual(&r.value, 28), 11.5, p.text_primary, true)
+                                s.text(r.kind.label_zh(), 10.5, p.text_muted, false)
+                                    .flex_none(),
+                            )
+                            .child(
+                                s.text(&r.value, 11.5, p.text_primary, true)
                                     .flex_1()
+                                    .min_w(px(0.))
                                     .number_of_lines(1),
                             )
                             .child(
                                 button()
                                     .w(s.p(20.))
                                     .h(s.p(20.))
+                                    .flex_none()
                                     .rounded(s.p(4.))
                                     .items_center()
                                     .justify_center()
@@ -292,7 +299,7 @@ pub fn diagnostics(s: Style) -> AnyElement {
                             ),
                     );
                 }
-                scroll().max_h(s.p(140.)).child(list_col).into_element()
+                list_col.into_element()
             });
             let card = s
                 .card()
@@ -391,6 +398,7 @@ pub fn diagnostics(s: Style) -> AnyElement {
             };
             let row_btn = button()
                 .w_full()
+                .min_w(px(0.))
                 .px(s.p(14.))
                 .py(s.p(7.))
                 .gap(s.p(3.))
@@ -401,9 +409,11 @@ pub fn diagnostics(s: Style) -> AnyElement {
                 .on_press(Ui::get().action(Message::SelectDiagRow(Some(c.id.clone()))))
                 .child(
                     s.row(5.)
+                        .min_w(px(0.))
                         .child(
-                            s.text(truncate_visual(&c.target, 34), 12., p.text_primary, true)
+                            s.text(&c.target, 12., p.text_primary, true)
                                 .flex_1()
+                                .min_w(px(0.))
                                 .number_of_lines(1),
                         )
                         .child((!c.process.is_empty()).then(|| {
@@ -411,6 +421,7 @@ pub fn diagnostics(s: Style) -> AnyElement {
                                 .px(s.p(5.))
                                 .py(s.p(1.))
                                 .rounded(s.p(4.))
+                                .flex_none()
                                 .bg(p.pill_bg)
                                 .child(s.text(
                                     truncate_visual(&c.process, 12),
@@ -424,6 +435,7 @@ pub fn diagnostics(s: Style) -> AnyElement {
                                 .px(s.p(5.))
                                 .py(s.p(1.))
                                 .rounded(s.p(4.))
+                                .flex_none()
                                 .bg(p.pill_bg)
                                 .child(s.text(&c.network, 10., p.text_muted, false)),
                         )
@@ -432,6 +444,7 @@ pub fn diagnostics(s: Style) -> AnyElement {
                                 .px(s.p(5.))
                                 .py(s.p(1.))
                                 .rounded(s.p(4.))
+                                .flex_none()
                                 .bg(out_bg)
                                 .child(s.text(
                                     truncate_visual(&c.outbound, 12),
@@ -443,21 +456,26 @@ pub fn diagnostics(s: Style) -> AnyElement {
                 )
                 .child(
                     s.row(6.)
+                        .min_w(px(0.))
                         .child(
-                            s.text(truncate_visual(&c.rule, 34), 11., p.text_muted, false)
+                            s.text(&c.rule, 11., p.text_muted, false)
                                 .flex_1()
+                                .min_w(px(0.))
                                 .number_of_lines(1),
                         )
-                        .child(s.text(
-                            status_txt,
-                            11.,
-                            if !c.is_active && c.is_reject {
-                                p.danger
-                            } else {
-                                p.text_muted
-                            },
-                            !c.is_active && c.is_reject,
-                        )),
+                        .child(
+                            s.text(
+                                status_txt,
+                                11.,
+                                if !c.is_active && c.is_reject {
+                                    p.danger
+                                } else {
+                                    p.text_muted
+                                },
+                                !c.is_active && c.is_reject,
+                            )
+                            .flex_none(),
+                        ),
                 );
             let mut item_wrap = view()
                 .border_b(s.hairline())
@@ -585,9 +603,10 @@ pub fn diagnostics(s: Style) -> AnyElement {
         }
         col.into_element()
     });
-    // Keep the scroll container outside `list_body` so row expansion or 2s connection polls
-    // never snap the viewport back to the top.
-    let list = scroll().flex_1().child(list_body);
+    // Keep the scroll container outside `list_body` and `rules_drawer`'s input so 2s connection
+    // polls, typing in `rule_draft`, or expanding rows never snap the viewport or drop focus, while
+    // custom rules and live connections scroll together cleanly at any window height.
+    let list = scroll_body(s, view().child(rules_drawer).child(list_body));
 
     let pane_header = if cfg!(target_os = "android") {
         sub_header(s, "连接与分流", "返回设置", ActivePane::Settings)
@@ -600,7 +619,6 @@ pub fn diagnostics(s: Style) -> AnyElement {
         .child(pane_header)
         .child(banner(s, false))
         .child(toolbar)
-        .child(rules_drawer)
         .child(list)
         .into_element()
 }

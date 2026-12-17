@@ -19,7 +19,7 @@ use std::collections::HashSet;
 pub fn nodes(s: Style) -> AnyElement {
     let ui = Ui::get();
     let p = s.pal;
-    let mode = ui.observe(|a| a.settings.mode);
+    let mode = ui.observe(|a| a.displayed_mode());
     let progress_sig = ui.observe_delays(|a| a.delay_progress());
     let subhead = ui.observe_delays(|a| {
         let fav_set: HashSet<&str> = a
@@ -47,7 +47,7 @@ pub fn nodes(s: Style) -> AnyElement {
             });
         (
             a.active_profile()
-                .map(|p| truncate_visual(&p.name, 16))
+                .map(|p| p.name.clone())
                 .unwrap_or_else(|| "未导入配置".into()),
             quota_hint,
             a.nodes.len(),
@@ -145,6 +145,7 @@ pub fn nodes(s: Style) -> AnyElement {
         let title_btn = button()
             .flex_1()
             .min_w(px(0.))
+            .overflow_hidden()
             .flex_row()
             .items_center()
             .gap(s.p(5.))
@@ -163,10 +164,14 @@ pub fn nodes(s: Style) -> AnyElement {
                     p.text_secondary,
                     true,
                 )
+                .flex_shrink(1.)
+                .min_w(px(0.))
                 .number_of_lines(1),
             )
             .child(quota_hint.filter(|_| !busy).map(|q| {
-                s.text(truncate_visual(&q, 16), 10.5, p.text_muted, false)
+                s.text(q, 10.5, p.text_muted, false)
+                    .flex_1()
+                    .min_w(px(0.))
                     .number_of_lines(1)
             }));
         s.row(5.)
@@ -223,11 +228,10 @@ pub fn nodes(s: Style) -> AnyElement {
     let has = computed(move || count.get() > 0);
     let loading = ui.observe(|a| a.loading_initial);
     let importing_busy = ui.observe(|a| a.importing_busy);
-    view()
+    let workspace = view()
+        .relative()
         .flex_1()
         .min_h(px(0.))
-        .child(mode_row)
-        .child(ai_outlet_bar(s))
         .child(sub)
         .child(banner(s, true))
         .child(when(
@@ -278,9 +282,17 @@ pub fn nodes(s: Style) -> AnyElement {
             },
         ))
         .child(when(move || has.get(), move || node_list(s, count)))
+        .child(ai_picker_overlay(s));
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .child(mode_row)
+        .child(ai_summary_bar(s))
+        .child(workspace)
         .into_element()
 }
-fn ai_outlet_bar(s: Style) -> AnyElement {
+
+fn ai_summary_bar(s: Style) -> AnyElement {
     let ui = Ui::get();
     let p = s.pal;
     let state = ui.observe(|a| {
@@ -290,24 +302,13 @@ fn ai_outlet_bar(s: Style) -> AnyElement {
                 .map(|p| (p.id.clone(), p.name.clone()))
                 .collect::<Vec<_>>(),
             a.settings.ai_profile_id.clone(),
-            a.ai_nodes.clone(),
             a.ai_picker_open,
-            a.settings.use_global_rules,
         )
     });
-    let ai_selected_name = ui.observe(|a| a.active_ai_node().map(|n| n.name.clone()));
-    let ai_query = ui.observe(|a| a.ai_node_query.clone());
-    let ai_sort = ui.observe(|a| a.ai_sort_by_delay);
-    let ai_active_delay = ui.observe_delays(|a| a.active_ai_node_delay());
-    let ai_delays_sig = ui.observe_delays(|a| a.ai_delays.clone());
-    let ai_progress_id = ui.observe_delays(|a| a.ai_delay_progress().map(|(id, _)| id));
-    let ai_progress_sig = ui.observe_delays(|a| a.ai_delay_progress());
-    let ai_has_delays = ui.observe_delays(|a| a.ai_delays.iter().any(|d| d.ms.is_some()));
-
-    // IMPORTANT: never read `ai_delays_sig` or `ai_selected_name` in this outer `dynamic` so
-    // clicking an AI node or receiving 400ms latency ticks never tears down the virtual list!
+    let ai_selected_name = ui.observe(|a| a.displayed_ai_node().map(|n| n.name.clone()));
+    let ai_active_delay = ui.observe_delays(|a| a.displayed_ai_node_delay());
     dynamic(move || {
-        let (profiles, ai_profile_id, ai_nodes, open, use_global_rules) = state.get();
+        let (profiles, ai_profile_id, open) = state.get();
         if profiles.is_empty() {
             return view();
         }
@@ -320,6 +321,7 @@ fn ai_outlet_bar(s: Style) -> AnyElement {
             .px(s.p(5.))
             .py(s.p(1.))
             .rounded(s.p(4.))
+            .flex_none()
             .bg(if active_ai { p.geo_active_bg } else { p.pill_bg })
             .child(s.text(
                 "AI 专线",
@@ -330,11 +332,16 @@ fn ai_outlet_bar(s: Style) -> AnyElement {
         let summary_btn = button()
             .flex_1()
             .min_w(px(0.))
+            .overflow_hidden()
             .flex_row()
             .items_center()
             .gap(s.p(5.))
             .rounded(s.p(4.))
-            .accessibility_label(if open { "收起 AI 专线设置" } else { "展开 AI 专线设置" })
+            .accessibility_label(if open {
+                "收起 AI 专线"
+            } else {
+                "展开 AI 专线"
+            })
             .on_press(Ui::get().action(Message::ToggleAiPicker))
             .child(badge)
             .child(
@@ -360,6 +367,7 @@ fn ai_outlet_bar(s: Style) -> AnyElement {
                     active_ai,
                 )
                 .flex_1()
+                .min_w(px(0.))
                 .number_of_lines(1),
             );
         let top = s
@@ -384,14 +392,14 @@ fn ai_outlet_bar(s: Style) -> AnyElement {
                 } else if active_ai {
                     "展开"
                 } else {
-                    "设置"
+                    "配置"
                 },
                 None,
                 Message::ToggleAiPicker,
                 open,
                 true,
             ));
-        let mut wrap = view()
+        view()
             .flex_none()
             .border_b(s.hairline())
             .border_b_color(p.border_subtle)
@@ -400,281 +408,455 @@ fn ai_outlet_bar(s: Style) -> AnyElement {
             } else {
                 p.window_bg
             })
-            .child(top);
-        if open {
-            let mut prof_row = s.row(4.).flex_wrap().child(chip(
-                s,
-                "跟随日常",
-                None,
-                Message::SetAiProfile(None),
-                ai_profile_id.is_none(),
-                true,
-            ));
-            for (prof_id, prof_name) in &profiles {
-                let selected = ai_profile_id.as_deref() == Some(prof_id.as_str());
-                prof_row = prof_row.child(chip(
+            .child(top)
+    })
+    .into_element()
+}
+
+fn ai_picker_overlay(s: Style) -> AnyElement {
+    let ui = Ui::get();
+    let p = s.pal;
+    let open_sig = ui.observe(|a| a.ai_picker_open && !a.profiles.is_empty());
+    let state = ui.observe(|a| {
+        (
+            a.profiles
+                .iter()
+                .map(|p| (p.id.clone(), p.name.clone()))
+                .collect::<Vec<_>>(),
+            a.settings.ai_profile_id.clone(),
+            a.ai_nodes.clone(),
+            a.settings.use_global_rules,
+        )
+    });
+    let ai_selected_name = ui.observe(|a| a.displayed_ai_node().map(|n| n.name.clone()));
+    let ai_query = ui.observe(|a| a.ai_node_query.clone());
+    let ai_sort = ui.observe(|a| a.ai_sort_by_delay);
+    let ai_delays_sig = ui.observe_delays(|a| a.ai_delays.clone());
+    let ai_progress_id = ui.observe_delays(|a| a.ai_delay_progress().map(|(id, _)| id));
+    let ai_progress_sig = ui.observe_delays(|a| a.ai_delay_progress());
+    let ai_has_delays = ui.observe_delays(|a| a.ai_delays.iter().any(|d| d.ms.is_some()));
+
+    when(
+        move || open_sig.get(),
+        move || {
+            // IMPORTANT: never read `ai_delays_sig` or `ai_selected_name` in this outer `dynamic` so
+            // clicking an AI node or receiving 400ms latency ticks never tears down the virtual list!
+            let sheet = dynamic(move || {
+                let (profiles, ai_profile_id, ai_nodes, use_global_rules) = state.get();
+                let active_ai = ai_profile_id.is_some();
+                let mut prof_row = s.row(4.).flex_wrap().flex_none().child(chip(
                     s,
-                    &truncate_visual(prof_name, 14),
+                    "跟随日常",
                     None,
-                    Message::SetAiProfile(Some(prof_id.clone())),
-                    selected,
+                    Message::SetAiProfile(None),
+                    ai_profile_id.is_none(),
                     true,
                 ));
-            }
-            let mut drawer = view()
-                .px(s.p(12.))
-                .pb(s.p(7.))
-                .pt(s.p(2.))
-                .gap(s.p(5.))
-                .child(s.text(
-                    "选择处理 Claude / OpenAI / Gemini 的订阅（可选当前订阅，单独锁定美/日/新节点）",
-                    11.,
-                    p.text_muted,
-                    false,
-                ))
-                .child(prof_row);
-            if active_ai && !use_global_rules {
-                drawer = drawer.child(
-                    s.row(6.)
-                        .child(
-                            s.text(
-                                "提示：当前已关闭「全局分流规则」，需开启后 AI 分流才生效",
-                                11.,
-                                p.warning,
-                                false,
-                            )
-                            .flex_1(),
-                        )
-                        .child(chip(
-                            s,
-                            "立即开启",
-                            None,
-                            Message::ToggleGlobalRules,
-                            true,
-                            true,
-                        )),
-                );
-            }
-            if active_ai {
-                let n = ai_nodes.len();
-                drawer = drawer.child(dynamic(move || {
-                    let progress_id = ai_progress_id.get();
-                    let busy = progress_id.is_some();
-                    let sort = ai_sort.get();
-                    let has_d = ai_has_delays.get();
-                    s.row(5.)
-                        .child(
-                            s.dyn_text(
-                                move || match ai_progress_sig.get() {
-                                    Some((_, done)) => format!("AI 出口节点 · 测速中 {done}/{n}"),
-                                    None => format!("AI 出口节点 ({n})"),
-                                },
-                                11.5,
-                                p.text_secondary,
-                                true,
-                            )
-                            .flex_1(),
-                        )
-                        .child(chip(
-                            s,
-                            if busy { "取消" } else { "测速" },
-                            (!busy).then_some(I::LightningFill),
-                            progress_id.map_or(Message::StartAiDelayTest, Message::CancelAiDelayTest),
+                for (prof_id, prof_name) in &profiles {
+                    let selected = ai_profile_id.as_deref() == Some(prof_id.as_str());
+                    prof_row = prof_row.child(chip(
+                        s,
+                        &truncate_visual(prof_name, 14),
+                        None,
+                        Message::SetAiProfile(Some(prof_id.clone())),
+                        selected,
+                        true,
+                    ));
+                }
+                let mut drawer = view()
+                    .w_full()
+                    .flex_shrink(1.)
+                    .min_h(px(0.))
+                    .px(s.p(12.))
+                    .pb(s.p(8.))
+                    .pt(s.p(6.))
+                    .gap(s.p(5.))
+                    .bg(p.surface_card)
+                    .border_b(s.hairline())
+                    .border_b_color(p.border)
+                    .child(
+                        s.text(
+                            "选择处理 Claude / OpenAI / Gemini 的订阅（可选当前订阅，单独锁定美/日/新节点）",
+                            11.,
+                            p.text_muted,
                             false,
-                            n > 0,
-                        ))
-                        .child((has_d && !busy).then(|| {
-                            chip(
-                                s,
-                                if sort { "按延迟" } else { "排序" },
-                                Some(if sort {
-                                    I::SortAscendingFill
-                                } else {
-                                    I::SortAscendingDuotone
-                                }),
-                                Message::ToggleAiSortByDelay,
-                                sort,
-                                true,
-                            )
-                        }))
-                }));
-                if n > 6 {
+                        )
+                        .flex_none(),
+                    )
+                    .child(prof_row);
+                if active_ai && !use_global_rules {
                     drawer = drawer.child(
                         s.row(6.)
-                            .child(s.image(I::MagnifyingGlassDuotone, 12.5, p.text_muted))
-                            .child(s.field(
-                                "筛选 AI 节点（名称 / 地区 / 协议）…",
-                                ai_query,
-                                Message::AiNodeSearchChanged,
+                            .flex_none()
+                            .child(
+                                s.text(
+                                    "提示：当前已关闭「全局分流规则」，需开启后 AI 分流才生效",
+                                    11.,
+                                    p.warning,
+                                    false,
+                                )
+                                .flex_1()
+                                .min_w(px(0.)),
+                            )
+                            .child(chip(
+                                s,
+                                "立即开启",
                                 None,
-                            ))
-                            .child(when(
-                                move || !ai_query.get().is_empty(),
-                                move || {
-                                    button()
-                                        .w(s.p(22.))
-                                        .accessibility_label("清除筛选")
-                                        .on_press(Ui::get().action(Message::ClearAiNodeSearch))
-                                        .child(s.image(I::XCircleFill, 13., p.text_muted))
-                                },
+                                Message::ToggleGlobalRules,
+                                true,
+                                true,
                             )),
                     );
                 }
-                let ai_nodes_order = ai_nodes.clone();
-                let ai_rows = computed(move || {
-                    let q = ai_query.with(|t| t.trim().to_lowercase());
-                    let mut order: Vec<usize> = (0..ai_nodes_order.len())
-                        .filter(|&i| {
-                            let node = &ai_nodes_order[i];
-                            if is_info_placeholder_node(&node.name) {
-                                return false;
-                            }
-                            q.is_empty()
-                                || node.name.to_lowercase().contains(&q)
-                                || node.region_code.to_lowercase().contains(&q)
-                                || node.protocol.to_lowercase().contains(&q)
-                        })
-                        .collect();
-                    if ai_sort.get() {
-                        let ds = ai_delays_sig.get();
-                        order.sort_by_cached_key(|&i| {
-                            let nd = ds.get(i).copied().unwrap_or_default();
-                            (nd.ms.is_none(), nd.err.is_some(), nd.ms)
-                        });
-                    }
-                    order
-                });
-                let ai_row_h = px(s.p(31.).0.round());
-                let nodes_for_cells = ai_nodes.clone();
-                let nodes_for_keys = ai_nodes.clone();
-                let list_h = s.p(((n.min(5) as f32) * 31.).max(31.));
-                let list = virtual_list(
-                    move || ai_rows.with(|ord| ord.len()),
-                    move |at| {
-                        let nodes_c = nodes_for_cells.clone();
-                        let real_idx = computed(move || ai_rows.with(|ord| ord.get(at.index()).copied()));
-                        let item = computed(move || real_idx.get().and_then(|i| nodes_c.get(i).cloned()));
-                        let delay_m = computed(move || {
-                            real_idx
-                                .get()
-                                .map(|i| ai_delays_sig.with(|ds| ds.get(i).copied().unwrap_or_default()))
-                                .unwrap_or_default()
-                        });
-                        let is_sel_m = computed(move || {
-                            ai_selected_name.with(|sel| {
-                                item.with(|n| n.as_ref().is_some_and(|n| sel.as_deref() == Some(n.name.as_str())))
-                            })
-                        });
-                        let ui_btn = Ui::get();
-                        view().h(ai_row_h).pb(s.p(3.)).child(
-                            button()
-                                .h(s.p(28.))
-                                .w_full()
-                                .px(s.p(7.))
-                                .rounded(s.p(5.))
-                                .border(s.p(1.))
-                                .border_color(move || if is_sel_m.get() { p.accent } else { p.border_subtle })
-                                .bg(move || if is_sel_m.get() { p.row_selected_bg } else { p.window_bg })
-                                .flex_row()
-                                .items_center()
-                                .gap(s.p(5.))
-                                .hover(move |v| v.bg(p.surface_hover))
-                                .accessibility_label(move || {
-                                    item.with(|n| n.as_ref().map(|n| SharedString::from(format!("AI 节点 {}", n.name))))
-                                })
-                                .on_press(move || {
-                                    if let Some(name) = item.with_untracked(|n| n.as_ref().map(|n| n.name.clone())) {
-                                        ui_btn.send(Message::SelectAiNode(name));
-                                    }
-                                })
+                if active_ai {
+                    let n = ai_nodes.len();
+                    drawer = drawer.child(
+                        view().flex_none().child(dynamic(move || {
+                            let progress_id = ai_progress_id.get();
+                            let busy = progress_id.is_some();
+                            let sort = ai_sort.get();
+                            let has_d = ai_has_delays.get();
+                            s.row(5.)
                                 .child(
-                                    view()
-                                        .w(s.p(24.))
-                                        .h(s.p(16.))
-                                        .rounded(s.p(3.))
-                                        .bg(move || if is_sel_m.get() { p.geo_active_bg } else { p.geo_bg })
+                                    s.dyn_text(
+                                        move || match ai_progress_sig.get() {
+                                            Some((_, done)) => format!("AI 出口节点 · 测速中 {done}/{n}"),
+                                            None => format!("AI 出口节点 ({n})"),
+                                        },
+                                        11.5,
+                                        p.text_secondary,
+                                        true,
+                                    )
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .number_of_lines(1),
+                                )
+                                .child(chip(
+                                    s,
+                                    if busy { "取消" } else { "测速" },
+                                    (!busy).then_some(I::LightningFill),
+                                    progress_id
+                                        .map_or(Message::StartAiDelayTest, Message::CancelAiDelayTest),
+                                    false,
+                                    n > 0,
+                                ))
+                                .child((has_d && !busy).then(|| {
+                                    chip(
+                                        s,
+                                        if sort { "按延迟" } else { "排序" },
+                                        Some(if sort {
+                                            I::SortAscendingFill
+                                        } else {
+                                            I::SortAscendingDuotone
+                                        }),
+                                        Message::ToggleAiSortByDelay,
+                                        sort,
+                                        true,
+                                    )
+                                }))
+                        })),
+                    );
+                    if n > 6 {
+                        drawer = drawer.child(
+                            s.row(6.)
+                                .flex_none()
+                                .child(s.image(I::MagnifyingGlassDuotone, 12.5, p.text_muted))
+                                .child(s.field(
+                                    "筛选 AI 节点（名称 / 地区 / 协议）…",
+                                    ai_query,
+                                    Message::AiNodeSearchChanged,
+                                    None,
+                                ))
+                                .child(when(
+                                    move || !ai_query.get().is_empty(),
+                                    move || {
+                                        button()
+                                            .w(s.p(22.))
+                                            .accessibility_label("清除筛选")
+                                            .on_press(Ui::get().action(Message::ClearAiNodeSearch))
+                                            .child(s.image(I::XCircleFill, 13., p.text_muted))
+                                    },
+                                )),
+                        );
+                    }
+                    let ai_nodes_order = ai_nodes.clone();
+                    let ai_rows = computed(move || {
+                        let q = ai_query.with(|t| t.trim().to_lowercase());
+                        let mut order: Vec<usize> = (0..ai_nodes_order.len())
+                            .filter(|&i| {
+                                let node = &ai_nodes_order[i];
+                                if is_info_placeholder_node(&node.name) {
+                                    return false;
+                                }
+                                q.is_empty()
+                                    || node.name.to_lowercase().contains(&q)
+                                    || node.region_code.to_lowercase().contains(&q)
+                                    || node.protocol.to_lowercase().contains(&q)
+                            })
+                            .collect();
+                        if ai_sort.get() {
+                            let ds = ai_delays_sig.get();
+                            order.sort_by_cached_key(|&i| {
+                                let nd = ds.get(i).copied().unwrap_or_default();
+                                (nd.ms.is_none(), nd.err.is_some(), nd.ms)
+                            });
+                        }
+                        order
+                    });
+                    let ai_row_h = px(s.p(31.).0.round());
+                    let nodes_for_cells = ai_nodes.clone();
+                    let nodes_for_keys = ai_nodes.clone();
+                    let nodes_for_sel = ai_nodes.clone();
+                    let ai_list_ref = element_ref();
+                    let ai_sel_idx = computed(move || {
+                        ai_selected_name.with(|sel| {
+                            ai_rows.with(|ord| {
+                                ord.iter().position(|&i| {
+                                    nodes_for_sel
+                                        .get(i)
+                                        .is_some_and(|n| sel.as_deref() == Some(n.name.as_str()))
+                                })
+                            })
+                        })
+                    });
+                    let list_h = s.p(((n.min(5) as f32) * 31.).max(31.));
+                    let ai_mounted = std::cell::Cell::new(false);
+                    let list_ref_for_layout = ai_list_ref;
+                    let list = virtual_list(
+                        move || ai_rows.with(|ord| ord.len()),
+                        move |at| {
+                            let nodes_c = nodes_for_cells.clone();
+                            let real_idx =
+                                computed(move || ai_rows.with(|ord| ord.get(at.index()).copied()));
+                            let item =
+                                computed(move || real_idx.get().and_then(|i| nodes_c.get(i).cloned()));
+                            let delay_m = computed(move || {
+                                real_idx
+                                    .get()
+                                    .map(|i| {
+                                        ai_delays_sig.with(|ds| ds.get(i).copied().unwrap_or_default())
+                                    })
+                                    .unwrap_or_default()
+                            });
+                            let is_sel_m = computed(move || {
+                                ai_selected_name.with(|sel| {
+                                    item.with(|n| {
+                                        n.as_ref()
+                                            .is_some_and(|n| sel.as_deref() == Some(n.name.as_str()))
+                                    })
+                                })
+                            });
+                            let ui_btn = Ui::get();
+                            view()
+                                .h(ai_row_h)
+                                .pb(s.p(3.))
+                                .pr(s.p(9.))
+                                .child(
+                                    button()
+                                        .h(s.p(28.))
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .px(s.p(7.))
+                                        .rounded(s.p(5.))
+                                        .border(s.p(1.))
+                                        .border_color(move || {
+                                            if is_sel_m.get() {
+                                                p.accent
+                                            } else {
+                                                p.border_subtle
+                                            }
+                                        })
+                                        .bg(move || {
+                                            if is_sel_m.get() {
+                                                p.row_selected_bg
+                                            } else {
+                                                p.window_bg
+                                            }
+                                        })
+                                        .flex_row()
                                         .items_center()
-                                        .justify_center()
+                                        .gap(s.p(5.))
+                                        .hover(move |v| v.bg(p.surface_hover))
+                                        .accessibility_label(move || {
+                                            item.with(|n| {
+                                                n.as_ref().map(|n| {
+                                                    SharedString::from(format!("AI 节点 {}", n.name))
+                                                })
+                                            })
+                                        })
+                                        .on_press(move || {
+                                            if let Some(name) =
+                                                item.with_untracked(|n| n.as_ref().map(|n| n.name.clone()))
+                                            {
+                                                ui_btn.send(Message::SelectAiNode(name));
+                                            }
+                                        })
+                                        .child(
+                                            view()
+                                                .w(s.p(24.))
+                                                .h(s.p(16.))
+                                                .rounded(s.p(3.))
+                                                .flex_none()
+                                                .bg(move || {
+                                                    if is_sel_m.get() {
+                                                        p.geo_active_bg
+                                                    } else {
+                                                        p.geo_bg
+                                                    }
+                                                })
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    s.dyn_text(
+                                                        move || {
+                                                            item.with(|n| {
+                                                                n.as_ref()
+                                                                    .map(|n| {
+                                                                        if n.region_code == "GLOBAL" {
+                                                                            SharedString::from("GL")
+                                                                        } else {
+                                                                            SharedString::from(
+                                                                                n.region_code.clone(),
+                                                                            )
+                                                                        }
+                                                                    })
+                                                                    .unwrap_or_default()
+                                                            })
+                                                        },
+                                                        10.,
+                                                        p.geo_text,
+                                                        true,
+                                                    )
+                                                    .text_color(move || {
+                                                        if is_sel_m.get() {
+                                                            p.geo_active_text
+                                                        } else {
+                                                            p.geo_text
+                                                        }
+                                                    }),
+                                                ),
+                                        )
                                         .child(
                                             s.dyn_text(
                                                 move || {
                                                     item.with(|n| {
-                                                        n.as_ref().map(|n| {
-                                                            if n.region_code == "GLOBAL" {
-                                                                SharedString::from("GL")
-                                                            } else {
-                                                                SharedString::from(n.region_code.clone())
-                                                            }
-                                                        }).unwrap_or_default()
+                                                        n.as_ref()
+                                                            .map(|n| SharedString::from(n.name.clone()))
+                                                            .unwrap_or_default()
+                                                    })
+                                                },
+                                                11.5,
+                                                p.text_secondary,
+                                                false,
+                                            )
+                                            .text_color(move || {
+                                                if is_sel_m.get() {
+                                                    p.text_primary
+                                                } else {
+                                                    p.text_secondary
+                                                }
+                                            })
+                                            .style_when(move || is_sel_m.get(), |st| {
+                                                st.font_weight(FontWeight::BOLD)
+                                            })
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .number_of_lines(1),
+                                        )
+                                        .child(
+                                            s.dyn_text(
+                                                move || {
+                                                    item.with(|n| {
+                                                        n.as_ref()
+                                                            .map(|n| SharedString::from(n.protocol.clone()))
+                                                            .unwrap_or_default()
                                                     })
                                                 },
                                                 10.,
-                                                p.geo_text,
-                                                true,
+                                                p.text_muted,
+                                                false,
                                             )
-                                            .text_color(move || if is_sel_m.get() { p.geo_active_text } else { p.geo_text }),
+                                            .flex_none(),
+                                        )
+                                        .child(
+                                            view()
+                                                .w(s.p(38.))
+                                                .flex_none()
+                                                .items_end()
+                                                .child(
+                                                    s.dyn_text(
+                                                        move || {
+                                                            let d = delay_m.get();
+                                                            SharedString::from(format_delay(d.ms, d.err))
+                                                        },
+                                                        11.,
+                                                        p.text_muted,
+                                                        false,
+                                                    )
+                                                    .text_color(move || {
+                                                        let d = delay_m.get();
+                                                        delay_result_color(d.ms, d.err, p)
+                                                    })
+                                                    .style_when(
+                                                        move || delay_m.get().ms.is_some(),
+                                                        |st| st.font_weight(FontWeight::BOLD),
+                                                    ),
+                                                ),
                                         ),
                                 )
-                                .child(
-                                    s.dyn_text(
-                                        move || {
-                                            item.with(|n| {
-                                                n.as_ref()
-                                                    .map(|n| SharedString::from(truncate_visual(&n.name, 24)))
-                                                    .unwrap_or_default()
-                                            })
-                                        },
-                                        11.5,
-                                        p.text_secondary,
-                                        false,
-                                    )
-                                    .text_color(move || if is_sel_m.get() { p.text_primary } else { p.text_secondary })
-                                    .style_when(move || is_sel_m.get(), |st| st.font_weight(FontWeight::BOLD))
-                                    .flex_1()
-                                    .number_of_lines(1),
-                                )
-                                .child(s.dyn_text(
-                                    move || item.with(|n| n.as_ref().map(|n| SharedString::from(n.protocol.clone())).unwrap_or_default()),
-                                    10.,
-                                    p.text_muted,
-                                    false,
-                                ))
-                                .child(view().w(s.p(38.)).items_end().child(
-                                    s.dyn_text(
-                                        move || {
-                                            let d = delay_m.get();
-                                            SharedString::from(format_delay(d.ms, d.err))
-                                        },
-                                        11.,
-                                        p.text_muted,
-                                        false,
-                                    )
-                                    .text_color(move || {
-                                        let d = delay_m.get();
-                                        delay_result_color(d.ms, d.err, p)
-                                    })
-                                    .style_when(move || delay_m.get().ms.is_some(), |st| st.font_weight(FontWeight::BOLD)),
-                                )),
-                        )
-                    },
-                )
-                .keys(move || {
-                    ai_rows.with(|ord| {
-                        ord.iter()
-                            .filter_map(|&i| nodes_for_keys.get(i))
-                            .map(|n| hash_key(&n.name))
-                            .collect::<Vec<_>>()
+                        },
+                    )
+                    .keys(move || {
+                        ai_rows.with(|ord| {
+                            ord.iter()
+                                .filter_map(|&i| nodes_for_keys.get(i))
+                                .map(|n| hash_key(&n.name))
+                                .collect::<Vec<_>>()
+                        })
                     })
-                })
-                .estimated_item_size(ai_row_h)
-                .empty(s.text("无匹配 AI 节点", 11.5, p.text_muted, false).p(s.p(8.)))
-                .h(list_h);
-                drawer = drawer.child(list);
-            }
-            wrap = wrap.child(drawer);
-        }
-        wrap
-    })
+                    .on_layout(move |b: &nsh_core::Bounds<Points>| {
+                        let vh = b.size.height.0;
+                        if vh > 0.
+                            && !ai_mounted.replace(true)
+                            && let Some(i) = ai_sel_idx.get_untracked()
+                            && (i + 1) as f32 * ai_row_h.0 > vh
+                        {
+                            request_animation_frame(move |_| {
+                                if ai_sel_idx.get_untracked() == Some(i) {
+                                    list_ref_for_layout.scroll_to_index(
+                                        i as u32,
+                                        nsh_core::geometry::Percentage(0.5),
+                                        px(0.),
+                                        false,
+                                    );
+                                }
+                            });
+                        }
+                    })
+                    .element_ref(&ai_list_ref)
+                    .estimated_item_size(ai_row_h)
+                    .empty(s.text("无匹配 AI 节点", 11.5, p.text_muted, false).p(s.p(8.)))
+                    .h(list_h)
+                    .flex_shrink(1.)
+                    .min_h(ai_row_h);
+                    drawer = drawer.child(list);
+                }
+                drawer
+            });
+            layer()
+                .pb(s.p(28.))
+                .child(
+                    layer()
+                        .bg(if p.is_dark {
+                            rgb(0).opacity(0.46)
+                        } else {
+                            rgb(0x0f172a).opacity(0.20)
+                        })
+                        .on_press(Ui::get().action(Message::ToggleAiPicker)),
+                )
+                .child(sheet)
+        },
+    )
     .into_element()
 }
 fn node_list(s: Style, count: Memo<usize>) -> View {
@@ -698,7 +880,7 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
         favorites.with(|favs| favs.iter().cloned().collect::<HashSet<String>>())
     });
     let fav_only = ui.observe(|a| a.favorites_only);
-    let selected = ui.observe(|a| a.active_node().map(|n| n.name.clone()));
+    let selected = ui.observe(|a| a.displayed_node().map(|n| n.name.clone()));
     let scroll_tick = ui.observe(|a| a.scroll_to_active_tick);
 
     // Extract top regions present in the current subscription for 1-click region chips.
@@ -783,20 +965,42 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
             })
         })
     });
-    let reveal = move |i: usize| {
-        #[cfg(not(target_os = "android"))]
-        if i + 1 == rows.with_untracked(|(_, order)| order.len()) {
-            list_ref.scroll_to_end(false);
-            return;
+    let scroll_y = std::rc::Rc::new(std::cell::Cell::new(0.0_f32));
+    let viewport_h = std::rc::Rc::new(std::cell::Cell::new(0.0_f32));
+    let reveal_if_needed = {
+        let scroll_y = scroll_y.clone();
+        let viewport_h = viewport_h.clone();
+        move |i: usize| {
+            let vh = viewport_h.get();
+            if vh <= 0.0 {
+                return;
+            }
+            let sy = scroll_y.get();
+            let row_top = i as f32 * row_height.0;
+            let row_bottom = (i + 1) as f32 * row_height.0;
+            if row_top >= sy - 0.5 && row_bottom <= sy + vh + 0.5 {
+                return;
+            }
+            if row_bottom <= vh {
+                scroll_y.set(0.0);
+                list_ref.scroll_to_offset(px(0.), false);
+                return;
+            }
+            #[cfg(not(target_os = "android"))]
+            if i + 1 == rows.with_untracked(|(_, order)| order.len()) {
+                list_ref.scroll_to_end(false);
+                return;
+            }
+            list_ref.scroll_to_index(i as u32, nsh_core::geometry::Percentage(0.5), px(0.), false);
         }
-        list_ref.scroll_to_index(i as u32, nsh_core::geometry::Percentage(0.5), px(0.), false);
     };
-    // Only auto-scroll on explicit selection/profile changes — NEVER jump to the bottom when
-    // the user toggles delay sort or while speedtest results stream in!
+    // Only auto-scroll on programmatic selection/profile changes — NEVER jump on direct pointer
+    // clicks (`SelectNodeFromRow`), delay-sort toggles, or streaming speedtest ticks!
+    let reveal_for_effect = reveal_if_needed.clone();
     effect(move || {
         let _tick = scroll_tick.get();
         if let Some(i) = idx.get_untracked() {
-            reveal(i);
+            reveal_for_effect(i);
         }
     });
     let list = virtual_list(
@@ -867,15 +1071,16 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
             let content = s
                 .row(7.)
                 .flex_1()
+                .min_w(px(0.))
                 .pl(s.p(11.))
                 .pr(s.p(4.))
-                .child(geo.mr(s.p(1.)))
+                .child(geo.mr(s.p(1.)).flex_none())
                 .child(
                     s.dyn_text(
                         move || {
                             row.with(|n| {
                                 n.as_ref()
-                                    .map(|n| SharedString::from(truncate_visual(&n.name, 32)))
+                                    .map(|n| SharedString::from(n.name.clone()))
                                     .unwrap_or_default()
                             })
                         },
@@ -894,7 +1099,8 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                     })
                     .style_when(move || active.get(), |st| st.font_weight(FontWeight::BOLD))
                     .number_of_lines(1)
-                    .flex_1(),
+                    .flex_1()
+                    .min_w(px(0.)),
                 )
                 .child(
                     view()
@@ -902,6 +1108,7 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                         .py(s.p(1.5))
                         .rounded(s.p(4.))
                         .bg(p.pill_bg)
+                        .flex_none()
                         .child(s.dyn_text(
                             move || {
                                 if is_info.get() {
@@ -953,20 +1160,28 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                     .into_element(),
                 )
                 .flex_1()
+                .min_w(px(0.))
                 .h_full()
                 .flex_row()
                 .items_center()
                 .hover(move |v| v.bg(p.surface_hover))
                 .on_press(move || {
                     if let Some(name) = row.with_untracked(|n| n.as_ref().map(|n| n.name.clone())) {
-                        ui_sel.send(Message::SelectNode(name));
+                        ui_sel.send(Message::SelectNodeFromRow(name));
                     }
                 })
                 .child(
                     view()
                         .h_full()
                         .w(s.p(3.))
-                        .bg(move || if active.get() { p.accent } else { p.window_bg }),
+                        .flex_none()
+                        .bg(move || {
+                            if active.get() {
+                                p.accent
+                            } else {
+                                p.window_bg.opacity(0.)
+                            }
+                        }),
                 )
                 .child(content);
             // Clickable latency slot: click to ping just this node without switching active traffic!
@@ -1061,23 +1276,41 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                 .collect::<Vec<_>>()
         })
     });
-    // Desktop mounts can run the selection effect before the list ref is attached.
-    #[cfg(not(target_os = "android"))]
+    // For deep selections (e.g. row 2499 of 2500), position near the target before the first frame
+    // so mounting never flashes row 0; for page-1 selections (i < 12), start at offset 0 so row 0
+    // is never half-sliced, and let `on_layout` reveal if the window happens to be extra short.
     let list = match idx.get_untracked() {
-        Some(i) if i > 0 && i + 1 == rows.with_untracked(|(_, order)| order.len()) => list.initial_scroll_at_end(),
-        Some(i) if i > 0 => list.initial_scroll_index(i),
+        Some(i) if i >= 6 && i + 1 == rows.with_untracked(|(_, order)| order.len()) => {
+            list.initial_scroll_at_end()
+        }
+        Some(i) if i >= 12 => list.initial_scroll_index(i.saturating_sub(3)),
         _ => list,
     };
-    #[cfg(not(target_os = "android"))]
     let list = {
-        // Scroll once with the measured viewport. The first render may still have
-        // the provisional height from mounting the asynchronous profile.
+        // Scroll once with the measured viewport only when the active node starts below page 1.
         let mounted = std::cell::Cell::new(false);
-        list.follow_end(px(1.)).on_layout(move |b: &nsh_core::Bounds<Points>| {
-            if b.size.height.0 > 0. && !mounted.replace(true) && let Some(i) = idx.get_untracked() {
-                request_animation_frame(move |_| {
-                    if idx.get_untracked() == Some(i) { reveal(i); }
-                });
+        let scroll_y_on_scroll = scroll_y.clone();
+        let viewport_h_on_scroll = viewport_h.clone();
+        let viewport_h_on_layout = viewport_h.clone();
+        list.on_scroll(move |e: &nsh_core::element::ScrollEvent| {
+            scroll_y_on_scroll.set(e.offset.y.0);
+            if e.size.height.0 > 0. {
+                viewport_h_on_scroll.set(e.size.height.0);
+            }
+        })
+        .on_layout(move |b: &nsh_core::Bounds<Points>| {
+            if b.size.height.0 > 0. {
+                viewport_h_on_layout.set(b.size.height.0);
+                if !mounted.replace(true)
+                    && let Some(i) = idx.get_untracked()
+                {
+                    let reveal_on_mount = reveal_if_needed.clone();
+                    request_animation_frame(move |_| {
+                        if idx.get_untracked() == Some(i) {
+                            reveal_on_mount(i);
+                        }
+                    });
+                }
             }
         })
     };

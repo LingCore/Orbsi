@@ -3,7 +3,9 @@ use crate::{
     controls::{Style, layer, spacer},
     desktop::Ui,
     drawing::Rect,
-    format::{format_bytes, format_delay, format_speed, format_speed_parts, truncate_visual},
+    format::{
+        format_bytes, format_delay, format_speed, format_speed_parts, is_visually_truncated,
+    },
     globe::*,
     icons::PhosphorIcon as I,
     panes,
@@ -271,15 +273,7 @@ pub fn main_screen() -> AnyElement {
                             c.close();
                             return;
                         }
-                        let cur = pane.get_untracked();
-                        if cur == ActivePane::Nodes {
-                            esc_ui.send(Message::ClearNodeSearch);
-                        } else if cur == ActivePane::Import {
-                            esc_ui.send(Message::CancelEditProfile);
-                            esc_ui.send(Message::CancelDeleteProfile);
-                        } else {
-                            esc_ui.send(Message::Navigate(ActivePane::Nodes));
-                        }
+                        esc_ui.send(Message::EscapePressed);
                     });
                     None
                 }
@@ -495,7 +489,14 @@ fn titlebar(s: Style, c: Chrome, pane: Memo<ActivePane>) -> View {
 fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) -> View {
     let ui = Ui::get();
     let p = s.pal;
-    let state = ui.observe(|a| (a.conn.clone(), a.active_node().cloned(), a.nodes.is_empty(), a.loading_initial));
+    let state = ui.observe(|a| {
+        (
+            a.conn.clone(),
+            a.displayed_node().cloned(),
+            a.nodes.is_empty(),
+            a.loading_initial,
+        )
+    });
     let live = ui.observe(|a| (a.is_connected(), a.is_connecting()));
     let shown = ui.observe(|a| a.visible && !a.mini);
     #[cfg(not(target_os = "android"))]
@@ -684,12 +685,12 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
                 )
             },
         ));
-    let active_delay = ui.observe_delays(|a| a.active_node_delay());
+    let active_delay = ui.observe_delays(|a| a.displayed_node_delay());
     let ai_label = ui.observe_delays(|a| {
-        a.active_ai_node()
-            .map(|n| (n.name.clone(), a.active_ai_node_delay()))
+        a.displayed_ai_node()
+            .map(|n| (n.name.clone(), a.displayed_ai_node_delay()))
     });
-    let mode_and_pane = ui.observe(|a| (a.settings.mode, a.pane));
+    let mode_and_pane = ui.observe(|a| (a.displayed_mode(), a.pane));
     let outlet_state = ui.observe(|a| (a.outlet_checking, a.outlet_result.clone(), a.is_connected()));
     let info = dynamic(move || {
         let (conn, node, empty, loading) = state.get();
@@ -712,8 +713,7 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
             .as_ref()
             .map(|n| n.name.as_str())
             .unwrap_or(if loading { "正在加载订阅…" } else { "尚未导入订阅配置" });
-        let truncated_name = truncate_visual(name, 26);
-        let is_trunc = truncated_name != name;
+        let is_trunc = is_visually_truncated(name, 26);
         let delay = nd.ms;
         let label = format_delay(delay, nd.err);
         let delay_ink = panes::delay_result_color(nd.ms, nd.err, p);
@@ -730,13 +730,16 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
             });
         let ai_ui = Ui::get();
         view()
+            .min_w(px(0.))
             .gap(s.p(3.))
             .child(
                 s.row(6.)
+                    .min_w(px(0.))
                     .child(view().w(s.p(7.)).h(s.p(7.)).rounded(s.p(3.5)).flex_none().bg(dot))
                     .child(
-                        s.text(truncated_name, 14.5, p.text_primary, true)
+                        s.text(name, 14.5, p.text_primary, true)
                             .flex_1()
+                            .min_w(px(0.))
                             .number_of_lines(1)
                             .when(is_trunc, |v| {
                                 v.tooltip(
@@ -759,6 +762,7 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
             )
             .child(
                 s.row(4.)
+                    .min_w(px(0.))
                     .child(s.text(label, 11.5, delay_ink, delay.is_some() || nd.err.is_some()))
                     .child(s.text("·", 11.5, p.text_muted, false))
                     .child(s.text(
@@ -771,23 +775,33 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
                     .child(status_text),
             )
             .child(ai_info.map(|(ai_name, ai_nd)| {
-                let ai_delay_str = if ai_nd.ms.is_some() || ai_nd.err.is_some() {
-                    format!(" · {}", format_delay(ai_nd.ms, ai_nd.err))
-                } else {
-                    String::new()
-                };
+                let ai_delay_str = (ai_nd.ms.is_some() || ai_nd.err.is_some())
+                    .then(|| format!("· {}", format_delay(ai_nd.ms, ai_nd.err)));
                 let ai_text_col = if ai_nd.err.is_some() {
                     p.danger
                 } else {
                     p.text_secondary
                 };
+                let ai_trunc = is_visually_truncated(&ai_name, 22);
+                let ai_tip = ai_name.clone();
                 button()
                     .accessibility_label("切换 AI 专线节点")
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
                     .flex_row()
                     .items_center()
                     .gap(s.p(5.))
                     .rounded(s.p(4.))
                     .hover(move |v| v.bg(p.surface_hover))
+                    .when(ai_trunc, move |v| {
+                        v.tooltip(
+                            s.text(ai_tip, 11.5, p.text_primary, false)
+                                .bg(p.surface_card)
+                                .px(s.p(6.))
+                                .py(s.p(2.)),
+                        )
+                    })
                     .on_press(move || {
                         ai_ui.send(Message::Navigate(ActivePane::Nodes));
                         ai_ui.send(Message::ToggleAiPicker);
@@ -798,18 +812,20 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
                             .py(s.p(1.))
                             .rounded(s.p(3.))
                             .bg(p.geo_active_bg)
+                            .flex_none()
                             .child(s.text("AI", 9.5, p.geo_active_text, true)),
                     )
                     .child(
-                        s.text(
-                            format!("{}{ai_delay_str}", truncate_visual(&ai_name, 22)),
-                            11.,
-                            ai_text_col,
-                            ai_nd.err.is_some(),
-                        )
-                        .flex_1()
-                        .number_of_lines(1),
+                        s.text(ai_name, 11., ai_text_col, ai_nd.err.is_some())
+                            .flex_1()
+                            .min_w(px(0.))
+                            .number_of_lines(1),
                     )
+                    .child(ai_delay_str.map(|d| {
+                        s.text(d, 11., ai_text_col, ai_nd.err.is_some())
+                            .flex_none()
+                            .number_of_lines(1)
+                    }))
             }))
     });
     let outlet_bar = dynamic(move || {
@@ -843,6 +859,9 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
             button()
                 .accessibility_label("核验出口 IP 与 AI 可达性")
                 .disabled(checking)
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
                 .flex_row()
                 .items_center()
                 .gap(s.p(4.))
@@ -860,7 +879,12 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
                     11.,
                     fg,
                 ))
-                .child(s.text(label, 10.5, fg, result.is_some()).flex_1().number_of_lines(1)),
+                .child(
+                    s.text(label, 10.5, fg, result.is_some())
+                        .flex_1()
+                        .min_w(px(0.))
+                        .number_of_lines(1),
+                ),
         )
     });
     let telemetry = {
@@ -899,56 +923,78 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
             .w(s.p(40.))
             .h(s.p(12.)),
         );
+        let metric_col = |row: View| {
+            if side {
+                row.flex_1().min_w(px(0.))
+            } else {
+                row.w(s.p(86.))
+            }
+        };
         view()
+            .min_w(px(0.))
             .gap(s.p(3.))
             .child(
                 s.row(6.)
-                    .child(spark)
-                    .child(
+                    .min_w(px(0.))
+                    .child(spark.flex_none())
+                    .child(metric_col(
                         s.row(3.)
-                            .w(s.p(86.))
                             .child(s.image(I::ArrowDownFill, 11., p.text_muted).text_color(down_col))
-                            .child(s.dyn_text(
-                                move || SharedString::from(format_speed(values.with(|v| v.1))),
-                                11.5,
-                                p.text_secondary,
-                                true,
-                            )),
-                    )
+                            .child(
+                                s.dyn_text(
+                                    move || SharedString::from(format_speed(values.with(|v| v.1))),
+                                    11.5,
+                                    p.text_secondary,
+                                    true,
+                                )
+                                .number_of_lines(1),
+                            ),
+                    ))
                     .child(
                         s.row(3.)
+                            .when(side, |v| v.flex_1().min_w(px(0.)))
                             .child(s.image(I::ArrowUpFill, 11., p.text_muted).text_color(up_col))
-                            .child(s.dyn_text(
-                                move || SharedString::from(format_speed(values.with(|v| v.2))),
-                                11.5,
-                                p.text_secondary,
-                                true,
-                            )),
+                            .child(
+                                s.dyn_text(
+                                    move || SharedString::from(format_speed(values.with(|v| v.2))),
+                                    11.5,
+                                    p.text_secondary,
+                                    true,
+                                )
+                                .number_of_lines(1),
+                            ),
                     ),
             )
             .child(
                 s.row(6.)
-                    .child(totals)
-                    .child(
+                    .min_w(px(0.))
+                    .child(totals.flex_none())
+                    .child(metric_col(
                         s.row(3.)
-                            .w(s.p(86.))
                             .child(s.image(I::ArrowDownFill, 11., p.text_muted).text_color(down_col))
-                            .child(s.dyn_text(
-                                move || SharedString::from(format_bytes(values.with(|v| v.3))),
-                                11.5,
-                                p.text_secondary,
-                                true,
-                            )),
-                    )
+                            .child(
+                                s.dyn_text(
+                                    move || SharedString::from(format_bytes(values.with(|v| v.3))),
+                                    11.5,
+                                    p.text_secondary,
+                                    true,
+                                )
+                                .number_of_lines(1),
+                            ),
+                    ))
                     .child(
                         s.row(3.)
+                            .when(side, |v| v.flex_1().min_w(px(0.)))
                             .child(s.image(I::ArrowUpFill, 11., p.text_muted).text_color(up_col))
-                            .child(s.dyn_text(
-                                move || SharedString::from(format_bytes(values.with(|v| v.4))),
-                                11.5,
-                                p.text_secondary,
-                                true,
-                            )),
+                            .child(
+                                s.dyn_text(
+                                    move || SharedString::from(format_bytes(values.with(|v| v.4))),
+                                    11.5,
+                                    p.text_secondary,
+                                    true,
+                                )
+                                .number_of_lines(1),
+                            ),
                     ),
             )
     };
@@ -1191,7 +1237,7 @@ fn disclaimer(s: Style, preview: bool) -> AnyElement {
         Message::Noop
     });
     let body = view()
-        .w(s.p(360.))
+        .w_full()
         .px(s.p(20.))
         .py(s.p(18.))
         .rounded(s.p(11.))
@@ -1247,6 +1293,7 @@ fn disclaimer(s: Style, preview: bool) -> AnyElement {
                 )),
         );
     layer()
+        .px(s.p(16.))
         .items_center()
         .justify_center()
         .child(
@@ -1260,6 +1307,8 @@ fn disclaimer(s: Style, preview: bool) -> AnyElement {
         )
         .child(
             view()
+                .w_full()
+                .max_w(s.p(360.))
                 .p(s.hairline())
                 .rounded(s.p(12.))
                 .bg(rgb(0x0f172a).opacity(0.15))
@@ -1319,6 +1368,7 @@ pub fn mini_screen() -> AnyElement {
             .flex_1()
             .overflow_hidden()
             .window_drag(true)
+            .when(cfg!(target_os = "macos"), |v| v.rounded(s.p(7.)))
             .border(s.hairline())
             .border_color(if p.is_dark {
                 rgb(0x363c48)
@@ -1378,14 +1428,18 @@ pub fn mini_screen() -> AnyElement {
                                     p.text_muted
                                 }
                             })
-                        }),
+                        })
+                        .number_of_lines(1),
                     )
-                    .child(s.dyn_text(
-                        move || SharedString::from(format_speed_parts(sample.with(|v| v.1)).1),
-                        11.,
-                        p.text_muted,
-                        false,
-                    ));
+                    .child(
+                        s.dyn_text(
+                            move || SharedString::from(format_speed_parts(sample.with(|v| v.1)).1),
+                            11.,
+                            p.text_muted,
+                            false,
+                        )
+                        .number_of_lines(1),
+                    );
                 let u = s
                     .row(2.)
                     .child(s.image(I::ArrowUpFill, 10., p.text_muted).text_color(move || {
@@ -1410,14 +1464,18 @@ pub fn mini_screen() -> AnyElement {
                                     p.text_muted
                                 }
                             })
-                        }),
+                        })
+                        .number_of_lines(1),
                     )
-                    .child(s.dyn_text(
-                        move || SharedString::from(format_speed_parts(sample.with(|v| v.2)).1),
-                        11.,
-                        p.text_muted,
-                        false,
-                    ));
+                    .child(
+                        s.dyn_text(
+                            move || SharedString::from(format_speed_parts(sample.with(|v| v.2)).1),
+                            11.,
+                            p.text_muted,
+                            false,
+                        )
+                        .number_of_lines(1),
+                    );
                 if meter {
                     s.row(0.)
                         .h_full()
@@ -1479,11 +1537,11 @@ pub fn mini_screen() -> AnyElement {
                         .pl(s.p(8.))
                         .pr(s.p(8.))
                         .h_full()
-                        .child(dot)
-                        .child(view().w(s.p(5.)))
-                        .child(d.w(s.p(64.)))
-                        .child(spacer())
-                        .child(u.w(s.p(64.)).justify_end())
+                        .child(dot.flex_none())
+                        .child(view().w(s.p(5.)).flex_none())
+                        .child(d.flex_1().min_w(px(0.)))
+                        .child(view().w(s.p(4.)).flex_none())
+                        .child(u.flex_1().min_w(px(0.)).justify_end())
                         .into_element()
                 }
             })
@@ -1612,9 +1670,18 @@ pub fn phone_screen() -> AnyElement {
             a.tutorial_step,
         )
     });
+    let open_overlay = ui.observe(|a| {
+        (
+            a.ai_picker_open,
+            a.editing_profile_id.is_some() || a.confirm_delete_profile_id.is_some(),
+            a.diag_selected_id.is_some() || a.user_rules_open,
+        )
+    });
     let back = ui.clone();
     on_back_press(move || {
         let (first, preview, step) = modal.get_untracked();
+        let cur = pane.get_untracked();
+        let (ai_open, import_open, diag_open) = open_overlay.get_untracked();
         if first {
             false
         } else if preview {
@@ -1627,13 +1694,16 @@ pub fn phone_screen() -> AnyElement {
                 Message::TutorialPrev
             });
             true
-        } else if matches!(
-            pane.get_untracked(),
-            ActivePane::Diagnostics | ActivePane::AppProxy
-        ) {
+        } else if (cur == ActivePane::Nodes && ai_open)
+            || (cur == ActivePane::Import && import_open)
+            || (cur == ActivePane::Diagnostics && diag_open)
+        {
+            back.send(Message::EscapePressed);
+            true
+        } else if matches!(cur, ActivePane::Diagnostics | ActivePane::AppProxy) {
             back.send(Message::Navigate(ActivePane::Settings));
             true
-        } else if pane.get_untracked() != ActivePane::Nodes {
+        } else if cur != ActivePane::Nodes {
             back.send(Message::Navigate(ActivePane::Nodes));
             true
         } else {
@@ -1991,7 +2061,7 @@ fn guide_button(
             label,
             12.5,
             if primary {
-                p.window_bg
+                rgb(0xffffff)
             } else {
                 p.text_secondary
             },

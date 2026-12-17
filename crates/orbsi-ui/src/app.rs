@@ -213,6 +213,7 @@ pub enum Message {
     ModeApplied { generation: u64, mode: ProxyMode, result: Result<(), String> },
     CycleMode,
     SelectNode(String),
+    SelectNodeFromRow(String),
     StepNode(i32),
     ModeSyncErr(String),
     NodeApplied(u64, String, Result<(), String>),
@@ -227,6 +228,7 @@ pub enum Message {
     ToggleSortByDelay,
     ToggleFavoriteNode(String),
     ToggleFavoritesOnly,
+    EscapePressed,
     DismissBanner,
     ImportFromClipboard,
     ClipboardReadDone(String),
@@ -944,6 +946,10 @@ impl OrbsiApp {
         matches!(self.conn, ConnState::Connecting)
     }
 
+    pub fn displayed_mode(&self) -> ProxyMode {
+        self.queued_mode.or(self.mode_request).unwrap_or(self.settings.mode)
+    }
+
     pub fn active_node(&self) -> Option<&NodeItem> {
         self.active_node_index().and_then(|i| self.nodes.get(i))
     }
@@ -959,8 +965,25 @@ impl OrbsiApp {
             .or_else(|| (!self.nodes.is_empty()).then_some(0))
     }
 
+    pub fn displayed_node(&self) -> Option<&NodeItem> {
+        self.displayed_node_index().and_then(|i| self.nodes.get(i))
+    }
+
+    pub fn displayed_node_index(&self) -> Option<usize> {
+        self.node_switch
+            .desired()
+            .and_then(|name| self.nodes.iter().position(|n| n.name == name))
+            .or_else(|| self.active_node_index())
+    }
+
     pub fn active_node_delay(&self) -> NodeDelay {
         self.active_node_index()
+            .and_then(|i| self.node_delays.get(i).copied())
+            .unwrap_or_default()
+    }
+
+    pub fn displayed_node_delay(&self) -> NodeDelay {
+        self.displayed_node_index()
             .and_then(|i| self.node_delays.get(i).copied())
             .unwrap_or_default()
     }
@@ -1039,6 +1062,7 @@ impl OrbsiApp {
             .map(String::as_str)
             .collect();
         let reg = self.region_filter.as_deref();
+        let active_name = self.displayed_node().map(|n| n.name.as_str());
         let mut order: Vec<usize> = (0..self.nodes.len())
             .filter(|&i| {
                 let n = &self.nodes[i];
@@ -1055,7 +1079,7 @@ impl OrbsiApp {
                         .node_delays
                         .get(i)
                         .is_some_and(|d| d.err.is_some())
-                    && self.settings.selected_node.as_deref() != Some(n.name.as_str())
+                    && active_name != Some(n.name.as_str())
                 {
                     return false;
                 }
@@ -1067,14 +1091,16 @@ impl OrbsiApp {
             .collect();
         if self.sort_by_delay {
             order.sort_by_cached_key(|&i| {
-                let pinned = fav_set.contains(self.nodes[i].name.as_str());
+                let info = is_info_placeholder_node(&self.nodes[i].name);
+                let pinned = !info && fav_set.contains(self.nodes[i].name.as_str());
                 let nd = self.node_delays.get(i).copied().unwrap_or_default();
-                (!pinned, nd.ms.is_none(), nd.err.is_some(), nd.ms)
+                (info, !pinned, nd.ms.is_none(), nd.err.is_some(), nd.ms)
             });
         } else if !fav_set.is_empty() {
-            let (mut pinned, rest): (Vec<_>, Vec<_>) = order
-                .into_iter()
-                .partition(|&i| fav_set.contains(self.nodes[i].name.as_str()));
+            let (mut pinned, rest): (Vec<_>, Vec<_>) = order.into_iter().partition(|&i| {
+                !is_info_placeholder_node(&self.nodes[i].name)
+                    && fav_set.contains(self.nodes[i].name.as_str())
+            });
             pinned.extend(rest);
             order = pinned;
         }
@@ -1276,8 +1302,27 @@ impl OrbsiApp {
             .or_else(|| (!self.ai_nodes.is_empty()).then_some(0))
     }
 
+    pub fn displayed_ai_node(&self) -> Option<&NodeItem> {
+        self.displayed_ai_node_index()
+            .and_then(|i| self.ai_nodes.get(i))
+    }
+
+    pub fn displayed_ai_node_index(&self) -> Option<usize> {
+        self.settings.ai_profile_id.as_ref()?;
+        self.ai_node_switch
+            .desired()
+            .and_then(|name| self.ai_nodes.iter().position(|n| n.name == name))
+            .or_else(|| self.active_ai_node_index())
+    }
+
     pub fn active_ai_node_delay(&self) -> NodeDelay {
         self.active_ai_node_index()
+            .and_then(|i| self.ai_delays.get(i).copied())
+            .unwrap_or_default()
+    }
+
+    pub fn displayed_ai_node_delay(&self) -> NodeDelay {
+        self.displayed_ai_node_index()
             .and_then(|i| self.ai_delays.get(i).copied())
             .unwrap_or_default()
     }
@@ -2012,35 +2057,8 @@ impl OrbsiApp {
                 let next_name = self.nodes[visible[next_pos]].name.clone();
                 self.update(Message::SelectNode(next_name))
             }
-            Message::SelectNode(name) => {
-                if !self.nodes.iter().any(|n| n.name == name) { return; }
-                if is_info_placeholder_node(&name)
-                    && self.nodes.iter().any(|n| !is_info_placeholder_node(&n.name))
-                {
-                    return;
-                }
-                self.scroll_to_active_tick = self.scroll_to_active_tick.wrapping_add(1);
-                let previous = self.active_node().map(|n| n.name.clone()).unwrap_or_default();
-                if !self.is_connected() && !self.is_connecting() {
-                    if previous != name {
-                        self.settings.selected_node = Some(name);
-                        self.save_settings_quiet();
-                    }
-                    return;
-                }
-                let connecting = self.is_connecting() || self.applying_providers;
-                if !self.node_switch.request(&name, &previous, connecting) { return; }
-                self.probe_id = self.probe_id.wrapping_add(1);
-                self.cancel_failover();
-                self.invalidate_outlet_check();
-                let engine = self.engine.clone();
-                let operation = engine.current_operation();
-                let gen_id = self.connect_gen;
-                self.perform(async move {
-                    let result = engine.select_node(operation, &previous, &name).await;
-                    (name, result)
-                }, move |(name, result)| Message::NodeApplied(gen_id, name, result));
-            }
+            Message::SelectNode(name) => self.select_node_inner(name, true),
+            Message::SelectNodeFromRow(name) => self.select_node_inner(name, false),
             Message::NodeApplied(gen_id, name, result) => {
                 if gen_id != self.connect_gen || !self.is_connected() ||
                     self.node_switch.writing.as_ref() != Some(&name) { return; }
@@ -2051,9 +2069,10 @@ impl OrbsiApp {
                     self.settings.selected_node = Some(name);
                     self.save_settings_quiet();
                 }
-                if let Some(next) = self.node_switch.queued.take() &&
-                    self.settings.selected_node.as_ref() != Some(&next) {
-                    return self.update(Message::SelectNode(next));
+                if let Some(next) = self.node_switch.queued.take()
+                    && self.settings.selected_node.as_ref() != Some(&next)
+                {
+                    return self.select_node_inner(next, false);
                 }
                 if let Err(err) = result {
                     self.set_banner_err(err);
@@ -2195,6 +2214,42 @@ impl OrbsiApp {
             Message::ToggleFavoritesOnly => {
                 self.favorites_only = !self.favorites_only;
             }
+            Message::EscapePressed => match self.pane {
+                ActivePane::Nodes => {
+                    if self.ai_picker_open {
+                        if !self.ai_node_query.is_empty() {
+                            self.ai_node_query.clear();
+                        } else {
+                            self.ai_picker_open = false;
+                        }
+                    } else if !self.node_query.is_empty() {
+                        self.node_query.clear();
+                    } else if self.region_filter.is_some() {
+                        self.region_filter = None;
+                    }
+                }
+                ActivePane::Import => {
+                    if self.editing_profile_id.is_some() || self.confirm_delete_profile_id.is_some()
+                    {
+                        self.editing_profile_id = None;
+                        self.confirm_delete_profile_id = None;
+                    } else {
+                        self.update(Message::Navigate(ActivePane::Nodes));
+                    }
+                }
+                ActivePane::Diagnostics => {
+                    if self.diag_selected_id.is_some() {
+                        self.diag_selected_id = None;
+                    } else if self.user_rules_open {
+                        self.user_rules_open = false;
+                    } else if !self.diag_query.is_empty() {
+                        self.diag_query.clear();
+                    } else {
+                        self.update(Message::Navigate(ActivePane::Nodes));
+                    }
+                }
+                _ => self.update(Message::Navigate(ActivePane::Nodes)),
+            },
             Message::DismissBanner => {
                 self.banner_msg = None;
             }
@@ -3812,6 +3867,52 @@ impl OrbsiApp {
             Message::Noop => {}
         }
     }
+    fn select_node_inner(&mut self, name: String, reveal_in_list: bool) {
+        if !self.nodes.iter().any(|n| n.name == name) {
+            return;
+        }
+        if is_info_placeholder_node(&name)
+            && self.nodes.iter().any(|n| !is_info_placeholder_node(&n.name))
+        {
+            return;
+        }
+        let previous = self
+            .active_node()
+            .map(|n| n.name.clone())
+            .unwrap_or_default();
+        if !self.is_connected() && !self.is_connecting() {
+            if previous != name {
+                self.settings.selected_node = Some(name);
+                self.save_settings_quiet();
+            }
+            if reveal_in_list {
+                self.scroll_to_active_tick = self.scroll_to_active_tick.wrapping_add(1);
+            }
+            return;
+        }
+        let connecting = self.is_connecting() || self.applying_providers;
+        let send_now = self.node_switch.request(&name, &previous, connecting);
+        if reveal_in_list {
+            self.scroll_to_active_tick = self.scroll_to_active_tick.wrapping_add(1);
+        }
+        if !send_now {
+            return;
+        }
+        self.probe_id = self.probe_id.wrapping_add(1);
+        self.cancel_failover();
+        self.invalidate_outlet_check();
+        let engine = self.engine.clone();
+        let operation = engine.current_operation();
+        let gen_id = self.connect_gen;
+        self.perform(
+            async move {
+                let result = engine.select_node(operation, &previous, &name).await;
+                (name, result)
+            },
+            move |(name, result)| Message::NodeApplied(gen_id, name, result),
+        );
+    }
+
     fn new_connection_generation(&mut self) {
         #[cfg(not(target_os = "android"))]
         self.network.reset();
@@ -4412,5 +4513,331 @@ mod batch_tests {
             picked,
             vec!["SG-Fast", "US-Slow", "JP-Fav", "HK-Peer", "DE-Other"]
         );
+    }
+
+    fn make_test_app() -> (std::path::PathBuf, super::OrbsiApp) {
+        use super::*;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "orbsi-ui-unit-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_root(dir.clone()).expect("temp AppPaths");
+        let engine = ProxyEngine::new(paths.clone());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let settings = AppSettings {
+            disclaimer_accepted: true,
+            onboarding_done: true,
+            auto_check_updates: false,
+            ..Default::default()
+        };
+        let plan = crate::window_plan::plan_for_monitor(
+            crate::window_plan::MonitorMetrics {
+                phys_w: 1920,
+                phys_h: 1080,
+                work_left: 0,
+                work_top: 0,
+                work_w: 1920,
+                work_h: 1040,
+                dpi: 96,
+            },
+            100,
+            None,
+        );
+        let app = OrbsiApp {
+            #[cfg(not(target_os = "android"))]
+            network: network::Monitor::new(paths.root.clone()),
+            tx,
+            view_menu_request: 0,
+            mini: false,
+            #[cfg(windows)]
+            mini_origin: None,
+            #[cfg(windows)]
+            last_main_phys_size: None,
+            visible: true,
+            display_plan: plan,
+            quitting: false,
+            traffic_pending: false,
+            conn: ConnState::Disconnected,
+            connect_gen: 0,
+            mode_request: None,
+            queued_mode: None,
+            node_switch: NodeSwitch::default(),
+            probe_id: 0,
+            loading_initial: false,
+            batch_probe: BatchProbe::default(),
+            profile_epoch: Default::default(),
+            activation_queue: Default::default(),
+            pending_profile: None,
+            import_epoch: 0,
+            importing_busy: false,
+            helper_busy: false,
+            banner_msg: None,
+            url_draft: String::new(),
+            import_ua_open: false,
+            import_ua_draft: String::new(),
+            default_ua_draft: String::new(),
+            editing_profile_id: None,
+            edit_profile_name: String::new(),
+            edit_profile_url: String::new(),
+            edit_profile_auto_hours: None,
+            edit_profile_ua: String::new(),
+            confirm_delete_profile_id: None,
+            ai_picker_open: false,
+            ai_nodes: Arc::default(),
+            ai_delays: Arc::default(),
+            ai_node_query: String::new(),
+            ai_sort_by_delay: false,
+            ai_raw_yaml: None,
+            ai_load_gen: 0,
+            ai_node_switch: NodeSwitch::default(),
+            ai_batch_probe: BatchProbe::default(),
+            mini_style_save_gen: 0,
+            node_query: String::new(),
+            region_filter: None,
+            hide_dead_nodes: false,
+            sort_by_delay: false,
+            favorites_only: false,
+            scroll_to_active_tick: 0,
+            batch_total: 0,
+            auto_pick_after_batch: false,
+            failover_in_flight: false,
+            failover_gen: 0,
+            reload_gen: 0,
+            outlet_checking: false,
+            outlet_result: None,
+            outlet_check_gen: 0,
+            file_drag_hover: false,
+            diag_connections: Arc::default(),
+            diag_loading: false,
+            diag_error: None,
+            diag_filter: DiagFilter::All,
+            diag_query: String::new(),
+            diag_paused: false,
+            diag_selected_id: None,
+            user_rules_open: false,
+            user_rule_draft: String::new(),
+            user_rule_kind: UserRuleKind::DomainSuffix,
+            user_rule_action: UserRuleAction::Direct,
+            diag_gen: 0,
+            diag_tick: 0,
+            #[cfg(target_os = "android")]
+            installed_apps: Arc::default(),
+            #[cfg(target_os = "android")]
+            installed_apps_loading: false,
+            #[cfg(target_os = "android")]
+            app_proxy_query: String::new(),
+            #[cfg(target_os = "android")]
+            app_proxy_show_system: false,
+            #[cfg(target_os = "android")]
+            app_proxy_dirty: false,
+            speed_down_bps: 0,
+            speed_up_bps: 0,
+            total_down_bytes: 0,
+            total_up_bytes: 0,
+            speed_history: std::collections::VecDeque::from(vec![0; 24]),
+            nic_last_sample: None,
+            mini_down_bps: 0,
+            mini_history: std::collections::VecDeque::from(vec![0; 24]),
+            mini_up_bps: 0,
+            disclaimer_preview_open: false,
+            install_kind: orbsi_core::updater::InstallKind::Portable,
+            update_state: orbsi_core::updater::UpdateState::default(),
+            update_checking: false,
+            update_available: None,
+            update_error: None,
+            update_status_msg: None,
+            update_stage: UpdateStage::Idle,
+            update_cancel: None,
+            update_download_gen: 0,
+            update_progress_shared: Arc::new((AtomicU64::new(0), AtomicU64::new(0))),
+            tutorial_step: None,
+            traffic_miss_count: 0,
+            last_poll_mono: None,
+            last_poll_wall: None,
+            wake_recovering: false,
+            paths,
+            engine,
+            settings,
+            profiles: Vec::new(),
+            nodes: Arc::default(),
+            node_delays: Arc::default(),
+            active_raw_yaml: None,
+            providers_due: None,
+            refresh_in_flight: false,
+            subscription_retry: Default::default(),
+            applying_providers: false,
+            core_version_label: None,
+            helper_state: orbsi_core::win_net::HelperServiceState::NotInstalled,
+            system_proxy_warning: None,
+            pane: ActivePane::Nodes,
+            pane_history: Vec::new(),
+        };
+        (dir, app)
+    }
+
+    #[test]
+    fn row_click_does_not_yank_scroll_while_programmatic_select_and_step_do() {
+        use super::{Message, NodeItem};
+        use std::sync::Arc;
+        let (dir, mut app) = make_test_app();
+        let mk = |name: &str, reg: &str| NodeItem {
+            name: name.into(),
+            protocol: "VLESS".into(),
+            region_code: reg.into(),
+            delay_ms: None,
+            delay_error: None,
+        };
+        app.set_nodes(Arc::new(vec![
+            mk("HK-01", "HK"),
+            mk("SG-02", "SG"),
+            mk("JP-03", "JP"),
+        ]));
+        app.settings.selected_node = Some("HK-01".into());
+        assert_eq!(app.scroll_to_active_tick, 0);
+
+        app.update(Message::SelectNodeFromRow("SG-02".into()));
+        assert_eq!(app.displayed_node().map(|n| n.name.as_str()), Some("SG-02"));
+        assert_eq!(app.scroll_to_active_tick, 0);
+
+        app.update(Message::StepNode(1));
+        assert_eq!(app.displayed_node().map(|n| n.name.as_str()), Some("JP-03"));
+        assert_eq!(app.scroll_to_active_tick, 1);
+
+        app.update(Message::SelectNode("HK-01".into()));
+        assert_eq!(app.displayed_node().map(|n| n.name.as_str()), Some("HK-01"));
+        assert_eq!(app.scroll_to_active_tick, 2);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn displayed_getters_reflect_inflight_switches_and_roll_back_on_rpc_error() {
+        use super::{ConnState, Message, NodeItem};
+        use orbsi_core::config::ProxyMode;
+        use std::sync::Arc;
+        let (dir, mut app) = make_test_app();
+        let mk = |name: &str| NodeItem {
+            name: name.into(),
+            protocol: "Trojan".into(),
+            region_code: "US".into(),
+            delay_ms: None,
+            delay_error: None,
+        };
+        app.set_nodes(Arc::new(vec![mk("US-A"), mk("US-B")]));
+        app.set_ai_nodes(Arc::new(vec![mk("AI-1"), mk("AI-2")]));
+        app.settings.selected_node = Some("US-A".into());
+        app.settings.ai_profile_id = Some("prof-1".into());
+        app.settings.ai_selected_node = Some("AI-1".into());
+        app.conn = ConnState::Connected {
+            core_version: "v1.19.34".into(),
+        };
+        app.connect_gen = 7;
+
+        assert!(app.node_switch.request("US-B", "US-A", false));
+        assert!(app.ai_node_switch.request("AI-2", "AI-1", false));
+        app.mode_request = Some(ProxyMode::Global);
+
+        assert_eq!(app.active_node().map(|n| n.name.as_str()), Some("US-A"));
+        assert_eq!(app.displayed_node().map(|n| n.name.as_str()), Some("US-B"));
+        assert_eq!(app.active_ai_node().map(|n| n.name.as_str()), Some("AI-1"));
+        assert_eq!(app.displayed_ai_node().map(|n| n.name.as_str()), Some("AI-2"));
+        assert_eq!(app.settings.mode, ProxyMode::Rule);
+        assert_eq!(app.displayed_mode(), ProxyMode::Global);
+
+        // Simulate RPC failure: displayed getters cleanly roll back to confirmed state.
+        app.update(Message::NodeApplied(7, "US-B".into(), Err("timeout".into())));
+        app.update(Message::AiNodeApplied(7, "AI-2".into(), Err("timeout".into())));
+        assert_eq!(app.displayed_node().map(|n| n.name.as_str()), Some("US-A"));
+        assert_eq!(app.displayed_ai_node().map(|n| n.name.as_str()), Some("AI-1"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn visible_node_indices_keep_info_placeholders_unpinned_and_sorted_last() {
+        use super::{NodeDelay, NodeItem};
+        use std::sync::Arc;
+        let (dir, mut app) = make_test_app();
+        let mk = |name: &str, reg: &str| NodeItem {
+            name: name.into(),
+            protocol: "VLESS".into(),
+            region_code: reg.into(),
+            delay_ms: None,
+            delay_error: None,
+        };
+        app.set_nodes(Arc::new(vec![
+            mk("剩余流量：171 GB", "GLOBAL"),
+            mk("HK-Slow", "HK"),
+            mk("JP-Fav", "JP"),
+            mk("SG-Fast", "SG"),
+        ]));
+        app.node_delays = Arc::new(vec![
+            NodeDelay { ms: Some(1), err: None },
+            NodeDelay { ms: Some(120), err: None },
+            NodeDelay { ms: Some(90), err: None },
+            NodeDelay { ms: Some(30), err: None },
+        ]);
+        app.settings.favorite_nodes = vec!["剩余流量：171 GB".into(), "JP-Fav".into()];
+
+        // Unsorted with favorites: real favorites first, placeholder never pinned ahead of non-favorites' relative order.
+        assert_eq!(app.visible_node_indices(), vec![2, 0, 1, 3]);
+
+        // Delay sort: real favorites first, then fastest real nodes, info placeholder strictly last.
+        app.sort_by_delay = true;
+        assert_eq!(app.visible_node_indices(), vec![2, 3, 1, 0]);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn escape_pressed_dismisses_layers_in_priority_order() {
+        use super::{ActivePane, Message};
+        let (dir, mut app) = make_test_app();
+        app.pane = ActivePane::Nodes;
+        app.ai_picker_open = true;
+        app.ai_node_query = "claude".into();
+        app.node_query = "hk".into();
+        app.region_filter = Some("HK".into());
+
+        app.update(Message::EscapePressed);
+        assert!(app.ai_picker_open);
+        assert!(app.ai_node_query.is_empty());
+
+        app.update(Message::EscapePressed);
+        assert!(!app.ai_picker_open);
+        assert_eq!(app.node_query, "hk");
+
+        app.update(Message::EscapePressed);
+        assert!(app.node_query.is_empty());
+        assert_eq!(app.region_filter.as_deref(), Some("HK"));
+
+        app.update(Message::EscapePressed);
+        assert!(app.region_filter.is_none());
+
+        app.pane = ActivePane::Diagnostics;
+        app.diag_selected_id = Some("c1".into());
+        app.user_rules_open = true;
+        app.diag_query = "anthropic".into();
+
+        app.update(Message::EscapePressed);
+        assert!(app.diag_selected_id.is_none());
+        assert!(app.user_rules_open);
+
+        app.update(Message::EscapePressed);
+        assert!(!app.user_rules_open);
+        assert_eq!(app.diag_query, "anthropic");
+
+        app.update(Message::EscapePressed);
+        assert!(app.diag_query.is_empty());
+        assert_eq!(app.pane, ActivePane::Diagnostics);
+
+        app.update(Message::EscapePressed);
+        assert_eq!(app.pane, ActivePane::Nodes);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

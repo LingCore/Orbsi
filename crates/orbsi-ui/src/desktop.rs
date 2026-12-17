@@ -164,6 +164,7 @@ pub fn Orbsi() -> impl IntoElement {
                     | Message::ModeApplied { .. }
                     | Message::CycleMode
                     | Message::SelectNode(_)
+                    | Message::SelectNodeFromRow(_)
                     | Message::NodeApplied(..)
                     | Message::StepNode(_)
                     | Message::SelectFastestNode
@@ -356,6 +357,21 @@ fn desktop_windows(ui: Ui) -> AnyElement {
     let mut mini_attrs = compact_frame.clone();
     mini_attrs.level = Some(WindowLevel::Floating);
     mini_attrs.taskbar = Some(false);
+    #[cfg(target_os = "macos")]
+    {
+        mini_attrs.transparent = Some(true);
+        mini_attrs.shadow = Some(true);
+    }
+    #[cfg(target_os = "macos")]
+    type MacMainPlacement = (nsh_core::Bounds<Points>, Option<nsh_core::desktop::DisplayId>);
+    #[cfg(target_os = "macos")]
+    let mac_main_info: Rc<std::cell::Cell<Option<MacMainPlacement>>> =
+        Rc::new(std::cell::Cell::new(None));
+    #[cfg(target_os = "macos")]
+    let mac_mini_saved: Rc<std::cell::Cell<Option<(f32, f32)>>> =
+        Rc::new(std::cell::Cell::new(None));
+    #[cfg(target_os = "macos")]
+    let mac_main_writer = mac_main_info.clone();
     let minimum = computed(move || {
         let s = scale.get();
         nsh_core::Size::new(
@@ -420,6 +436,20 @@ fn desktop_windows(ui: Ui) -> AnyElement {
                 }
             });
             watch_display(&win);
+            #[cfg(target_os = "macos")]
+            {
+                let track_win = win.clone();
+                let slot = mac_main_writer.clone();
+                effect(move || {
+                    if let Some(st) = track_win.state()
+                        && st.visible
+                        && !st.minimized
+                        && st.bounds.size.width.0 > 0.
+                    {
+                        slot.set(Some((st.bounds, st.display)));
+                    }
+                });
+            }
             #[cfg(target_os = "macos")]
             install_mac_window_commands(&win, &Ui::get());
             {
@@ -524,6 +554,51 @@ fn desktop_windows(ui: Ui) -> AnyElement {
                     {
                         placed.set(true);
                         crate::window_win::move_window_to(hwnd, x, y);
+                    }
+                });
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let placed = std::cell::Cell::new(false);
+                let window = win.clone();
+                let main_info = mac_main_info.clone();
+                let saved_pos = mac_mini_saved.clone();
+                effect(move || {
+                    let Some(st) = window.state() else { return };
+                    let (dw, dh) = mini_size.get();
+                    let sc = scale.get();
+                    let w_pt = (dw * sc).round();
+                    let h_pt = (dh * sc).round();
+                    if !placed.get() {
+                        placed.set(true);
+                        let disp_id = st.display.or_else(|| main_info.get().and_then(|(_, d)| d));
+                        let work = disp_id.and_then(desktop::display).map(|d| d.visible_bounds);
+                        let (mut tx, mut ty) = if let Some(prev) = saved_pos.get() {
+                            prev
+                        } else if let Some((mb, _)) = main_info.get() {
+                            (
+                                mb.origin.x.0 + mb.size.width.0 - w_pt - (10. * sc),
+                                mb.origin.y.0 + (6. * sc),
+                            )
+                        } else {
+                            (st.bounds.origin.x.0, st.bounds.origin.y.0)
+                        };
+                        if let Some(area) = work {
+                            let max_x = area.origin.x.0 + (area.size.width.0 - w_pt).max(0.);
+                            let max_y = area.origin.y.0 + (area.size.height.0 - h_pt).max(0.);
+                            tx = tx.clamp(area.origin.x.0, max_x);
+                            ty = ty.clamp(area.origin.y.0, max_y);
+                        }
+                        saved_pos.set(Some((tx.round(), ty.round())));
+                        window.set_bounds(WindowFrame {
+                            x: Some(px(tx.round())),
+                            y: Some(px(ty.round())),
+                            width: Some(px(w_pt)),
+                            height: Some(px(h_pt)),
+                            ..Default::default()
+                        });
+                    } else if st.visible && st.bounds.size.width.0 > 0. {
+                        saved_pos.set(Some((st.bounds.origin.x.0, st.bounds.origin.y.0)));
                     }
                 });
             }
@@ -679,9 +754,9 @@ fn set_size(win: &desktop::WindowRef, w: f32, h: f32, s: f32) {
 
 fn install_tray(ui: &Ui) {
     let state = ui.observe_tray(|a| {
-        let active_name = a.active_node().map(|n| n.name.clone());
-        let active_ms = a.active_node_delay().ms;
-        let ai_active = a.active_ai_node().map(|n| n.name.clone());
+        let active_name = a.displayed_node().map(|n| n.name.clone());
+        let active_ms = a.displayed_node_delay().ms;
+        let ai_active = a.displayed_ai_node().map(|n| n.name.clone());
         let fav_set: std::collections::HashSet<&str> = a
             .settings
             .favorite_nodes
@@ -728,7 +803,7 @@ fn install_tray(ui: &Ui) {
             a.is_connected(),
             a.is_connecting(),
             a.settings.disclaimer_accepted,
-            a.settings.mode,
+            a.displayed_mode(),
             active_name,
             active_ms,
             ai_active,

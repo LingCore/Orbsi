@@ -1,7 +1,7 @@
 use super::{banner, chip, header, heading};
 use crate::{
     app::Message,
-    controls::{Style, spacer},
+    controls::{Style, scroll_body, spacer},
     desktop::Ui,
     format::{subscription_expiry, subscription_quota, truncate_visual},
     icons::PhosphorIcon as I,
@@ -234,7 +234,7 @@ pub fn subscriptions(s: Style) -> AnyElement {
                 ),
                 ProfileSource::LocalFile { .. } => ("本地", None, None, None),
             };
-            let name = truncate_visual(&prof.name, 28);
+            let name = prof.name.clone();
             let role_badge = match (selected, is_ai) {
                 (true, true) => Some(("日常 + AI", p.accent, p.accent_soft)),
                 (true, false) => Some(("日常主用", p.accent, p.accent_soft)),
@@ -250,6 +250,7 @@ pub fn subscriptions(s: Style) -> AnyElement {
             let prof_id_for_ai = prof.id.clone();
             let activate = button()
                 .w_full()
+                .min_w(px(0.))
                 .py(s.p(2.))
                 .px(s.p(2.))
                 .items_start()
@@ -259,9 +260,11 @@ pub fn subscriptions(s: Style) -> AnyElement {
                 .child(
                     s.row(6.)
                         .w_full()
+                        .min_w(px(0.))
                         .child(
                             s.text(name, 13., p.text_primary, true)
                                 .flex_1()
+                                .min_w(px(0.))
                                 .number_of_lines(1),
                         )
                         .child(role_badge.map(|(label, fg, bg)| {
@@ -353,70 +356,90 @@ pub fn subscriptions(s: Style) -> AnyElement {
                 .child(activate)
                 .child(action_bar);
             if is_editing {
+                let field_group = |label: &'static str, field: AnyElement| {
+                    view()
+                        .gap(s.p(2.))
+                        .child(s.text(label, 11., p.text_muted, false))
+                        .child(field)
+                };
                 let mut editor = view()
-                    .pt(s.p(5.))
-                    .gap(s.p(5.))
+                    .pt(s.p(4.))
+                    .gap(s.p(4.))
                     .border_t(s.p(1.))
                     .border_t_color(p.border_subtle)
-                    .child(s.text("订阅名称", 11.5, p.text_muted, false))
-                    .child(s.field(
-                        "输入自定义名称…",
-                        edit_name,
-                        Message::EditProfileNameChanged,
-                        Some(Message::SaveEditProfile),
+                    .child(field_group(
+                        "订阅名称",
+                        s.field(
+                            "输入自定义名称…",
+                            edit_name,
+                            Message::EditProfileNameChanged,
+                            Some(Message::SaveEditProfile),
+                        ),
                     ));
                 if is_url {
                     editor = editor
-                        .child(s.text("订阅链接 (URL)", 11.5, p.text_muted, false))
-                        .child(s.field(
-                            "https://…（修改后保存将立即更新该订阅）",
-                            edit_url,
-                            Message::EditProfileUrlChanged,
-                            Some(Message::SaveEditProfile),
+                        .child(field_group(
+                            "订阅链接 (URL)",
+                            s.field(
+                                "https://…（修改后保存将立即更新该订阅）",
+                                edit_url,
+                                Message::EditProfileUrlChanged,
+                                Some(Message::SaveEditProfile),
+                            ),
                         ))
-                        .child(s.text("自动更新间隔", 11.5, p.text_muted, false))
-                        .child(dynamic(move || {
-                            let cur = edit_auto.get();
-                            let mut row = s.row(4.).flex_wrap();
-                            for (label, value) in AUTO_UPDATE_PRESETS {
-                                row = row.child(chip(
-                                    s,
-                                    label,
-                                    None,
-                                    Message::SetEditProfileAutoHours(value),
-                                    cur == value,
-                                    true,
-                                ));
-                            }
-                            row
-                        }))
-                        .child(s.text("单条订阅 User-Agent（留空沿用全局默认）", 11.5, p.text_muted, false))
-                        .child(s.field(
-                            "留空使用全局默认 UA…",
-                            edit_ua,
-                            Message::EditProfileUaChanged,
-                            Some(Message::SaveEditProfile),
-                        ))
-                        .child(dynamic(move || {
-                            let cur = edit_ua.get();
-                            let cur_trimmed = cur.trim();
-                            let mut row = s.row(4.).flex_wrap();
-                            for (label, value) in UA_PRESETS {
-                                let preset_active = match value {
-                                    None => cur_trimmed.is_empty(),
-                                    Some(v) => cur_trimmed == v,
-                                };
-                                row = row.child(chip(
-                                    s,
-                                    label,
-                                    None,
-                                    Message::ApplyEditProfileUaPreset(value),
-                                    preset_active,
-                                    true,
-                                ));
-                            }
-                            row
-                        }));
+                        .child(
+                            view()
+                                .gap(s.p(2.))
+                                .child(s.text("自动更新间隔", 11., p.text_muted, false))
+                                .child(dynamic(move || {
+                                    let cur = edit_auto.get();
+                                    let mut row = s.row(4.).flex_wrap();
+                                    for (label, value) in AUTO_UPDATE_PRESETS {
+                                        row = row.child(chip(
+                                            s,
+                                            label,
+                                            None,
+                                            Message::SetEditProfileAutoHours(value),
+                                            cur == value,
+                                            true,
+                                        ));
+                                    }
+                                    row
+                                })),
+                        )
+                        .child(
+                            view()
+                                .gap(s.p(3.))
+                                .child(field_group(
+                                    "单条订阅 User-Agent（留空沿用全局默认）",
+                                    s.field(
+                                        "留空使用全局默认 UA…",
+                                        edit_ua,
+                                        Message::EditProfileUaChanged,
+                                        Some(Message::SaveEditProfile),
+                                    ),
+                                ))
+                                .child(dynamic(move || {
+                                    let cur = edit_ua.get();
+                                    let cur_trimmed = cur.trim();
+                                    let mut row = s.row(4.).flex_wrap();
+                                    for (label, value) in UA_PRESETS {
+                                        let preset_active = match value {
+                                            None => cur_trimmed.is_empty(),
+                                            Some(v) => cur_trimmed == v,
+                                        };
+                                        row = row.child(chip(
+                                            s,
+                                            label,
+                                            None,
+                                            Message::ApplyEditProfileUaPreset(value),
+                                            preset_active,
+                                            true,
+                                        ));
+                                    }
+                                    row
+                                })),
+                        );
                 }
                 let saved_url = orig_url.clone().unwrap_or_default();
                 let saved_ua = custom_ua.clone().unwrap_or_default();
@@ -447,9 +470,23 @@ pub fn subscriptions(s: Style) -> AnyElement {
                             )
                         })),
                 );
+                let editor_ref = element_ref();
+                let revealed = std::cell::Cell::new(false);
+                let ref_for_layout = editor_ref;
+                let editor = editor
+                    .element_ref(&editor_ref)
+                    .on_layout(move |b: &nsh_core::Bounds<Points>| {
+                        if b.size.height.0 > 0. && !revealed.replace(true) {
+                            request_animation_frame(move |_| {
+                                ref_for_layout.reveal(
+                                    RevealOptions::default()
+                                        .vertical(nsh_core::ScrollAlignment::Nearest),
+                                );
+                            });
+                        }
+                    });
                 card = card.child(editor);
-            }
-            if let Some(ua) = custom_ua {
+            } else if let Some(ua) = custom_ua {
                 card = card.child(
                     s.row(4.)
                         .px(s.p(4.))
@@ -476,6 +513,23 @@ pub fn subscriptions(s: Style) -> AnyElement {
                     card = card.child(details);
                 }
             }
+            if confirming_delete && !is_editing {
+                let card_ref = element_ref();
+                let revealed = std::cell::Cell::new(false);
+                let ref_for_layout = card_ref;
+                card = card
+                    .element_ref(&card_ref)
+                    .on_layout(move |b: &nsh_core::Bounds<Points>| {
+                        if b.size.height.0 > 0. && !revealed.replace(true) {
+                            request_animation_frame(move |_| {
+                                ref_for_layout.reveal(
+                                    RevealOptions::default()
+                                        .vertical(nsh_core::ScrollAlignment::Nearest),
+                                );
+                            });
+                        }
+                    });
+            }
             col = col.child(card);
         }
         col
@@ -485,16 +539,15 @@ pub fn subscriptions(s: Style) -> AnyElement {
         .min_h(px(0.))
         .child(header(s, "配置导入与管理"))
         .child(banner(s, false))
-        .child(
-            scroll().flex_1().child(
-                view()
-                    .px(s.p(14.))
-                    .py(s.p(10.))
-                    .gap(s.p(10.))
-                    .child(url)
-                    .child(local)
-                    .child(saved),
-            ),
-        )
+        .child(scroll_body(
+            s,
+            view()
+                .px(s.p(14.))
+                .py(s.p(10.))
+                .gap(s.p(10.))
+                .child(url)
+                .child(local)
+                .child(saved),
+        ))
         .into_element()
 }

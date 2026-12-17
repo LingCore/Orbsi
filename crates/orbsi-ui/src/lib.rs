@@ -44,6 +44,32 @@ pub fn run_windows() -> std::process::ExitCode {
     )
 }
 
+#[cfg(target_os = "macos")]
+pub fn run_macos() -> std::process::ExitCode {
+    use nsh_platform_macos::{AppOptions, AppSource, Root, run_app};
+    let silent = std::env::args().any(|arg| arg.eq_ignore_ascii_case("--autostart"));
+    let _instance_guard = match orbsi_core::config::AppPaths::default_app() {
+        Ok(paths) => match orbsi_core::macos::acquire_data_dir_instance_lock(&paths.runtime_dir) {
+            Some(lock) => Some(lock),
+            None => {
+                if !silent {
+                    orbsi_core::macos::activate_running_bundle();
+                }
+                return std::process::ExitCode::SUCCESS;
+            }
+        },
+        Err(_) => None,
+    };
+    run_app(
+        AppSource::Rust(Root::of::<desktop::Orbsi>()),
+        AppOptions {
+            app_id: "dev.lingcore.orbsi".into(),
+            title: "Orbsi".into(),
+            ..Default::default()
+        },
+    )
+}
+
 use nsh_core::prelude::{native_module, Registry};
 
 #[native_module("orbsi/native")]

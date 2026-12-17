@@ -855,6 +855,16 @@ impl ProxyEngine {
         if self.active_session().await.is_some() {
             return;
         }
+        // Never tear down a live helper session owned by the user's primary Orbsi instance
+        // when booting an isolated `ORBSI_DATA_DIR` instance.
+        #[cfg(not(target_os = "android"))]
+        if !self.paths.is_portable
+            && dirs::data_local_dir().is_some_and(|local_base| {
+                !path_starts_with_ci(&self.paths.root, &local_base.join("Orbsi"))
+            })
+        {
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             if let Ok(ping) = self.helper_ping(0).await
