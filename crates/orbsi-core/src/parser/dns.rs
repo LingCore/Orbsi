@@ -1045,15 +1045,16 @@ pub(super) fn apply_user_rule_dns_overrides(
             Value::String("https://1.12.12.12/dns-query#DIRECT".into()),
         ]
     } else {
-        let mut servers = Vec::with_capacity(3);
-        #[cfg(windows)]
-        servers.push(Value::String("dhcp://system".into()));
+        let mut servers = vec![
+            #[cfg(windows)]
+            Value::String("dhcp://system".into()),
+            Value::String("223.5.5.5#DIRECT".into()),
+            Value::String("119.29.29.29#DIRECT".into()),
+        ];
         #[cfg(target_os = "macos")]
         if let Some(iface) = crate::macos::primary_physical_interface() {
-            servers.push(Value::String(format!("dhcp://{iface}")));
+            servers.insert(0, Value::String(format!("dhcp://{iface}")));
         }
-        servers.push(Value::String("223.5.5.5#DIRECT".into()));
-        servers.push(Value::String("119.29.29.29#DIRECT".into()));
         servers
     };
     let make_proxied_dns = |grp: &str| {

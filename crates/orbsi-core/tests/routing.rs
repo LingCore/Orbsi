@@ -1214,18 +1214,25 @@ async fn dedicated_ai_outlet_routes_ai_vs_daily_vs_direct_and_blocks_quic() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path();
     // Bind live local TCP sinks for daily & AI SS proxies so Mihomo's dial succeeds and logs `using ...`.
+    // Handle each accepted socket in its own task so background rule-provider refresh probes cannot stall the accept loop.
     let daily_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let daily_port = daily_listener.local_addr().unwrap().port();
     tokio::spawn(async move {
-        while let Ok((_s, _)) = daily_listener.accept().await {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        while let Ok((socket, _)) = daily_listener.accept().await {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                drop(socket);
+            });
         }
     });
     let ai_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ai_port = ai_listener.local_addr().unwrap().port();
     tokio::spawn(async move {
-        while let Ok((_s, _)) = ai_listener.accept().await {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        while let Ok((socket, _)) = ai_listener.accept().await {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                drop(socket);
+            });
         }
     });
     let control = format!("127.0.0.1:{}", tcp_port());
@@ -1290,21 +1297,31 @@ async fn dedicated_ai_outlet_routes_ai_vs_daily_vs_direct_and_blocks_quic() {
             .spawn()
             .unwrap(),
     );
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let ready_deadline = Instant::now() + Duration::from_secs(15);
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let ready_deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Ok(r) = http
-            .get(format!("http://{control}/version"))
+            .get(format!("http://{control}/providers/rules"))
             .bearer_auth("dual-ai-test-sec")
             .send()
             .await
             && r.status().is_success()
+            && let Ok(body) = r.json::<Value>().await
+            && let Some(all) = body["providers"].as_object()
+            && !all.is_empty()
+            && all
+                .values()
+                .all(|p| p["ruleCount"].as_u64().unwrap_or(0) > 0)
         {
             break;
         }
         assert!(
             Instant::now() < ready_deadline,
-            "dual-outlet Mihomo never became ready:\n{}",
+            "dual-outlet Mihomo providers never became ready:\n{}",
             fs::read_to_string(&log).unwrap_or_default()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1323,7 +1340,7 @@ async fn dedicated_ai_outlet_routes_ai_vs_daily_vs_direct_and_blocks_quic() {
             let req = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
             let _ = client.write_all(req.as_bytes()).await;
             let target = format!("--> {host}:443 ");
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(8);
             loop {
                 let output = fs::read(&log_path).unwrap();
                 let lines = String::from_utf8_lossy(&output[start..]);
