@@ -1,19 +1,19 @@
 use futures_util::{stream, StreamExt};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::net::{IpAddr, TcpListener};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 
 #[cfg(not(target_os = "android"))]
-use crate::diagnostics::{Health, Snapshot, sample_log};
+use crate::diagnostics::{Errors, Health, Snapshot, sample_log};
 use crate::config::{
     AppPaths, AppSettings, DEFAULT_SUBSCRIPTION_USER_AGENT, DelayError, DelayResult, NodeItem,
     ProxyMode, SubscriptionInfo, UserRule, UserRuleAction, UserRuleKind, normalize_user_agent,
@@ -22,10 +22,8 @@ use crate::core_binary::locate_and_verify_core;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::core_binary::locate_helper_exe;
 use crate::helper_proto::HelperPingResponse;
-#[cfg(not(target_os = "macos"))]
-use crate::helper_proto::{
-    HelperStartRequest, HelperStartResponse, HelperStopResponse, HELPER_PROTOCOL_VERSION,
-};
+#[cfg(any(windows, target_os = "macos"))]
+use crate::helper_proto::{helper_core_sha_matches, helper_ping_needs_upgrade};
 use crate::parser::{
     AiOutletConfig, build_runtime_config, build_runtime_config_with_policy, decode_base64_utf8,
     decode_percent_utf8, pick_default_node, RuntimeConfigOptions, RuntimePolicyOverrides,
@@ -70,9 +68,18 @@ pub enum ReloadCleanup {
     /// Dedicated AI subscription refreshed in place: retire AI flows only when the
     /// AI group, active AI node, or its proxy definition actually changed.
     AiOutletIfChanged,
+    /// Same-profile dual-outlet refresh: independently checks daily and AI definitions
+    /// (including `dialer-proxy` relay chains) and retires whichever outlet(s) changed.
+    OutletsIfChanged,
     /// Routing policy changed (global rules toggled/reloaded/reset): retire all
     /// proxied flows so updated rules apply immediately while keeping DIRECT safe.
     Proxied,
+    /// DNS or global-rules overhaul: retire all non-LAN flows (both proxied and
+    /// non-LAN DIRECT) while keeping localhost / LAN / Tailscale untouched.
+    NonLan,
+    /// `allow-lan` disabled on local mixed-port: evict active mixed-port sessions
+    /// originating from non-loopback LAN clients without touching local TUN flows.
+    NonLoopbackMixed,
     /// Proxy mode switch applied via hot-reload (e.g. Global <-> Rule/Direct DNS alignment):
     /// applies the same outlet cleanup semantics as `set_mode`.
     Mode(ProxyMode),
@@ -84,6 +91,7 @@ pub enum ReloadCleanup {
 pub struct ActiveSession {
     pub controller_addr: String,
     pub controller_secret: String,
+    pub mode: ProxyMode,
     pub primary_group: String,
     pub ai_group: Option<String>,
     pub ai_node_map: HashMap<String, String>,
@@ -133,10 +141,14 @@ pub struct ConnectionTrace {
     pub id: String,
     pub target: String,
     pub host: String,
+    pub sniff_host: String,
+    pub dst_ip: String,
     pub process: String,
     pub network: String,
     pub rule: String,
     pub outbound: String,
+    pub chains: Vec<String>,
+    pub is_ai: bool,
     pub is_direct: bool,
     pub is_reject: bool,
     pub is_active: bool,
@@ -144,10 +156,14 @@ pub struct ConnectionTrace {
     pub download: u64,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 struct MihomoConnMetadata {
     #[serde(default)]
     network: String,
+    #[serde(rename = "type", default)]
+    conn_type: String,
+    #[serde(rename = "sourceIP", default)]
+    source_ip: String,
     #[serde(default)]
     host: String,
     #[serde(rename = "sniffHost", default)]
@@ -167,7 +183,7 @@ struct MihomoConnectionsResp {
     connections: Option<Vec<MihomoConnItem>>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 struct MihomoConnItem {
     id: String,
     chains: Option<Vec<String>>,
@@ -250,9 +266,12 @@ pub struct ProxyEngine {
 struct TrafficStreamShared {
     up_bps: AtomicU64,
     down_bps: AtomicU64,
-    /// Epoch milliseconds of the last valid traffic tick (or stream start).
+    /// Monotonic base instant (immune to NTP/wall-clock jumps).
+    started: Instant,
+    /// Elapsed milliseconds since `started` at the last valid traffic tick (or stream start).
     last_seen_ms: AtomicU64,
-    /// Set to `false` if the persistent `/traffic` stream disconnects and cannot reconnect.
+    /// `true` while the persistent `/traffic` stream is receiving frames; cleared after
+    /// transient disconnects and restored automatically when backoff reconnect succeeds.
     alive: AtomicBool,
 }
 
@@ -261,9 +280,130 @@ impl TrafficStreamShared {
         Self {
             up_bps: AtomicU64::new(0),
             down_bps: AtomicU64::new(0),
-            last_seen_ms: AtomicU64::new(now_epoch_ms()),
+            started: Instant::now(),
+            last_seen_ms: AtomicU64::new(0),
             alive: AtomicBool::new(true),
         }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.started.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    fn mark_seen(&self) {
+        self.last_seen_ms.store(self.elapsed_ms(), Ordering::Release);
+    }
+
+    fn is_fresh(&self, max_age_ms: u64) -> bool {
+        if !self.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        let last = self.last_seen_ms.load(Ordering::Acquire);
+        self.elapsed_ms().saturating_sub(last) <= max_age_ms
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MihomoLogFrame {
+    #[serde(rename = "type", default)]
+    level: String,
+    #[serde(default)]
+    payload: String,
+}
+
+struct LogRingEntry {
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    seq: u64,
+    level: String,
+    payload: String,
+}
+
+const LOG_RING_CAP: usize = 512;
+
+struct LogRingState {
+    next_seq: u64,
+    entries: VecDeque<LogRingEntry>,
+}
+
+/// Bounded in-memory ring buffer fed by Mihomo's loopback `GET /logs?level=info` stream so
+/// Orbsi gets real-time routing traces and outlet error telemetry with zero browsing history
+/// written to disk (`log-level: warning` in `config.yaml`).
+struct LogStreamShared {
+    ring: std::sync::Mutex<LogRingState>,
+    connected_once: AtomicBool,
+}
+
+impl LogStreamShared {
+    fn new() -> Self {
+        Self {
+            ring: std::sync::Mutex::new(LogRingState {
+                next_seq: 0,
+                entries: VecDeque::with_capacity(LOG_RING_CAP),
+            }),
+            connected_once: AtomicBool::new(false),
+        }
+    }
+
+    fn push(&self, level: String, payload: String) {
+        let Ok(mut state) = self.ring.lock() else {
+            return;
+        };
+        state.next_seq = state.next_seq.saturating_add(1);
+        let seq = state.next_seq;
+        if state.entries.len() >= LOG_RING_CAP {
+            state.entries.pop_front();
+        }
+        state.entries.push_back(LogRingEntry {
+            seq,
+            level,
+            payload,
+        });
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn sample_errors(&self, offset: u64, ai_group: Option<&str>) -> Option<(Errors, u64)> {
+        if !self.connected_once.load(Ordering::Acquire) {
+            return None;
+        }
+        let Ok(state) = self.ring.lock() else {
+            return None;
+        };
+        let mut counts = Errors::default();
+        for entry in &state.entries {
+            if entry.seq > offset {
+                counts.ingest_event(&entry.level, &entry.payload, ai_group);
+            }
+        }
+        Some((counts, state.next_seq))
+    }
+
+    fn recent_traces(&self, limit: usize) -> Vec<ConnectionTrace> {
+        let cap = limit.max(1);
+        let Ok(state) = self.ring.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen: HashSet<(String, String, String)> = HashSet::new();
+        for (idx, entry) in state.entries.iter().rev().enumerate() {
+            if out.len() >= cap {
+                break;
+            }
+            if !entry.level.eq_ignore_ascii_case("info") {
+                continue;
+            }
+            let Some(trace) = parse_single_log_routing_line(&entry.payload, idx) else {
+                continue;
+            };
+            let key = (
+                trace.network.clone(),
+                trace.target.clone(),
+                trace.outbound.clone(),
+            );
+            if seen.insert(key) {
+                out.push(trace);
+            }
+        }
+        out
     }
 }
 
@@ -276,7 +416,11 @@ struct EngineInner {
     direct_job: Option<WinJobHandle>,
     traffic_shared: Option<Arc<TrafficStreamShared>>,
     traffic_abort: Option<AbortHandle>,
+    log_shared: Option<Arc<LogStreamShared>>,
+    log_abort: Option<AbortHandle>,
     settle_abort: Option<AbortHandle>,
+    #[cfg(target_os = "android")]
+    child_exit_abort: Option<AbortHandle>,
 }
 
 // Dropping the batch (including cancellation while checking readiness) must reap its
@@ -314,6 +458,7 @@ impl Drop for WinJobHandle {
 
 impl ProxyEngine {
     pub fn new(paths: AppPaths) -> Self {
+        cleanup_stale_runtime_temp_dirs(&paths.runtime_dir);
         let http = reqwest::Client::builder()
             .no_proxy()
             .connect_timeout(Duration::from_secs(4))
@@ -338,7 +483,11 @@ impl ProxyEngine {
                 direct_job: None,
                 traffic_shared: None,
                 traffic_abort: None,
+                log_shared: None,
+                log_abort: None,
                 settle_abort: None,
+                #[cfg(target_os = "android")]
+                child_exit_abort: None,
             })),
         }
     }
@@ -396,20 +545,36 @@ impl ProxyEngine {
         user_agent: Option<&str>,
     ) -> Result<FetchedSubscription, String> {
         let trimmed = raw_url.trim();
-        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-            return Err("订阅链接必须以 http:// 或 https:// 开头".to_string());
-        }
+        let allow_loopback = cfg!(any(test, debug_assertions));
+        let validated_url = crate::parser::validate_remote_http_url(trimmed, allow_loopback)?;
         let ua = normalize_user_agent(user_agent)?
             .unwrap_or_else(|| DEFAULT_SUBSCRIPTION_USER_AGENT.to_string());
         let client = reqwest::Client::builder()
             .user_agent(ua)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                let downgraded = attempt.previous().last().is_some_and(|prev| {
+                    prev.scheme() == "https" && attempt.url().scheme() != "https"
+                });
+                if attempt.previous().len() >= 5
+                    || downgraded
+                    || crate::parser::validate_remote_http_url(
+                        attempt.url().as_str(),
+                        allow_loopback,
+                    )
+                    .is_err()
+                {
+                    attempt.error("订阅重定向目标不安全或次数过多")
+                } else {
+                    attempt.follow()
+                }
+            }))
             .build()
             .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
 
         let resp = client
-            .get(trimmed)
+            .get(validated_url)
             .send()
             .await
             .map_err(|e| format!("拉取订阅失败: {}", e.without_url()))?;
@@ -543,7 +708,7 @@ impl ProxyEngine {
         let core = locate_and_verify_core(&self.paths)?;
         let port = pick_ephemeral_port()?;
         let controller_addr = format!("127.0.0.1:{port}");
-        let controller_secret = generate_secret();
+        let controller_secret = generate_secret()?;
 
         let global_rules_yaml = if settings.use_global_rules {
             Some(self.paths.load_global_rules_yaml()?)
@@ -645,6 +810,8 @@ impl ProxyEngine {
                 let revoked = self.revoked_operation.clone();
                 let android_state = self.android_state.clone();
                 let paths = self.paths.clone();
+                let cfg_path_rev = launch_cfg_path.clone();
+                let log_path_rev = launch_log_path.clone();
                 guard.vpn = Some(vpn);
                 let inner = self.inner.clone();
                 tokio::spawn(async move {
@@ -652,6 +819,20 @@ impl ProxyEngine {
                     let mut state = inner.lock().await;
                     if state.vpn.as_ref().map(|v| v.id) == Some(id) {
                         revoked.store(operation, Ordering::Release);
+                        if let Some(abort) = state.child_exit_abort.take() {
+                            abort.abort();
+                        }
+                        if let Some(abort) = state.traffic_abort.take() {
+                            abort.abort();
+                        }
+                        if let Some(abort) = state.log_abort.take() {
+                            abort.abort();
+                        }
+                        if let Some(abort) = state.settle_abort.take() {
+                            abort.abort();
+                        }
+                        state.traffic_shared = None;
+                        state.log_shared = None;
                         if let Some(mut child) = state.direct_child.take() {
                             let _ = child.kill();
                             let _ = child.wait();
@@ -659,6 +840,7 @@ impl ProxyEngine {
                         state.vpn.take();
                         state.session.take();
                         drop(state);
+                        scrub_runtime_session_files(&cfg_path_rev, &log_path_rev);
                         let idle_node = paths.load_settings().selected_node;
                         let subtitle = idle_node.clone().unwrap_or_default();
                         android_state.send_replace(AndroidVpnSnapshot {
@@ -669,6 +851,61 @@ impl ProxyEngine {
                         crate::android::sync_tile_state(ANDROID_STATE_DISCONNECTED, &subtitle);
                     }
                 });
+                // Independent background child-exit monitor: if Android OOM-kills or crashes
+                // `mihomo` while the UI is backgrounded/screen-off, immediately drop `Lease`
+                // (closing `tun0`) so the device NEVER enters a permanent offline blackhole!
+                let exit_inner = self.inner.clone();
+                let exit_state = self.android_state.clone();
+                let exit_paths = self.paths.clone();
+                let exit_revoked = self.revoked_operation.clone();
+                let exit_cfg = launch_cfg_path.clone();
+                let exit_log = launch_log_path.clone();
+                let exit_handle = tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        let mut state = exit_inner.lock().await;
+                        if state.vpn.as_ref().map(|v| v.id) != Some(id) {
+                            break;
+                        }
+                        let exited = state
+                            .direct_child
+                            .as_mut()
+                            .is_none_or(|c| c.try_wait().ok().flatten().is_some());
+                        if exited {
+                            exit_revoked.store(operation, Ordering::Release);
+                            if let Some(abort) = state.traffic_abort.take() {
+                                abort.abort();
+                            }
+                            if let Some(abort) = state.log_abort.take() {
+                                abort.abort();
+                            }
+                            if let Some(abort) = state.settle_abort.take() {
+                                abort.abort();
+                            }
+                            state.traffic_shared = None;
+                            state.log_shared = None;
+                            state.direct_child.take();
+                            state.vpn.take();
+                            state.session.take();
+                            state.child_exit_abort = None;
+                            drop(state);
+                            scrub_runtime_session_files(&exit_cfg, &exit_log);
+                            let idle_node = exit_paths.load_settings().selected_node;
+                            let subtitle = idle_node.clone().unwrap_or_default();
+                            exit_state.send_replace(AndroidVpnSnapshot {
+                                state: ANDROID_STATE_DISCONNECTED,
+                                core_version: None,
+                                node_name: idle_node,
+                            });
+                            crate::android::sync_tile_state(ANDROID_STATE_DISCONNECTED, &subtitle);
+                            break;
+                        }
+                    }
+                })
+                .abort_handle();
+                if let Some(prev) = guard.child_exit_abort.replace(exit_handle) {
+                    prev.abort();
+                }
             }
             false
         };
@@ -692,6 +929,7 @@ impl ProxyEngine {
                     }
                 self.stop_locked().await;
                 let summary = format_mihomo_log_summary(&launch_log_path);
+                scrub_runtime_session_files(&launch_cfg_path, &launch_log_path);
                 return Err(if summary.is_empty() {
                     err
                 } else {
@@ -716,13 +954,16 @@ impl ProxyEngine {
                 let _ = self.helper_stop(port).await;
             }
             self.stop_locked().await;
-            return Err(format!("系统隧道未就绪。{}", format_mihomo_log_summary(&launch_log_path)));
+            let summary = format_mihomo_log_summary(&launch_log_path);
+            scrub_runtime_session_files(&launch_cfg_path, &launch_log_path);
+            return Err(format!("系统隧道未就绪。{summary}"));
         }
 
         let effective_node = pick_effective_node(&built.nodes, settings.selected_node.as_deref());
         let session = ActiveSession {
             controller_addr: controller_addr.clone(),
             controller_secret: controller_secret.clone(),
+            mode: settings.mode,
             primary_group: built.primary_group.clone(),
             ai_group: built.ai_group.clone(),
             ai_node_map: built.ai_node_map.clone(),
@@ -737,13 +978,19 @@ impl ProxyEngine {
             log_path: launch_log_path.clone(),
         };
 
-        // Start a single persistent `/traffic` stream for this session (zero per-second TCP
-        // handshakes or TIME_WAIT socket buildup!).
+        // Start persistent loopback `/traffic` and `/logs?level=info` streams for this session
+        // (zero per-second TCP churn, auto-recovers after sleep/wake, zero disk browsing history).
         let traffic_shared = Arc::new(TrafficStreamShared::new());
         let traffic_task = spawn_persistent_traffic_reader(
             controller_addr.clone(),
             controller_secret.clone(),
             Arc::clone(&traffic_shared),
+        );
+        let log_shared = Arc::new(LogStreamShared::new());
+        let log_task = spawn_persistent_log_reader(
+            controller_addr.clone(),
+            controller_secret.clone(),
+            Arc::clone(&log_shared),
         );
 
         // Background post-connect settle guard (cancelled cleanly on disconnect):
@@ -766,11 +1013,16 @@ impl ProxyEngine {
             if let Some(prev_abort) = guard.traffic_abort.take() {
                 prev_abort.abort();
             }
+            if let Some(prev_log) = guard.log_abort.take() {
+                prev_log.abort();
+            }
             if let Some(prev_settle) = guard.settle_abort.take() {
                 prev_settle.abort();
             }
             guard.traffic_shared = Some(traffic_shared);
             guard.traffic_abort = Some(traffic_task);
+            guard.log_shared = Some(log_shared);
+            guard.log_abort = Some(log_task);
             guard.settle_abort = Some(settle_task);
             guard.session = Some(session.clone());
         }
@@ -813,13 +1065,21 @@ impl ProxyEngine {
     async fn stop_locked(&self) {
         let session = {
             let mut guard = self.inner.lock().await;
+            #[cfg(target_os = "android")]
+            if let Some(abort) = guard.child_exit_abort.take() {
+                abort.abort();
+            }
             if let Some(abort) = guard.traffic_abort.take() {
+                abort.abort();
+            }
+            if let Some(abort) = guard.log_abort.take() {
                 abort.abort();
             }
             if let Some(abort) = guard.settle_abort.take() {
                 abort.abort();
             }
             guard.traffic_shared = None;
+            guard.log_shared = None;
             guard.session.take()
         };
 
@@ -872,9 +1132,14 @@ impl ProxyEngine {
         guard.vpn.take();
         drop(guard);
 
-        if session.is_some() && !flushed_by_helper {
-            // Flush resolver cache after TUN teardown so browsers immediately resume direct DNS
-            flush_windows_dns_cache();
+        if let Some(ref sess) = session {
+            // Wipe ephemeral runtime credentials (`config.yaml`) and session log (`mihomo.log`)
+            // once the core process has exited so no node secrets or log residue remain on disk.
+            scrub_runtime_session_files(&sess.config_path, &sess.log_path);
+            if !flushed_by_helper {
+                // Flush resolver cache after TUN teardown so browsers immediately resume direct DNS
+                flush_windows_dns_cache();
+            }
         }
         #[cfg(target_os = "android")]
         {
@@ -1057,7 +1322,17 @@ impl ProxyEngine {
                     }
                 }
             }
+            ReloadCleanup::OutletsIfChanged => match (primary_unchanged, ai_unchanged) {
+                (true, true) => ReloadPlanMode::None,
+                (false, false) => ReloadPlanMode::Proxied,
+                (false, true) => ReloadPlanMode::PrimaryOutlet,
+                (true, false) => ReloadPlanMode::AiOutlet {
+                    enabling_from_shared: session.ai_group.is_none() && built.ai_group.is_some(),
+                },
+            },
             ReloadCleanup::Proxied => ReloadPlanMode::Proxied,
+            ReloadCleanup::NonLan => ReloadPlanMode::NonLan,
+            ReloadCleanup::NonLoopbackMixed => ReloadPlanMode::NonLoopbackMixed,
             ReloadCleanup::Mode(mode) => ReloadPlanMode::Mode(*mode),
             ReloadCleanup::UserRule(rule) => ReloadPlanMode::UserRule(rule),
         };
@@ -1090,6 +1365,7 @@ impl ProxyEngine {
         if !session.config_path.as_os_str().is_empty() {
             let _ = crate::config::atomic_write(&session.config_path, built.yaml.as_bytes());
         }
+        session.mode = settings.mode;
         session.primary_group = built.primary_group;
         session.ai_group = built.ai_group;
         session.ai_node_map = built.ai_node_map;
@@ -1100,9 +1376,10 @@ impl ProxyEngine {
             self.sync_initial_node(&session, node).await?;
         }
         if let Some(ai_node) = built.ai_initial_node.as_deref() {
-            self.sync_initial_ai_node(&session, ai_node).await;
+            self.sync_initial_ai_node(&session, ai_node).await?;
         }
         if let Some(active) = self.inner.lock().await.session.as_mut() {
+            active.mode = session.mode;
             active.primary_group = session.primary_group.clone();
             active.ai_group = session.ai_group.clone();
             active.ai_node_map = session.ai_node_map.clone();
@@ -1233,6 +1510,145 @@ impl ProxyEngine {
         Some((best.0, best.1, results))
     }
 
+    /// Probes up to 12 candidate AI display node names (mapped to runtime names via `ai_node_map`)
+    /// concurrently on the live controller for independent AI outlet failover without touching daily traffic.
+    pub async fn find_best_ai_failover_node(
+        &self,
+        operation: u64,
+        display_candidates: &[String],
+    ) -> Option<(String, u32, Vec<(String, DelayResult)>)> {
+        if display_candidates.is_empty() {
+            return None;
+        }
+        let sess = self.active_session().await?;
+        if !self.operation_is_current(operation) || sess.ai_group.is_none() {
+            return None;
+        }
+        let pairs: Vec<(String, String)> = display_candidates
+            .iter()
+            .filter_map(|disp| {
+                sess.ai_node_map
+                    .get(disp)
+                    .map(|rt| (disp.clone(), rt.clone()))
+            })
+            .take(12)
+            .collect();
+        if pairs.is_empty() {
+            return None;
+        }
+        let addr = sess.controller_addr.clone();
+        let secret = sess.controller_secret.clone();
+        let mut results: Vec<(String, DelayResult)> = stream::iter(pairs.clone())
+            .map(|(disp, rt)| {
+                let http = self.http.clone();
+                let addr = addr.clone();
+                let secret = secret.clone();
+                async move {
+                    let delay =
+                        probe_delay(&http, &addr, &secret, &rt, PRIMARY_TARGET, 2600, 3200).await;
+                    (disp, delay)
+                }
+            })
+            .buffer_unordered(12)
+            .collect()
+            .await;
+        if !self.operation_is_current(operation) {
+            return None;
+        }
+        if !results.iter().any(|(_, res)| res.is_ok()) {
+            results = stream::iter(pairs)
+                .map(|(disp, rt)| {
+                    let http = self.http.clone();
+                    let addr = addr.clone();
+                    let secret = secret.clone();
+                    async move {
+                        let delay =
+                            probe_delay(&http, &addr, &secret, &rt, ALTERNATE_TARGET, 2600, 3200)
+                                .await;
+                        (disp, delay)
+                    }
+                })
+                .buffer_unordered(12)
+                .collect()
+                .await;
+            if !self.operation_is_current(operation) {
+                return None;
+            }
+        }
+        let best = results
+            .iter()
+            .filter_map(|(name, res)| res.ok().map(|ms| (name.clone(), ms)))
+            .min_by_key(|(_, ms)| *ms)?;
+        Some((best.0, best.1, results))
+    }
+
+    /// Detects whether any active proxied connection on the target outlet (`ai_only` vs daily) is
+    /// actively advancing bytes right now (e.g. a 60s+ AI SSE stream or download) so passive
+    /// error heuristics never falsely trigger failover or DNS flushes mid-stream.
+    pub async fn has_advancing_proxy_flow(&self, operation: u64, ai_only: bool) -> bool {
+        let Some(sess) = self.active_session().await else {
+            return false;
+        };
+        if !self.operation_is_current(operation) {
+            return false;
+        }
+        let snapshot_bytes = || async {
+            let url = format!("http://{}/connections", sess.controller_addr);
+            let Ok(resp) = self
+                .http
+                .get(&url)
+                .bearer_auth(&sess.controller_secret)
+                .timeout(Duration::from_millis(900))
+                .send()
+                .await
+            else {
+                return None;
+            };
+            let Ok(body) = resp.json::<MihomoConnectionsResp>().await else {
+                return None;
+            };
+            let mut totals: HashMap<String, u64> = HashMap::new();
+            for c in body.connections.unwrap_or_default() {
+                let Some(chains) = c.chains.as_deref() else {
+                    continue;
+                };
+                if chains
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case("DIRECT") || n.eq_ignore_ascii_case("REJECT"))
+                {
+                    continue;
+                }
+                let on_ai = sess
+                    .ai_group
+                    .as_deref()
+                    .is_some_and(|ai| chains.iter().any(|n| n == ai));
+                if ai_only != on_ai {
+                    continue;
+                }
+                if !c.id.is_empty() {
+                    totals.insert(c.id, c.upload.saturating_add(c.download));
+                }
+            }
+            Some(totals)
+        };
+        let Some(first) = snapshot_bytes().await else {
+            return false;
+        };
+        if first.is_empty() {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        if !self.operation_is_current(operation) {
+            return false;
+        }
+        let Some(second) = snapshot_bytes().await else {
+            return false;
+        };
+        second
+            .into_iter()
+            .any(|(id, bytes)| first.get(&id).is_some_and(|&prev| bytes > prev))
+    }
+
     /// Tests a single dedicated AI node against the live controller (mapping display name -> runtime name).
     pub async fn test_single_ai_node_delay(&self, operation: u64, display_name: &str) -> DelayResult {
         let sess = self.active_session().await.ok_or(DelayError::Failed)?;
@@ -1275,6 +1691,7 @@ impl ProxyEngine {
 
     /// Live-switches Mihomo mode (`rule` / `global` / `direct`) without dropping TUN.
     pub async fn set_mode(&self, mode: ProxyMode) -> Result<(), String> {
+        let _guard = self.lifecycle.lock().await;
         let Some(sess) = self.active_session().await else {
             return Ok(());
         };
@@ -1293,6 +1710,12 @@ impl ProxyEngine {
         if !resp.status().is_success() {
             return Err(format!("内核拒绝切换模式 (HTTP {})", resp.status()));
         }
+        if let Some(active) = self.inner.lock().await.session.as_mut() {
+            active.mode = mode;
+        }
+        // Flush core + OS DNS caches BEFORE closing prior connections so immediate browser
+        // reconnects never resolve stale DNS entries from the previous mode.
+        let _ = self.flush_core_dns(&sess).await;
         flush_windows_dns_cache();
         if !prior.is_empty() {
             let _ = tokio::time::timeout(
@@ -1309,46 +1732,61 @@ impl ProxyEngine {
         Ok(())
     }
 
-    /// Aligns `primary_group` and `GLOBAL` right after fresh TUN startup without closing
-    /// in-flight connections (unlike mid-session `select_node`).
+    /// Aligns `primary_group` and `GLOBAL` right after fresh TUN startup or hot-reload
+    /// without closing in-flight connections (unlike mid-session `select_node`).
     async fn sync_initial_node(&self, sess: &ActiveSession, node_name: &str) -> Result<(), String> {
         let encoded_group = urlencoding_path_segment(&sess.primary_group);
         let url = format!("http://{}/proxies/{encoded_group}", sess.controller_addr);
-        let _ = self
+        let primary_ok = self
             .http
             .put(&url)
             .bearer_auth(&sess.controller_secret)
             .json(&serde_json::json!({ "name": node_name }))
-            .timeout(Duration::from_millis(1200))
+            .timeout(Duration::from_millis(1500))
             .send()
-            .await;
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        if !primary_ok {
+            return Err("同步默认节点失败".to_string());
+        }
 
-        let global_url = format!("http://{}/proxies/GLOBAL", sess.controller_addr);
-        let _ = self
-            .http
-            .put(&global_url)
-            .bearer_auth(&sess.controller_secret)
-            .json(&serde_json::json!({ "name": node_name }))
-            .timeout(Duration::from_millis(1200))
-            .send()
-            .await;
+        if sess.primary_group != "GLOBAL" {
+            let global_url = format!("http://{}/proxies/GLOBAL", sess.controller_addr);
+            let _ = self
+                .http
+                .put(&global_url)
+                .bearer_auth(&sess.controller_secret)
+                .json(&serde_json::json!({ "name": node_name }))
+                .timeout(Duration::from_millis(1500))
+                .send()
+                .await;
+        }
         Ok(())
     }
 
-    async fn sync_initial_ai_node(&self, sess: &ActiveSession, runtime_node: &str) {
+    async fn sync_initial_ai_node(
+        &self,
+        sess: &ActiveSession,
+        runtime_node: &str,
+    ) -> Result<(), String> {
         let Some(ref ai_group) = sess.ai_group else {
-            return;
+            return Ok(());
         };
         let encoded_group = urlencoding_path_segment(ai_group);
         let url = format!("http://{}/proxies/{encoded_group}", sess.controller_addr);
-        let _ = self
+        let ok = self
             .http
             .put(&url)
             .bearer_auth(&sess.controller_secret)
             .json(&serde_json::json!({ "name": runtime_node }))
-            .timeout(Duration::from_millis(1200))
+            .timeout(Duration::from_millis(1500))
             .send()
-            .await;
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        if !ok {
+            return Err("同步 AI 专线节点失败".to_string());
+        }
+        Ok(())
     }
 
     /// Live-switches the dedicated AI outlet group (`Orbsi-AI`) without touching daily
@@ -1362,6 +1800,7 @@ impl ProxyEngine {
         if previous == node_name {
             return Ok(());
         }
+        let _guard = self.lifecycle.lock().await;
         let sess = self.active_session().await.ok_or("连接已结束")?;
         if !self.operation_is_current(operation) {
             return Err("连接已更换".into());
@@ -1413,6 +1852,10 @@ impl ProxyEngine {
         if let Some(active) = self.inner.lock().await.session.as_mut() {
             active.active_ai_node = Some(runtime_next.to_string());
         }
+        // Flush core + OS DNS BEFORE retiring old AI sockets so browsers reconnecting in ~10ms
+        // resolve DNS through the new AI node region instead of reusing stale GeoDNS cache.
+        let _ = self.flush_core_dns(&sess).await;
+        flush_windows_dns_cache();
         if !prior.is_empty() {
             let _ = tokio::time::timeout(
                 Duration::from_millis(1200),
@@ -1425,7 +1868,28 @@ impl ProxyEngine {
             )
             .await;
         }
-        let _ = self.flush_core_dns(&sess).await;
+        // Sweep any straggler opened on `runtime_prev` during the brief PUT window (never touches `runtime_next`).
+        let stragglers = connection_snapshot(
+            &self.http,
+            &sess,
+            Cleanup::Selector {
+                node: runtime_prev,
+                groups: &[ai_group],
+            },
+        )
+        .await;
+        if !stragglers.is_empty() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(800),
+                close_connections(
+                    &self.http,
+                    &sess.controller_addr,
+                    &sess.controller_secret,
+                    stragglers,
+                ),
+            )
+            .await;
+        }
         Ok(())
     }
 
@@ -1435,6 +1899,7 @@ impl ProxyEngine {
         &self, operation: u64, previous: &str, node_name: &str,
     ) -> Result<(), String> {
         if previous == node_name { return Ok(()); }
+        let _guard = self.lifecycle.lock().await;
         let sess = self.active_session().await.ok_or("连接已结束")?;
         if !self.operation_is_current(operation) { return Err("连接已更换".into()); }
         let prior = connection_snapshot(
@@ -1476,6 +1941,9 @@ impl ProxyEngine {
             Some(sess.core_version.clone()),
             Some(node_name.to_string()),
         );
+        // Flush core + OS DNS BEFORE closing old sockets so immediate reconnects resolve via the new node.
+        let _ = self.flush_core_dns(&sess).await;
+        flush_windows_dns_cache();
         if !prior.is_empty() {
             let _ = tokio::time::timeout(
                 Duration::from_millis(1200),
@@ -1488,7 +1956,28 @@ impl ProxyEngine {
             )
             .await;
         }
-        let _ = self.flush_core_dns(&sess).await;
+        // Sweep any straggler opened on `previous` during the brief PUT window (never touches `node_name`).
+        let stragglers = connection_snapshot(
+            &self.http,
+            &sess,
+            Cleanup::Selector {
+                node: previous,
+                groups: &[&sess.primary_group, "GLOBAL"],
+            },
+        )
+        .await;
+        if !stragglers.is_empty() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(800),
+                close_connections(
+                    &self.http,
+                    &sess.controller_addr,
+                    &sess.controller_secret,
+                    stragglers,
+                ),
+            )
+            .await;
+        }
         let http = self.http.clone();
         tokio::spawn(async move {
             refresh_empty_rule_providers(&http, &sess.controller_addr, &sess.controller_secret)
@@ -1529,7 +2018,7 @@ impl ProxyEngine {
         let core = locate_and_verify_core(&self.paths)?;
         let port = pick_ephemeral_port()?;
         let addr = format!("127.0.0.1:{port}");
-        let secret = generate_secret();
+        let secret = generate_secret()?;
         let home = tempfile::Builder::new().prefix("probe-").tempdir_in(&self.paths.runtime_dir)
             .map_err(|e| format!("创建测速目录失败: {e}"))?;
         let probe_dir = home.path();
@@ -1671,13 +2160,14 @@ impl ProxyEngine {
         if !chunk.is_empty() { progress(chunk); }
     }
 
-    /// Only retry timeouts, and never retarget the retry to a replacement session.
+    /// Confirms single-node probe failures (both timeouts and transient 503/target errors) once
+    /// against `ALTERNATE_TARGET`, and never retargets the retry to a replacement session.
     pub async fn test_single_node_delay(&self, operation: u64, node_name: &str) -> DelayResult {
         let sess = self.active_session().await.ok_or(DelayError::Failed)?;
         if !self.operation_is_current(operation) { return Err(DelayError::Failed); }
         let probe = |target| probe_delay(&self.http, &sess.controller_addr, &sess.controller_secret, node_name, target, 5000, 5800);
         let delay = probe(PRIMARY_TARGET).await;
-        if delay != Err(DelayError::TimedOut) { return delay; }
+        if delay.is_ok() { return delay; }
         tokio::time::sleep(Duration::from_millis(500)).await;
         if !self.operation_is_current(operation) { return delay; }
         probe(ALTERNATE_TARGET).await
@@ -1687,12 +2177,7 @@ impl ProxyEngine {
     /// persistent `/traffic` stream (zero per-second TCP handshakes or `TIME_WAIT` sockets).
     pub async fn read_one_traffic_sample(&self) -> Option<TrafficSample> {
         let shared = { self.inner.lock().await.traffic_shared.clone() }?;
-        if !shared.alive.load(Ordering::Acquire) {
-            return None;
-        }
-        let last = shared.last_seen_ms.load(Ordering::Acquire);
-        let now = now_epoch_ms();
-        if now.saturating_sub(last) > 4500 {
+        if !shared.is_fresh(4500) {
             return None;
         }
         Some(TrafficSample {
@@ -1727,11 +2212,21 @@ impl ProxyEngine {
     /// Read only local signals. No internet request is made by polling or by exporting a ZIP.
     #[cfg(not(target_os = "android"))]
     pub async fn network_health(&self, offset: u64) -> Option<(Health, u64)> {
-        let sess = self.active_session().await?;
+        let (sess, log_shared) = {
+            let guard = self.inner.lock().await;
+            (guard.session.clone()?, guard.log_shared.clone())
+        };
         let tun_enabled = self.tun_enabled(&sess.controller_addr, &sess.controller_secret).await;
         let traffic_fresh = self.read_one_traffic_sample().await.is_some();
-        let (log, next) = sample_log(&sess.log_path, offset)
-            .map_or((None, offset), |(log, next)| (Some(log), next));
+        let (log, next) = if let Some((counts, next_seq)) = log_shared
+            .as_ref()
+            .and_then(|s| s.sample_errors(offset, sess.ai_group.as_deref()))
+        {
+            (Some(counts), next_seq)
+        } else {
+            sample_log(&sess.log_path, offset)
+                .map_or((None, offset), |(log, next)| (Some(log), next))
+        };
         Some((Health {
             physical_up: has_operational_physical_nic(),
             adapter_up: is_tun_adapter_up("Orbsi"),
@@ -1759,6 +2254,35 @@ impl ProxyEngine {
         if !self.operation_is_current(operation) { return false; }
         flush_windows_dns_cache();
         self.flush_core_dns(&sess).await
+    }
+
+    /// Called on OS network transitions (Android Wi-Fi <-> 5G `NetworkCallback`, macOS `PF_ROUTE`,
+    /// Windows `NotifyIpInterfaceChange`) to immediately clear half-open proxied sockets and stale
+    /// DNS caches without tearing down TUN.
+    pub async fn on_network_changed(&self) {
+        let Some(sess) = self.active_session().await else {
+            return;
+        };
+        let _ = self.flush_core_dns(&sess).await;
+        flush_windows_dns_cache();
+        let stale = connection_snapshot(&self.http, &sess, Cleanup::Proxied).await;
+        if !stale.is_empty() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1200),
+                close_connections(
+                    &self.http,
+                    &sess.controller_addr,
+                    &sess.controller_secret,
+                    stale,
+                ),
+            )
+            .await;
+        }
+        let http = self.http.clone();
+        tokio::spawn(async move {
+            refresh_empty_rule_providers(&http, &sess.controller_addr, &sess.controller_secret)
+                .await;
+        });
     }
 
     /// Only act on the session that was active when the sleep gap was observed.
@@ -1863,8 +2387,17 @@ impl ProxyEngine {
         core_exe: &Path,
         allow_uac: bool,
     ) -> Result<Option<u16>, String> {
-        if self.helper_ping(0).await.is_ok() {
-            return Ok(Some(0));
+        let expected_sha = crate::core_binary::MACOS_MIHOMO_SHA256;
+        if let Ok(ping) = self.helper_ping(0).await {
+            if !helper_ping_needs_upgrade(&ping, expected_sha) {
+                return Ok(Some(0));
+            }
+            if !allow_uac {
+                if helper_core_sha_matches(&ping, expected_sha) {
+                    return Ok(Some(0));
+                }
+                return Err("TUN 权限服务内核版本已过期，请打开 Orbsi 完成更新".to_string());
+            }
         }
         if is_process_elevated() {
             return Ok(None);
@@ -1884,7 +2417,9 @@ impl ProxyEngine {
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
         loop {
-            if self.helper_ping(0).await.is_ok() {
+            if let Ok(ping) = self.helper_ping(0).await
+                && !helper_ping_needs_upgrade(&ping, expected_sha)
+            {
                 return Ok(Some(0));
             }
             if tokio::time::Instant::now() >= deadline {
@@ -1900,11 +2435,20 @@ impl ProxyEngine {
         core_exe: &Path,
         allow_uac: bool,
     ) -> Result<Option<u16>, String> {
-        // 1. If OrbsiTunHelper service is already running & healthy -> use it immediately (0 UAC!)
+        let expected_sha = crate::core_binary::WINDOWS_MIHOMO_SHA256;
+        // 1. If OrbsiTunHelper service is already running, healthy, and up-to-date -> reuse (0 UAC!)
         if let HelperServiceState::Running { port } = query_helper_state()
-            && self.helper_ping(port).await.is_ok()
+            && let Ok(ping) = self.helper_ping(port).await
         {
-            return Ok(Some(port));
+            if !helper_ping_needs_upgrade(&ping, expected_sha) {
+                return Ok(Some(port));
+            }
+            if !allow_uac {
+                if helper_core_sha_matches(&ping, expected_sha) {
+                    return Ok(Some(port));
+                }
+                return Err("TUN 权限服务内核版本已过期，请打开 Orbsi 完成更新".to_string());
+            }
         }
 
         // 2. If user already ran orbsi.exe as Administrator -> direct TUN launch works without UAC
@@ -1916,7 +2460,7 @@ impl ProxyEngine {
             return Err("TUN 权限服务未就绪，请打开 Orbsi 手动连接".to_string());
         }
 
-        // 3. Standard non-admin user: trigger one-time UAC install of OrbsiTunHelper
+        // 3. Standard non-admin user: trigger one-time UAC install / upgrade of OrbsiTunHelper
         let helper_exe = locate_helper_exe().ok_or_else(|| {
             "开启 TUN 虚拟网卡需要管理员权限，未找到同目录的 orbsi-helper.exe 服务程序".to_string()
         })?;
@@ -1926,11 +2470,12 @@ impl ProxyEngine {
             .await
             .map_err(|e| format!("等待权限服务安装失败: {e}"))??;
 
-        // Wait up to 6 seconds for the newly installed service to publish its volatile port
+        // Wait up to 6 seconds for the newly installed service Named Pipe to become ready
         let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
         loop {
             if let HelperServiceState::Running { port } = query_helper_state()
-                && self.helper_ping(port).await.is_ok()
+                && let Ok(ping) = self.helper_ping(port).await
+                && !helper_ping_needs_upgrade(&ping, expected_sha)
             {
                 return Ok(Some(port));
             }
@@ -1948,32 +2493,16 @@ impl ProxyEngine {
             .map_err(|e| format!("检测 TUN 服务线程异常: {e}"))?
     }
 
-    #[cfg(not(target_os = "macos"))]
-    async fn helper_ping(&self, port: u16) -> Result<HelperPingResponse, String> {
-        #[cfg(windows)]
-        if port == 0 {
-            return tokio::task::spawn_blocking(crate::win_net::helper_ping)
-                .await
-                .map_err(|e| format!("检测 TUN 服务线程异常: {e}"))?;
-        }
-        let resp = self
-            .http
-            .get(format!("http://127.0.0.1:{port}/ping"))
-            .timeout(Duration::from_secs(2))
-            .send()
+    #[cfg(windows)]
+    async fn helper_ping(&self, _port: u16) -> Result<HelperPingResponse, String> {
+        tokio::task::spawn_blocking(crate::win_net::helper_ping)
             .await
-            .map_err(|e| format!("连接 TUN 服务失败: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("TUN 服务拒绝访问 (HTTP {})", resp.status()));
-        }
-        let body: HelperPingResponse = resp
-            .json()
-            .await
-            .map_err(|e| format!("解析 TUN 服务状态失败: {e}"))?;
-        if body.version != HELPER_PROTOCOL_VERSION {
-            return Err("TUN 服务协议版本不匹配，需要重新安装".to_string());
-        }
-        Ok(body)
+            .map_err(|e| format!("检测 TUN 服务线程异常: {e}"))?
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    async fn helper_ping(&self, _port: u16) -> Result<HelperPingResponse, String> {
+        Err("当前平台不使用 TUN 权限服务".to_string())
     }
 
     #[cfg(target_os = "macos")]
@@ -1990,48 +2519,54 @@ impl ProxyEngine {
             .map_err(|e| format!("请求 TUN 服务启动线程异常: {e}"))?
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     async fn helper_start(
         &self,
-        port: u16,
+        _port: u16,
         home_dir: &Path,
         config_path: &Path,
     ) -> Result<u32, String> {
-        #[cfg(windows)]
-        if port == 0 {
-            let home = home_dir.to_path_buf();
-            let cfg = config_path.to_path_buf();
-            return tokio::task::spawn_blocking(move || crate::win_net::helper_start(&home, &cfg))
-                .await
-                .map_err(|e| format!("请求 TUN 服务启动线程异常: {e}"))?;
-        }
-        let req = HelperStartRequest {
-            home_dir: home_dir.to_string_lossy().into_owned(),
-            config_path: config_path.to_string_lossy().into_owned(),
-            client_pid: std::process::id(),
-        };
-        let resp = self
+        let home = home_dir.to_path_buf();
+        let cfg = config_path.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::win_net::helper_start(&home, &cfg))
+            .await
+            .map_err(|e| format!("请求 TUN 服务启动线程异常: {e}"))?
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    async fn helper_start(
+        &self,
+        _port: u16,
+        _home_dir: &Path,
+        _config_path: &Path,
+    ) -> Result<u32, String> {
+        Err("当前平台不使用 TUN 权限服务".to_string())
+    }
+
+    /// Flushes Mihomo's DNS cache, Fake-IP pool, and the OS DNS resolver cache on demand.
+    pub async fn flush_dns_and_fakeip(&self) -> Result<(), String> {
+        let session = self
+            .active_session()
+            .await
+            .ok_or_else(|| "当前未连接，无需刷新内核 DNS 缓存".to_string())?;
+        let dns_url = format!("http://{}/cache/dns/flush", session.controller_addr);
+        let fakeip_url = format!("http://{}/cache/fakeip/flush", session.controller_addr);
+        let _ = self
             .http
-            .post(format!("http://127.0.0.1:{port}/start"))
-            .json(&req)
-            .timeout(Duration::from_secs(6))
+            .post(dns_url)
+            .bearer_auth(&session.controller_secret)
+            .timeout(Duration::from_secs(2))
             .send()
-            .await
-            .map_err(|e| format!("请求 TUN 服务启动内核失败: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("TUN 服务拒绝启动请求 (HTTP {})", resp.status()));
-        }
-        let body: HelperStartResponse = resp
-            .json()
-            .await
-            .map_err(|e| format!("解析 TUN 服务响应失败: {e}"))?;
-        if body.ok {
-            Ok(body.core_pid.unwrap_or(0))
-        } else {
-            Err(body
-                .error
-                .unwrap_or_else(|| "TUN 服务启动内核失败".to_string()))
-        }
+            .await;
+        let _ = self
+            .http
+            .post(fakeip_url)
+            .bearer_auth(&session.controller_secret)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await;
+        flush_windows_dns_cache();
+        Ok(())
     }
 
     /// Fetches live active connections from the running Mihomo controller AND merges recent
@@ -2063,7 +2598,12 @@ impl ProxyEngine {
         if active.len() >= limit.max(1) {
             return Ok(active);
         }
-        let recent = read_recent_log_traces(&session.log_path, limit);
+        let log_shared = { self.inner.lock().await.log_shared.clone() };
+        let recent = log_shared
+            .as_ref()
+            .map(|s| s.recent_traces(limit))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| read_recent_log_traces(&session.log_path, limit));
         Ok(merge_active_and_recent_traces(active, recent, limit))
     }
 
@@ -2086,31 +2626,36 @@ impl ProxyEngine {
             .map_err(|e| format!("停止 TUN 服务线程异常: {e}"))?
     }
 
-    #[cfg(not(target_os = "macos"))]
-    async fn helper_stop(&self, port: u16) -> Result<(), String> {
-        #[cfg(windows)]
-        if port == 0 {
-            return tokio::task::spawn_blocking(crate::win_net::helper_stop)
-                .await
-                .map_err(|e| format!("停止 TUN 服务线程异常: {e}"))?;
-        }
-        let resp = self
-            .http
-            .post(format!("http://127.0.0.1:{port}/stop"))
-            .timeout(Duration::from_secs(3))
-            .send()
+    #[cfg(windows)]
+    async fn helper_stop(&self, _port: u16) -> Result<(), String> {
+        tokio::task::spawn_blocking(crate::win_net::helper_stop)
             .await
-            .map_err(|e| format!("停止 TUN 内核失败: {e}"))?;
-        let _ = resp.json::<HelperStopResponse>().await;
+            .map_err(|e| format!("停止 TUN 服务线程异常: {e}"))?
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    async fn helper_stop(&self, _port: u16) -> Result<(), String> {
         Ok(())
     }
 }
 
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+fn scrub_runtime_session_files(config_path: &Path, log_path: &Path) {
+    if !config_path.as_os_str().is_empty() {
+        let _ = fs::remove_file(config_path);
+    }
+    if !log_path.as_os_str().is_empty() {
+        let _ = OpenOptions::new().write(true).truncate(true).open(log_path);
+        let _ = fs::remove_file(log_path);
+    }
+}
+
+fn stream_backoff_delay(consecutive_failures: u32) -> Duration {
+    match consecutive_failures {
+        0 | 1 => Duration::from_millis(500),
+        2 => Duration::from_secs(1),
+        3 => Duration::from_secs(2),
+        _ => Duration::from_secs(5),
+    }
 }
 
 fn path_starts_with_ci(path: &Path, base: &Path) -> bool {
@@ -2127,6 +2672,8 @@ fn path_starts_with_ci(path: &Path, base: &Path) -> bool {
 
 /// Keeps a single persistent HTTP stream open to Mihomo's `/traffic` endpoint for the whole
 /// TUN session, updating atomic speed counters once per second without per-second TCP socket churn.
+/// Never exits permanently on transient hiccups or sleep/wake — backs off smoothly up to 5s and
+/// self-heals the moment the controller answers again until aborted by session teardown.
 fn spawn_persistent_traffic_reader(
     addr: String,
     secret: String,
@@ -2142,12 +2689,11 @@ fn spawn_persistent_traffic_reader(
             .await;
 
             let Ok(Ok(mut stream)) = connected else {
-                consecutive_failures += 1;
-                if consecutive_failures >= 6 {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures >= 3 {
                     shared.alive.store(false, Ordering::Release);
-                    return;
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(stream_backoff_delay(consecutive_failures)).await;
                 continue;
             };
 
@@ -2155,18 +2701,16 @@ fn spawn_persistent_traffic_reader(
                 "GET /traffic HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {secret}\r\nConnection: keep-alive\r\n\r\n"
             );
             if stream.write_all(req.as_bytes()).await.is_err() {
-                consecutive_failures += 1;
-                if consecutive_failures >= 6 {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures >= 3 {
                     shared.alive.store(false, Ordering::Release);
-                    return;
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(stream_backoff_delay(consecutive_failures)).await;
                 continue;
             }
 
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
-            // Drain HTTP response headers and verify HTTP 200 status
             let mut status_ok = false;
             let mut headers_ok = false;
             for idx in 0..32 {
@@ -2191,16 +2735,14 @@ fn spawn_persistent_traffic_reader(
                 }
             }
             if !headers_ok {
-                consecutive_failures += 1;
-                if consecutive_failures >= 6 {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures >= 3 {
                     shared.alive.store(false, Ordering::Release);
-                    return;
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(stream_backoff_delay(consecutive_failures)).await;
                 continue;
             }
 
-            // Continuously read newline-delimited (or chunked) `{ "up": ..., "down": ... }` JSON frames
             let mut got_frame = false;
             loop {
                 line.clear();
@@ -2211,28 +2753,115 @@ fn spawn_persistent_traffic_reader(
                     Ok(Ok(_)) => {
                         let t = line.trim();
                         if t.starts_with('{')
-                            && let Ok(parsed) = serde_json::from_str::<MihomoTrafficResp>(t) {
-                                if !got_frame {
-                                    got_frame = true;
-                                    consecutive_failures = 0;
-                                    shared.alive.store(true, Ordering::Release);
-                                }
-                                shared.up_bps.store(parsed.up, Ordering::Relaxed);
-                                shared.down_bps.store(parsed.down, Ordering::Relaxed);
-                                shared.last_seen_ms.store(now_epoch_ms(), Ordering::Release);
+                            && let Ok(parsed) = serde_json::from_str::<MihomoTrafficResp>(t)
+                        {
+                            if !got_frame {
+                                got_frame = true;
+                                consecutive_failures = 0;
+                                shared.alive.store(true, Ordering::Release);
                             }
+                            shared.up_bps.store(parsed.up, Ordering::Relaxed);
+                            shared.down_bps.store(parsed.down, Ordering::Relaxed);
+                            shared.mark_seen();
+                        }
                     }
                 }
             }
             if !got_frame {
-                consecutive_failures += 1;
-                if consecutive_failures >= 6 {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures >= 3 {
                     shared.alive.store(false, Ordering::Release);
-                    return;
+                }
+                tokio::time::sleep(stream_backoff_delay(consecutive_failures)).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        }
+    });
+    handle.abort_handle()
+}
+
+/// Streams `GET /logs?level=info` from loopback Mihomo into an in-memory ring buffer so diagnostics
+/// and recent routing traces stay rich while on-disk `mihomo.log` remains at `warning` (zero
+/// visited domains written to disk). Reconnects with capped backoff until session teardown.
+fn spawn_persistent_log_reader(
+    addr: String,
+    secret: String,
+    shared: Arc<LogStreamShared>,
+) -> AbortHandle {
+    let handle = tokio::spawn(async move {
+        let mut consecutive_failures = 0u32;
+        loop {
+            let connected = tokio::time::timeout(
+                Duration::from_millis(1500),
+                tokio::net::TcpStream::connect(&addr),
+            )
+            .await;
+            let Ok(Ok(mut stream)) = connected else {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                tokio::time::sleep(stream_backoff_delay(consecutive_failures)).await;
+                continue;
+            };
+            let req = format!(
+                "GET /logs?level=info HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {secret}\r\nConnection: keep-alive\r\n\r\n"
+            );
+            if stream.write_all(req.as_bytes()).await.is_err() {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                tokio::time::sleep(stream_backoff_delay(consecutive_failures)).await;
+                continue;
+            }
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let mut status_ok = false;
+            let mut headers_ok = false;
+            for idx in 0..32 {
+                line.clear();
+                match tokio::time::timeout(Duration::from_millis(2000), reader.read_line(&mut line))
+                    .await
+                {
+                    Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+                    Ok(Ok(_)) => {
+                        if idx == 0 {
+                            status_ok = line.starts_with("HTTP/")
+                                && line.split_whitespace().nth(1) == Some("200");
+                            if !status_ok {
+                                break;
+                            }
+                        }
+                        if line == "\r\n" || line == "\n" {
+                            headers_ok = status_ok;
+                            break;
+                        }
+                    }
                 }
             }
-            // Stream ended unexpectedly; retry after short pause before marking dead
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            if !headers_ok {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                tokio::time::sleep(stream_backoff_delay(consecutive_failures)).await;
+                continue;
+            }
+            consecutive_failures = 0;
+            shared.connected_once.store(true, Ordering::Release);
+            loop {
+                line.clear();
+                // Idle networks can go many seconds without new connections; keep the stream open.
+                match tokio::time::timeout(Duration::from_secs(90), reader.read_line(&mut line))
+                    .await
+                {
+                    Ok(Ok(0)) | Ok(Err(_)) => break,
+                    Err(_) => continue,
+                    Ok(Ok(_)) => {
+                        let t = line.trim();
+                        if t.starts_with('{')
+                            && let Ok(frame) = serde_json::from_str::<MihomoLogFrame>(t)
+                            && !frame.payload.is_empty()
+                        {
+                            shared.push(frame.level, frame.payload);
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     });
     handle.abort_handle()
@@ -2294,16 +2923,25 @@ fn parse_connection_traces(mut items: Vec<MihomoConnItem>, limit: usize) -> Vec<
             let is_reject = chains
                 .iter()
                 .any(|c| c.eq_ignore_ascii_case("REJECT") || c.eq_ignore_ascii_case("REJECT-DROP"));
+            let is_ai = !is_direct
+                && !is_reject
+                && chains
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case("Orbsi-AI") || c.starts_with("Orbsi-AI "));
             let process = clean_process_label(&item.metadata.process, &item.metadata.process_path);
             let clean_host = crate::config::extract_target_host(&target);
             ConnectionTrace {
                 id: item.id,
                 target,
                 host: clean_host,
+                sniff_host: item.metadata.sniff_host.trim().to_string(),
+                dst_ip: ip.to_string(),
                 process,
                 network,
                 rule,
                 outbound,
+                chains,
+                is_ai,
                 is_direct,
                 is_reject,
                 is_active: true,
@@ -2408,13 +3046,22 @@ fn parse_single_log_routing_line(line: &str, idx: usize) -> Option<ConnectionTra
         || upper.ends_with("[REJECT]")
         || upper.ends_with("[REJECT-DROP]");
 
-    let outbound = if let Some((_, inner)) = chain_clean.split_once('[')
+    let (outbound, chains, is_ai) = if let Some((group, inner)) = chain_clean.split_once('[')
         && let Some(leaf) = inner.strip_suffix(']')
         && !leaf.trim().is_empty()
     {
-        leaf.trim().to_string()
+        let grp = group.trim().to_string();
+        let leaf_s = leaf.trim().to_string();
+        let ai = !is_direct
+            && !is_reject
+            && (grp.eq_ignore_ascii_case("Orbsi-AI") || grp.starts_with("Orbsi-AI "));
+        (leaf_s.clone(), vec![leaf_s, grp], ai)
     } else {
-        chain_clean.to_string()
+        let s = chain_clean.to_string();
+        let ai = !is_direct
+            && !is_reject
+            && (s.eq_ignore_ascii_case("Orbsi-AI") || s.starts_with("Orbsi-AI "));
+        (s.clone(), vec![s], ai)
     };
 
     let clean_host = crate::config::extract_target_host(target_raw);
@@ -2422,10 +3069,14 @@ fn parse_single_log_routing_line(line: &str, idx: usize) -> Option<ConnectionTra
         id: format!("recent-{idx}-{network}-{target_raw}"),
         target: target_raw.to_string(),
         host: clean_host,
+        sniff_host: String::new(),
+        dst_ip: String::new(),
         process: String::new(),
         network: network.to_string(),
         rule,
         outbound,
+        chains,
+        is_ai,
         is_direct,
         is_reject,
         is_active: false,
@@ -2541,6 +3192,8 @@ enum ReloadPlanMode<'a> {
     PrimaryOutlet,
     AiOutlet { enabling_from_shared: bool },
     Proxied,
+    NonLan,
+    NonLoopbackMixed,
     Mode(ProxyMode),
     UserRule(&'a UserRule),
 }
@@ -2671,19 +3324,7 @@ fn connection_matches_user_rule(conn: &MihomoConnItem, rule: &UserRule) -> bool 
 }
 
 fn is_builtin_ai_process(proc_name: &str) -> bool {
-    matches!(
-        proc_name.trim(),
-        "ChatGPT"
-            | "ChatGPT Helper"
-            | "ChatGPT.exe"
-            | "codex"
-            | "codex.exe"
-            | "Claude"
-            | "Claude Helper"
-            | "Claude.exe"
-            | "claude"
-            | "claude.exe"
-    )
+    crate::global_rules::BUILTIN_DESKTOP_AI_PROCS.contains(&proc_name.trim())
 }
 
 fn is_ai_routed_connection(
@@ -2713,7 +3354,7 @@ fn is_ai_routed_connection(
     }
     user_rules
         .iter()
-        .filter(|r| r.action == UserRuleAction::Ai)
+        .filter(|r| r.enabled && r.action == UserRuleAction::Ai)
         .any(|r| connection_matches_user_rule(conn, r))
 }
 
@@ -2786,19 +3427,91 @@ async fn fetch_cf_trace(client: &reqwest::Client, url: &str) -> Result<OutletTra
     parse_cloudflare_trace(&text, ms)
 }
 
+fn is_private_or_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            // Fake-IP pool (198.18.0.0/15) represents remote domains, NEVER LAN!
+            if a == 198 && (b == 18 || b == 19) {
+                return false;
+            }
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b))
+                || a >= 240
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_lan_or_private_connection(conn: &MihomoConnItem) -> bool {
+    let host = conn_effective_host(&conn.metadata);
+    if !host.is_empty()
+        && crate::global_rules::LAN_PRIVATE_DOMAINS
+            .iter()
+            .any(|suffix| host_matches_domain_or_suffix(host, suffix))
+    {
+        return true;
+    }
+    conn.metadata
+        .destination_ip
+        .trim()
+        .parse::<IpAddr>()
+        .is_ok_and(is_private_or_lan_ip)
+}
+
+fn is_non_loopback_mixed_client(conn: &MihomoConnItem) -> bool {
+    let conn_type = conn.metadata.conn_type.trim();
+    if conn_type.eq_ignore_ascii_case("tun") {
+        return false;
+    }
+    conn.metadata
+        .source_ip
+        .trim()
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified())
+}
+
 fn stale_ids(conns: Vec<MihomoConnItem>, sess: &ActiveSession, scope: Cleanup<'_>) -> Vec<String> {
     conns.into_iter().filter_map(|conn| {
         let chain = conn.chains.as_deref()?;
         let outlet = chain.last()?.as_str();
         let direct = chain.iter().any(|n| n.eq_ignore_ascii_case("DIRECT"));
-        // Browsers may pool connections to the verification origin across
-        // tabs. Retire these only when changing their outlet, never all of a
-        // CDN or an unrelated transfer. The TUN cannot identify a parent tab.
-        let verification = || conn_effective_host(&conn.metadata)
-            .trim_end_matches('.')
-            .eq_ignore_ascii_case(crate::global_rules::CHALLENGE_HOST);
+        let is_lan = is_lan_or_private_connection(&conn);
+        let on_ai_group = sess
+            .ai_group
+            .as_deref()
+            .is_some_and(|ai| chain.iter().any(|n| n == ai));
+        let mode_cleanup = |target: ProxyMode| match target {
+            ProxyMode::Direct => !direct,
+            // Entering Safe Global Mode: retire non-LAN DIRECT (CN) and dedicated AI flows so all
+            // non-LAN traffic unifies on `primary_group` (zero AI/Cloudflare split-brain), while
+            // keeping LAN and already-primary flows untouched.
+            ProxyMode::Global => (!is_lan && direct) || on_ai_group,
+            // Entering Rule Mode: retire non-LAN DIRECT (from Direct mode), GLOBAL, and (when
+            // leaving Safe Global Mode) non-LAN flows on `primary_group` so CN returns to DIRECT
+            // and AI moves cleanly to `Orbsi-AI` without split-brain.
+            ProxyMode::Rule => {
+                (!is_lan && direct)
+                    || outlet == "GLOBAL"
+                    || (sess.mode == ProxyMode::Global && !is_lan)
+            }
+        };
         let close = match &scope {
-            Cleanup::Proxied | Cleanup::Mode(ProxyMode::Direct) => !direct,
+            Cleanup::Proxied => !direct,
+            Cleanup::Mode(target) => mode_cleanup(*target),
             // Two selectors can share a node. Require both the old node and
             // the affected selector, including when nested in a custom group.
             Cleanup::Selector { node, groups } => {
@@ -2806,10 +3519,6 @@ fn stale_ids(conns: Vec<MihomoConnItem>, sess: &ActiveSession, scope: Cleanup<'_
                     && chain.iter().any(|n| n == node)
                     && chain.iter().any(|n| groups.contains(&n.as_str()))
             }
-            Cleanup::Mode(ProxyMode::Global) => verification()
-                && (outlet == "DIRECT" || sess.ai_group.as_deref() == Some(outlet)),
-            Cleanup::Mode(ProxyMode::Rule) => verification()
-                && (outlet == "DIRECT" || (sess.ai_group.is_some() && outlet == "GLOBAL")),
             Cleanup::Reload(plan) => {
                 let zombie_group = !direct
                     && !is_builtin_outlet(outlet)
@@ -2828,11 +3537,7 @@ fn stale_ids(conns: Vec<MihomoConnItem>, sess: &ActiveSession, scope: Cleanup<'_
                         ReloadPlanMode::AiOutlet {
                             enabling_from_shared,
                         } => {
-                            let on_old_ai = sess
-                                .ai_group
-                                .as_deref()
-                                .is_some_and(|ai| chain.iter().any(|n| n == ai));
-                            on_old_ai
+                            on_ai_group
                                 || (enabling_from_shared
                                     && !direct
                                     && is_ai_routed_connection(
@@ -2842,16 +3547,9 @@ fn stale_ids(conns: Vec<MihomoConnItem>, sess: &ActiveSession, scope: Cleanup<'_
                                     ))
                         }
                         ReloadPlanMode::Proxied => !direct,
-                        ReloadPlanMode::Mode(ProxyMode::Direct) => !direct,
-                        ReloadPlanMode::Mode(ProxyMode::Global) => {
-                            verification()
-                                && (outlet == "DIRECT" || sess.ai_group.as_deref() == Some(outlet))
-                        }
-                        ReloadPlanMode::Mode(ProxyMode::Rule) => {
-                            verification()
-                                && (outlet == "DIRECT"
-                                    || (sess.ai_group.is_some() && outlet == "GLOBAL"))
-                        }
+                        ReloadPlanMode::NonLan => !is_lan,
+                        ReloadPlanMode::NonLoopbackMixed => is_non_loopback_mixed_client(&conn),
+                        ReloadPlanMode::Mode(target) => mode_cleanup(target),
                         ReloadPlanMode::UserRule(rule) => connection_matches_user_rule(&conn, rule),
                     }
                 }
@@ -2864,7 +3562,7 @@ fn stale_ids(conns: Vec<MihomoConnItem>, sess: &ActiveSession, scope: Cleanup<'_
 async fn connection_snapshot(http: &reqwest::Client, sess: &ActiveSession, scope: Cleanup<'_>) -> Vec<String> {
     let url = format!("http://{}/connections", sess.controller_addr);
     let Ok(resp) = http.get(url).bearer_auth(&sess.controller_secret)
-        .timeout(Duration::from_millis(450)).send().await else { return Vec::new() };
+        .timeout(Duration::from_millis(1500)).send().await else { return Vec::new() };
     let Ok(body) = resp.json::<MihomoConnectionsResp>().await else { return Vec::new() };
     stale_ids(body.connections.unwrap_or_default(), sess, scope)
 }
@@ -2971,8 +3669,8 @@ fn spawn_mihomo_direct(
         .arg(home_dir)
         .arg("-f")
         .arg(config_path)
-        // Cap Go GC heap so mihomo.exe stays ~35-70 MB even with 140k+ rulesets
-        .env("GOMEMLIMIT", "96MiB")
+        // Cap Go GC heap while leaving headroom for 16 `.mrs` rule-sets & concurrent streams.
+        .env("GOMEMLIMIT", if cfg!(target_os = "android") { "128MiB" } else { "160MiB" })
         .env("GOGC", "40")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
@@ -3109,17 +3807,41 @@ fn fill_os_random(dst: &mut [u8]) -> bool {
     }
 }
 
-fn generate_secret() -> String {
+fn generate_secret() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     if fill_os_random(&mut bytes) {
-        return format!("orbsi-{}", crate::core_binary::digest_to_hex(&bytes));
+        return Ok(format!("orbsi-{}", crate::core_binary::digest_to_hex(&bytes)));
     }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let fallback = format!("orbsi-{:x}-{:x}", std::process::id(), nanos);
-    format!("orbsi-{}", crate::core_binary::sha256_hex(fallback.as_bytes()))
+    Err("系统安全随机数生成器不可用，无法安全启动内核".to_string())
+}
+
+/// Removes orphaned temporary `probe-*` / `nodes-*` directories left behind in `runtime_dir`
+/// if a previous process crashed mid-probe or mid-validation.
+fn cleanup_stale_runtime_temp_dirs(runtime_dir: &Path) {
+    let Ok(entries) = fs::read_dir(runtime_dir) else {
+        return;
+    };
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(600))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !(name_str.starts_with("probe-") || name_str.starts_with("nodes-")) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        if meta.modified().map(|m| m <= cutoff).unwrap_or(true) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn cleanup_empty_geodb_files(home_dir: &Path) {
@@ -3148,86 +3870,89 @@ fn format_mihomo_log_summary(path: &Path) -> String {
     summarize_mihomo_log_text(raw)
 }
 
+/// Closed static allowlist classifier for Mihomo startup/runtime logs.
+/// NEVER returns raw substrings from `mihomo.log` so IPs, `x509:` hostnames, node names,
+/// subscription URLs, and credentials can never leak into UI error banners.
 fn summarize_mihomo_log_text(raw: &str) -> String {
-    let mut urgent: Vec<String> = Vec::new();
-    let mut info: Vec<String> = Vec::new();
+    let mut port_conflict = false;
+    let mut tun_perm_err = false;
+    let mut geo_or_ruleset = false;
+    let mut dns_err = false;
+    let mut config_err = false;
+    let mut had_any_line = false;
 
     for raw_line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let cleaned = strip_mihomo_time_prefix(raw_line);
-        let lower = cleaned.to_ascii_lowercase();
-        // A controller or dial error may quote a subscription URL, visited host, node name, or IP.
-        // Suppress the whole line rather than leaking sensitive routing details into UI banners.
-        let sensitive = [
-            "://", "password", "uuid", "token", "secret", "authorization", "short-id",
-            "private-key", "public-key", "bearer ", "subscription-userinfo", "api-key",
-            "[tcp] ", "[udp] ", "[dns] ", " --> ", "dial tcp ", "dial udp ", "lookup ",
-            "proxy '", "proxy \"",
-        ]
-        .iter()
-        .any(|key| lower.contains(key));
-        let formatted = if sensitive {
-            "内核配置或连接异常（敏感信息已隐藏）".to_string()
-        } else {
-            format_compact_log_line(cleaned)
-        };
-        if lower.contains("level=fatal")
-            || lower.contains("level=error")
-            || lower.contains("level=warning")
-            || lower.contains("fatal")
-            || lower.contains("error")
+        had_any_line = true;
+        let lower = raw_line.to_ascii_lowercase();
+        if lower.contains("address already in use")
+            || lower.contains("only one usage of each socket address")
+            || lower.contains("failed to bind")
+            || (lower.contains("listen tcp") && lower.contains("error"))
         {
-            urgent.push(formatted);
-        } else if !cleaned.contains("\"[TCP] ")
-            && !cleaned.contains("\"[UDP] ")
-            && !cleaned.contains("\"[DNS] ")
+            port_conflict = true;
+        }
+        if lower.contains("wintun")
+            || lower.contains("utun")
+            || lower.contains("create tun")
+            || lower.contains("start tun")
+            || lower.contains("tun interface")
+            || lower.contains("operation not permitted")
+            || lower.contains("permission denied")
+            || lower.contains("access is denied")
         {
-            info.push(formatted);
+            tun_perm_err = true;
+        }
+        if lower.contains("mmdb")
+            || lower.contains("geodata")
+            || lower.contains("geoip")
+            || lower.contains("geosite")
+            || (lower.contains("rule-set") && lower.contains("not found"))
+            || (lower.contains("ruleset") && lower.contains("error"))
+        {
+            geo_or_ruleset = true;
+        }
+        if lower.contains("dns server")
+            || lower.contains("invalid dns")
+            || lower.contains("dns listen")
+        {
+            dns_err = true;
+        }
+        if lower.contains("parse config")
+            || lower.contains("unmarshal")
+            || lower.contains("yaml:")
+            || lower.contains("invalid config")
+            || lower.contains("unknown rule")
+            || lower.contains("invalid rule")
+            || (lower.contains("proxy") && lower.contains("invalid"))
+        {
+            config_err = true;
         }
     }
 
-    let picked: Vec<String> = if !urgent.is_empty() {
-        let start = urgent.len().saturating_sub(3);
-        urgent[start..].to_vec()
+    if !had_any_line {
+        return String::new();
+    }
+    let mut reasons: Vec<&'static str> = Vec::new();
+    if port_conflict {
+        reasons.push("本地监听端口被占用，请更换端口或关闭冲突软件");
+    }
+    if tun_perm_err {
+        reasons.push("创建 TUN 虚拟网卡失败（权限不足或驱动异常），请检查权限服务");
+    }
+    if config_err {
+        reasons.push("配置文件格式异常，请检查订阅内容或自定义规则");
+    }
+    if geo_or_ruleset {
+        reasons.push("规则集或地理数据库文件异常，请重试或重置内置规则");
+    }
+    if dns_err {
+        reasons.push("内核 DNS 配置异常，建议开启「内置安全 DNS」后重试");
+    }
+    if reasons.is_empty() {
+        "内核运行异常（敏感信息已隐藏，可重试或检查配置）".to_string()
     } else {
-        let start = info.len().saturating_sub(2);
-        info[start..].to_vec()
-    };
-
-    let joined = picked.join(" | ");
-    let mut out = String::new();
-    for (i, ch) in joined.chars().enumerate() {
-        if i >= 220 {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
+        reasons.join("；")
     }
-    out
-}
-
-fn strip_mihomo_time_prefix(line: &str) -> &str {
-    if let Some(rest) = line.strip_prefix("time=\"")
-        && let Some(end_quote) = rest.find('"') {
-            return rest[end_quote + 1..].trim_start();
-        }
-    line
-}
-
-fn format_compact_log_line(line: &str) -> String {
-    if let Some(msg_idx) = line.find("msg=") {
-        let level = line[..msg_idx]
-            .split_whitespace()
-            .find_map(|tok| tok.strip_prefix("level="))
-            .unwrap_or("");
-        let msg = line[msg_idx + 4..].trim().trim_matches('"');
-        if !level.is_empty() && !msg.is_empty() {
-            return format!("[{level}] {msg}");
-        }
-        if !msg.is_empty() {
-            return msg.to_string();
-        }
-    }
-    line.to_string()
 }
 
 fn subscription_info(headers: &reqwest::header::HeaderMap) -> SubscriptionInfo {
@@ -3397,31 +4122,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mode_switch_retires_only_verification_connections_on_the_superseded_outlet() {
+    async fn mode_switch_retires_superseded_outlets_without_split_brain_and_preserves_lan() {
         let (engine, _dir, _listener) = mock_engine().await;
         let mut sess = engine.active_session().await.unwrap();
         let endpoint = crate::global_rules::CHALLENGE_HOST;
-        let list = || {
-            [
-                ("widget", "CHALLENGES.Cloudflare.com.", "Orbsi-AI-2"),
-                ("global", endpoint, "GLOBAL"),
-                ("direct", endpoint, "DIRECT"),
-                ("daily", endpoint, "PROXY"),
-                ("unrelated", "challenges.cloudflare.com.example.org", "GLOBAL"),
-                ("site", "www.cloudflare.com", "Orbsi-AI-2"),
-                ("download", "download.example.org", "GLOBAL"),
-            ].into_iter().map(|(id, host, outlet)| MihomoConnItem {
-                id: id.into(),
-                chains: Some(vec![outlet.into()]),
-                metadata: MihomoConnMetadata { host: host.into(), ..Default::default() },
+        let mk = |id: &str, host: &str, ip: &str, outlet: &str| MihomoConnItem {
+            id: id.into(),
+            chains: Some(vec![outlet.into()]),
+            metadata: MihomoConnMetadata {
+                host: host.into(),
+                destination_ip: ip.into(),
                 ..Default::default()
-            }).collect()
+            },
+            ..Default::default()
         };
-        let rule = || Cleanup::Mode(ProxyMode::Rule);
-        assert_eq!(stale_ids(list(), &sess, rule()), ["direct"]);
+        let list = || {
+            vec![
+                mk("lan-nas", "nas.lan", "192.168.1.50", "DIRECT"),
+                mk("ts-box", "dev.tailnet.ts.net", "100.64.0.10", "DIRECT"),
+                mk("cn-direct", "www.baidu.com", "110.242.68.66", "DIRECT"),
+                mk("widget-ai", endpoint, "198.18.0.5", "Orbsi-AI-2"),
+                mk("ai-claude", "claude.ai", "198.18.0.6", "Orbsi-AI-2"),
+                mk("daily-gh", "github.com", "198.18.0.7", "PROXY"),
+                mk("global-dl", "download.example.org", "198.18.0.8", "GLOBAL"),
+            ]
+        };
         sess.ai_group = Some("Orbsi-AI-2".into());
-        assert_eq!(stale_ids(list(), &sess, rule()), ["global", "direct"]);
-        assert_eq!(stale_ids(list(), &sess, Cleanup::Mode(ProxyMode::Global)), ["widget", "direct"]);
+
+        // Rule -> Global: retire non-LAN DIRECT (cn-direct) & AI group (widget-ai, ai-claude) so
+        // everything unifies onto PROXY without AI/Cloudflare split-brain; keep LAN & daily-gh!
+        sess.mode = ProxyMode::Rule;
+        assert_eq!(
+            stale_ids(list(), &sess, Cleanup::Mode(ProxyMode::Global)),
+            vec!["cn-direct", "widget-ai", "ai-claude"]
+        );
+
+        // Global -> Rule: retire non-LAN DIRECT, GLOBAL, and Safe-Global PROXY flows so CN returns
+        // to DIRECT and AI moves to Orbsi-AI-2 without split-brain; keep LAN intact!
+        sess.mode = ProxyMode::Global;
+        assert_eq!(
+            stale_ids(list(), &sess, Cleanup::Mode(ProxyMode::Rule)),
+            vec!["cn-direct", "widget-ai", "ai-claude", "daily-gh", "global-dl"]
+        );
+
+        // Direct -> Rule: retire non-LAN DIRECT + GLOBAL, keep LAN intact!
+        sess.mode = ProxyMode::Direct;
+        assert_eq!(
+            stale_ids(list(), &sess, Cleanup::Mode(ProxyMode::Rule)),
+            vec!["cn-direct", "global-dl"]
+        );
+
+        // Any -> Direct: retire all proxied flows, keep DIRECT (LAN + CN) intact!
+        assert_eq!(
+            stale_ids(list(), &sess, Cleanup::Mode(ProxyMode::Direct)),
+            vec!["widget-ai", "ai-claude", "daily-gh", "global-dl"]
+        );
     }
 
     #[test]
@@ -3447,7 +4202,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         engine.inner.lock().await.session = Some(ActiveSession {
             controller_addr: listener.local_addr().unwrap().to_string(),
-            controller_secret: "test".into(), primary_group: "PROXY".into(),
+            controller_secret: "test".into(), mode: ProxyMode::Rule, primary_group: "PROXY".into(),
             ai_group: None, ai_node_map: HashMap::new(),
             active_primary_node: None, active_ai_node: None,
             proxy_fingerprints: HashMap::new(),
@@ -3517,13 +4272,14 @@ mod tests {
             assert!(req.starts_with("PUT /proxies/Orbsi-AI "));
             assert!(req.ends_with(r#"{"name":"Shared [AI]"}"#));
             assert!(answer(&listener, 204, "").await.starts_with("POST /cache/dns/flush "));
+            assert!(answer(&listener, 200, r#"{"connections":[]}"#).await.starts_with("GET /connections "));
         };
         let (_, res) = tokio::join!(mock, engine.select_ai_node(0, "Claude US", "Shared"));
         res.unwrap();
     }
 
     #[tokio::test]
-    async fn switching_a_shared_node_never_closes_the_other_selectors_connections() {
+    async fn switching_a_shared_node_flushes_dns_before_closing_and_never_touches_other_selector() {
         let (engine, _dir, listener) = mock_engine().await;
         {
             let mut state = engine.inner.lock().await;
@@ -3538,11 +4294,16 @@ mod tests {
             {"id":"other","chains":["shared","Custom"]},
             {"id":"new","chains":["next","Orbsi-AI-2"]}
         ]}"#;
+        let straggler = r#"{"connections":[{"id":"ai-late","chains":["shared","Orbsi-AI-2"]},{"id":"new","chains":["next","Orbsi-AI-2"]}]}"#;
         let mock = async {
             assert!(answer(&listener, 200, connections).await.starts_with("GET /connections "));
             assert!(answer(&listener, 204, "").await.starts_with("PUT /proxies/Orbsi-AI-2 "));
-            assert!(answer(&listener, 204, "").await.starts_with("DELETE /connections/ai "));
+            // DNS flush MUST happen strictly BEFORE closing old sockets so browser reconnects hit new GeoDNS!
             assert!(answer(&listener, 204, "").await.starts_with("POST /cache/dns/flush "));
+            assert!(answer(&listener, 204, "").await.starts_with("DELETE /connections/ai "));
+            // Post-PUT straggler sweep closes late socket on old node without touching `new`.
+            assert!(answer(&listener, 200, straggler).await.starts_with("GET /connections "));
+            assert!(answer(&listener, 204, "").await.starts_with("DELETE /connections/ai-late "));
         };
         let (_, result) = tokio::join!(mock, engine.select_ai_node(0, "shared", "next"));
         result.unwrap();
@@ -3551,9 +4312,10 @@ mod tests {
             assert!(answer(&listener, 200, connections).await.starts_with("GET /connections "));
             assert!(answer(&listener, 204, "").await.starts_with("PUT /proxies/PROXY "));
             assert!(answer(&listener, 204, "").await.starts_with("PUT /proxies/GLOBAL "));
+            assert!(answer(&listener, 204, "").await.starts_with("POST /cache/dns/flush "));
             assert!(answer(&listener, 204, "").await.starts_with("DELETE /connections/daily "));
             assert!(answer(&listener, 204, "").await.starts_with("DELETE /connections/global "));
-            assert!(answer(&listener, 204, "").await.starts_with("POST /cache/dns/flush "));
+            assert!(answer(&listener, 200, r#"{"connections":[]}"#).await.starts_with("GET /connections "));
             assert!(answer(&listener, 200, "{}").await.starts_with("GET /providers/rules "));
         };
         let (_, result) = tokio::join!(mock, engine.select_node(0, "shared", "next"));
@@ -3561,14 +4323,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn both_probe_paths_confirm_timeout_once_but_skip_other_errors() {
+    async fn single_probe_confirms_both_timeout_and_failed_while_batch_only_retries_timeout() {
         let (engine, _dir, listener) = mock_engine().await;
         let session = engine.active_session().await.unwrap();
         for batch in [false, true] {
             for status in [504, 503] {
+                let retries_alternate = !batch || status == 504;
                 let mock = async {
                     assert!(answer(&listener, status, "{}").await.contains(PRIMARY_TARGET));
-                    if status == 504 {
+                    if retries_alternate {
                         assert!(answer(&listener, 200, r#"{"delay":17}"#).await.contains(ALTERNATE_TARGET));
                     }
                 };
@@ -3582,7 +4345,7 @@ mod tests {
                     events[0].1
                 };
                 let (_, got) = tokio::join!(mock, probe);
-                assert_eq!(got, if status == 504 { Ok(17) } else { Err(DelayError::Failed) });
+                assert_eq!(got, if retries_alternate { Ok(17) } else { Err(DelayError::Failed) });
             }
         }
     }
@@ -3729,6 +4492,7 @@ mod tests {
         engine.inner.lock().await.session = Some(ActiveSession {
             controller_addr: "127.0.0.1:9".into(),
             controller_secret: "test".into(),
+            mode: ProxyMode::Rule,
             primary_group: "test".into(),
             ai_group: None,
             ai_node_map: HashMap::new(),
@@ -3806,14 +4570,31 @@ mod tests {
     }
 
     #[test]
-    fn summarizes_mihomo_log_stripping_timestamps_and_prioritizing_warnings() {
+    fn summarizes_mihomo_log_using_closed_allowlist_without_raw_echo() {
         let sample = concat!(
             "time=\"2026-12-05T11:25:46.092829300+08:00\" level=info msg=\"Start initial configuration in progress\"\n",
             "time=\"2026-12-05T11:25:46.101463600+08:00\" level=info msg=\"Geodata Loader mode: memconservative\"\n",
             "time=\"2026-12-05T11:25:46.103986600+08:00\" level=warning msg=\"MMDB invalid, remove and download\"\n"
         );
         let summary = summarize_mihomo_log_text(sample);
-        assert_eq!(summary, "[warning] MMDB invalid, remove and download");
+        assert!(
+            summary.contains("规则集或地理数据库"),
+            "expected closed allowlist classification for MMDB error, got: {summary}"
+        );
+        assert!(!summary.contains("MMDB"), "raw English log line must not echo verbatim: {summary}");
+
+        let cert_leak = "level=error msg=\"x509: certificate is valid for secret-corp.example, not node-01.vip\"";
+        let cert_sum = summarize_mihomo_log_text(cert_leak);
+        assert!(!cert_sum.contains("secret-corp.example"));
+        assert!(!cert_sum.contains("node-01.vip"));
+
+        let tcp_leak = "level=error msg=\"read tcp 192.168.1.9:51234->203.0.113.8:443: connectex: connection reset\"";
+        let tcp_sum = summarize_mihomo_log_text(tcp_leak);
+        assert!(!tcp_sum.contains("192.168.1.9"));
+        assert!(!tcp_sum.contains("203.0.113.8"));
+
+        let bind_err = "level=fatal msg=\"listen tcp 127.0.0.1:7897: bind: address already in use\"";
+        assert!(summarize_mihomo_log_text(bind_err).contains("端口被占用"));
     }
 
     #[test]
@@ -3945,8 +4726,8 @@ mod tests {
 
     #[test]
     fn secret_is_high_entropy_and_log_summary_hides_dial_warnings() {
-        let s1 = generate_secret();
-        let s2 = generate_secret();
+        let s1 = generate_secret().expect("OS CSPRNG should succeed");
+        let s2 = generate_secret().expect("OS CSPRNG should succeed");
         assert!(s1.starts_with("orbsi-"));
         assert_eq!(s1.len(), "orbsi-".len() + 64);
         assert_ne!(s1, s2);
@@ -4248,5 +5029,199 @@ rules:
         };
         let (_, res) = tokio::join!(mock, engine.close_all_connections());
         res.unwrap();
+    }
+
+    #[tokio::test]
+    async fn in_memory_log_ring_splits_ai_vs_daily_errors_and_serves_recent_traces() {
+        let shared = LogStreamShared::new();
+        shared.connected_once.store(true, Ordering::Release);
+        shared.push(
+            "info".into(),
+            "[TCP] 198.18.0.1:50001 --> claude.ai:443 match RuleSet(orbsi_ai_domains) using Orbsi-AI[US-AI]".into(),
+        );
+        shared.push(
+            "warning".into(),
+            "[TCP] dial Orbsi-AI (match RuleSet/orbsi_ai_domains) 198.18.0.1:50002 --> api.anthropic.com:443 error: i/o timeout".into(),
+        );
+        shared.push(
+            "warning".into(),
+            "[TCP] dial Daily (match Match) 198.18.0.1:50003 --> example.org:443 error: connection refused".into(),
+        );
+        #[cfg(not(target_os = "android"))]
+        {
+            let (errs, next_seq) = shared.sample_errors(0, Some("Orbsi-AI")).unwrap();
+            assert_eq!(next_seq, 3);
+            assert_eq!(errs.ai_proxy_routes, 1);
+            assert_eq!(errs.ai_proxy_failures, 1);
+            assert_eq!(errs.proxy_routes, 0);
+            assert_eq!(errs.proxy_failures, 1);
+            let (errs2, _) = shared.sample_errors(next_seq, Some("Orbsi-AI")).unwrap();
+            assert_eq!(errs2, Errors::default());
+        }
+        let traces = shared.recent_traces(10);
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].host, "claude.ai");
+        assert_eq!(traces[0].outbound, "US-AI");
+    }
+
+    #[tokio::test]
+    async fn active_stream_guard_detects_advancing_sse_bytes_per_outlet() {
+        let (engine, _dir, listener) = mock_engine().await;
+        {
+            let mut g = engine.inner.lock().await;
+            g.session.as_mut().unwrap().ai_group = Some("Orbsi-AI".into());
+        }
+        let first = r#"{"connections":[
+            {"id":"ai-sse","chains":["US-AI","Orbsi-AI"],"upload":1024,"download":4096},
+            {"id":"daily-idle","chains":["JP-01","PROXY"],"upload":200,"download":200}
+        ]}"#;
+        let second = r#"{"connections":[
+            {"id":"ai-sse","chains":["US-AI","Orbsi-AI"],"upload":1024,"download":8192},
+            {"id":"daily-idle","chains":["JP-01","PROXY"],"upload":200,"download":200}
+        ]}"#;
+        // AI outlet has an advancing SSE stream -> protected (`true`), while daily outlet is idle (`false`).
+        let mock = async {
+            assert!(answer(&listener, 200, first).await.starts_with("GET /connections "));
+            assert!(answer(&listener, 200, second).await.starts_with("GET /connections "));
+            assert!(answer(&listener, 200, first).await.starts_with("GET /connections "));
+            assert!(answer(&listener, 200, second).await.starts_with("GET /connections "));
+        };
+        let check = async {
+            assert!(engine.has_advancing_proxy_flow(0, true).await);
+            assert!(!engine.has_advancing_proxy_flow(0, false).await);
+        };
+        tokio::join!(mock, check);
+    }
+
+    #[test]
+    fn non_lan_and_non_loopback_mixed_cleanups_target_exact_connections() {
+        let sess = ActiveSession {
+            controller_addr: "127.0.0.1:0".into(),
+            controller_secret: "t".into(),
+            mode: ProxyMode::Rule,
+            primary_group: "PROXY".into(),
+            ai_group: None,
+            ai_node_map: HashMap::new(),
+            active_primary_node: None,
+            active_ai_node: None,
+            proxy_fingerprints: HashMap::new(),
+            core_version: "t".into(),
+            using_helper: false,
+            helper_port: None,
+            home_dir: std::path::PathBuf::new(),
+            config_path: std::path::PathBuf::new(),
+            log_path: std::path::PathBuf::new(),
+        };
+        let valid: HashSet<String> = ["PROXY".into()].into_iter().collect();
+        let conns = vec![
+            MihomoConnItem {
+                id: "lan-direct".into(),
+                chains: Some(vec!["DIRECT".into()]),
+                metadata: MihomoConnMetadata {
+                    conn_type: "Tun".into(),
+                    source_ip: "198.18.0.1".into(),
+                    host: "printer.lan".into(),
+                    destination_ip: "192.168.1.9".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            MihomoConnItem {
+                id: "cn-direct".into(),
+                chains: Some(vec!["DIRECT".into()]),
+                metadata: MihomoConnMetadata {
+                    conn_type: "Tun".into(),
+                    source_ip: "198.18.0.1".into(),
+                    host: "www.baidu.com".into(),
+                    destination_ip: "110.242.68.66".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            MihomoConnItem {
+                id: "lan-mixed-client".into(),
+                chains: Some(vec!["JP-01".into(), "PROXY".into()]),
+                metadata: MihomoConnMetadata {
+                    conn_type: "HTTP".into(),
+                    source_ip: "192.168.1.42".into(),
+                    host: "example.org".into(),
+                    destination_ip: "93.184.216.34".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            MihomoConnItem {
+                id: "local-mixed-client".into(),
+                chains: Some(vec!["JP-01".into(), "PROXY".into()]),
+                metadata: MihomoConnMetadata {
+                    conn_type: "HTTP".into(),
+                    source_ip: "127.0.0.1".into(),
+                    host: "example.org".into(),
+                    destination_ip: "93.184.216.34".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+        let non_lan = stale_ids(
+            conns.clone(),
+            &sess,
+            Cleanup::Reload(ReloadCleanupPlan {
+                mode: ReloadPlanMode::NonLan,
+                valid_groups: &valid,
+                preserve_ai_group: None,
+                ai_domains: &[],
+                user_rules: &[],
+            }),
+        );
+        assert_eq!(non_lan, vec!["cn-direct", "lan-mixed-client", "local-mixed-client"]);
+        let non_loopback = stale_ids(
+            conns,
+            &sess,
+            Cleanup::Reload(ReloadCleanupPlan {
+                mode: ReloadPlanMode::NonLoopbackMixed,
+                valid_groups: &valid,
+                preserve_ai_group: None,
+                ai_domains: &[],
+                user_rules: &[],
+            }),
+        );
+        assert_eq!(non_loopback, vec!["lan-mixed-client"]);
+    }
+
+    #[test]
+    fn connection_traces_populate_chains_ai_flag_sni_and_dst_ip() {
+        let raw = vec![MihomoConnItem {
+            id: "c-ai".into(),
+            upload: 1024,
+            download: 4096,
+            chains: Some(vec!["US-AI-01".into(), "Orbsi-AI".into()]),
+            rule: "RULE-SET".into(),
+            rule_payload: "orbsi_ai_domains".into(),
+            metadata: MihomoConnMetadata {
+                network: "tcp".into(),
+                host: "api.anthropic.com".into(),
+                sniff_host: "api.anthropic.com".into(),
+                destination_ip: "160.79.104.10".into(),
+                destination_port: "443".into(),
+                process: "Claude".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let traces = parse_connection_traces(raw, 20);
+        assert_eq!(traces.len(), 1);
+        let t = &traces[0];
+        assert!(t.is_ai);
+        assert!(!t.is_direct && !t.is_reject);
+        assert_eq!(t.chains, vec!["US-AI-01", "Orbsi-AI"]);
+        assert_eq!(t.sniff_host, "api.anthropic.com");
+        assert_eq!(t.dst_ip, "160.79.104.10");
+
+        let log_line = r#"time="2026-04-01T12:00:00Z" level=info msg="[TCP] 198.18.0.1:50000 --> gemini.google.com:443 match RuleSet(orbsi_ai_domains) using Orbsi-AI[US-AI-01]""#;
+        let parsed = parse_single_log_routing_line(log_line, 0).expect("log line parsed");
+        assert!(parsed.is_ai);
+        assert_eq!(parsed.outbound, "US-AI-01");
+        assert_eq!(parsed.chains, vec!["US-AI-01", "Orbsi-AI"]);
     }
 }

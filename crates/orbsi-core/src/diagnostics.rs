@@ -48,71 +48,106 @@ pub struct Errors {
     pub proxy_failures: u32,
     pub proxy_routes: u32,
     pub direct_routes: u32,
+    #[serde(default)]
+    pub ai_proxy_failures: u32,
+    #[serde(default)]
+    pub ai_proxy_routes: u32,
 }
 
 impl Errors {
+    pub(crate) fn ingest_event(&mut self, level: &str, payload: &str, ai_group: Option<&str>) {
+        let warning = matches!(
+            level.trim().to_ascii_lowercase().as_str(),
+            "warning" | "warn" | "error" | "fatal"
+        );
+        let ai_lower = ai_group.map(str::to_ascii_lowercase);
+        if !warning {
+            if let Some((route, chain)) = payload.rsplit_once(" using ")
+                && route.contains(" --> ")
+                && !route.contains("mihomo --> ")
+            {
+                let chain = chain.trim().trim_end_matches('"');
+                if chain == "DIRECT" || chain.ends_with("[DIRECT]") {
+                    self.direct_routes += 1;
+                } else if !chain.contains("REJECT") {
+                    let is_ai = ai_lower.as_deref().is_some_and(|ai| {
+                        let c_low = chain.to_ascii_lowercase();
+                        c_low == ai || c_low.starts_with(&format!("{ai}["))
+                    });
+                    if is_ai {
+                        self.ai_proxy_routes += 1;
+                    } else {
+                        self.proxy_routes += 1;
+                    }
+                }
+            }
+            return;
+        }
+        let line = payload.to_ascii_lowercase();
+        let timeout = line.contains("timeout")
+            || line.contains("deadline exceeded")
+            || line.contains("timed out");
+        let is_proxy_dial = line.contains("[tcp] dial ")
+            && !line.contains("dial direct ")
+            && !line.contains("dial reject");
+        if is_proxy_dial {
+            let is_ai_dial = ai_lower.as_deref().is_some_and(|ai| {
+                line.contains(&format!("dial {ai} ")) || line.contains(&format!("dial {ai}["))
+            });
+            let is_hard_failure = timeout
+                || line.contains("refused")
+                || line.contains("reset by peer")
+                || line.contains("eof")
+                || line.contains("tls")
+                || line.contains("handshake")
+                || line.contains("unreachable")
+                || line.contains("no route")
+                || line.contains("broken pipe")
+                || line.contains("connect failed")
+                || line.contains("no such host")
+                || line.contains("resolve");
+            if is_hard_failure {
+                if is_ai_dial {
+                    self.ai_proxy_failures += 1;
+                } else {
+                    if timeout {
+                        self.proxy_timeouts += 1;
+                    }
+                    self.proxy_failures += 1;
+                }
+            }
+        }
+        if line.contains("dns") || line.contains("resolve") || line.contains("no such host") {
+            self.dns += 1;
+        } else if line.contains("unreachable")
+            || line.contains("no route")
+            || line.contains("network is down")
+        {
+            self.unreachable += 1;
+        } else if line.contains("refused") || line.contains("reset by peer") {
+            self.refused_or_reset += 1;
+        } else if line.contains("tls") || line.contains("certificate") {
+            self.tls += 1;
+        } else if timeout {
+            self.timeout += 1;
+        } else {
+            self.other += 1;
+        }
+    }
+
     fn from_log(raw: &str) -> Self {
         let mut counts = Self::default();
         for line in raw.lines() {
-            let warning = ["level=warning", "level=error", "level=fatal"]
-                .iter()
-                .any(|level| line.contains(level));
-            if !warning {
-                if let Some((route, chain)) = line.rsplit_once(" using ")
-                    && route.contains(" --> ")
-                    && !route.contains("mihomo --> ")
-                {
-                    let chain = chain.trim_end_matches('"');
-                    if chain == "DIRECT" || chain.ends_with("[DIRECT]") {
-                        counts.direct_routes += 1;
-                    } else if !chain.contains("REJECT") {
-                        counts.proxy_routes += 1;
-                    }
-                }
-                continue;
-            }
-            let line = line.to_ascii_lowercase();
-            let timeout = line.contains("timeout")
-                || line.contains("deadline exceeded")
-                || line.contains("timed out");
-            let is_proxy_dial = line.contains("[tcp] dial ")
-                && !line.contains("dial direct ")
-                && !line.contains("dial reject");
-            if is_proxy_dial {
-                if timeout {
-                    counts.proxy_timeouts += 1;
-                    counts.proxy_failures += 1;
-                } else if line.contains("refused")
-                    || line.contains("reset by peer")
-                    || line.contains("eof")
-                    || line.contains("tls")
-                    || line.contains("handshake")
-                    || line.contains("unreachable")
-                    || line.contains("no route")
-                    || line.contains("broken pipe")
-                    || line.contains("connect failed")
-                    || line.contains("no such host")
-                    || line.contains("resolve")
-                {
-                    counts.proxy_failures += 1;
-                }
-            }
-            if line.contains("dns") || line.contains("resolve") || line.contains("no such host") {
-                counts.dns += 1;
-            } else if line.contains("unreachable")
-                || line.contains("no route")
-                || line.contains("network is down")
-            {
-                counts.unreachable += 1;
-            } else if line.contains("refused") || line.contains("reset by peer") {
-                counts.refused_or_reset += 1;
-            } else if line.contains("tls") || line.contains("certificate") {
-                counts.tls += 1;
-            } else if timeout {
-                counts.timeout += 1;
+            let level = if line.contains("level=fatal") {
+                "fatal"
+            } else if line.contains("level=error") {
+                "error"
+            } else if line.contains("level=warning") {
+                "warning"
             } else {
-                counts.other += 1;
-            }
+                "info"
+            };
+            counts.ingest_event(level, line, None);
         }
         counts
     }
@@ -153,6 +188,7 @@ pub enum Reason {
     AdapterLost,
     NetworkReturned,
     ProxyTimeouts,
+    AiOutletTimeouts,
     Manual,
 }
 

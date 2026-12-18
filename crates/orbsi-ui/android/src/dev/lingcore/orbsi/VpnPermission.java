@@ -6,6 +6,8 @@ import android.net.VpnService;
 import android.os.Bundle;
 
 public final class VpnPermission extends Activity {
+    private boolean finished;
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         if (state != null) return;
@@ -19,12 +21,21 @@ public final class VpnPermission extends Activity {
         if (request == 1) finishRequest(result == RESULT_OK);
     }
 
+    @Override protected void onDestroy() {
+        if (!finished && isFinishing()) {
+            finishRequest(false);
+        }
+        super.onDestroy();
+    }
+
     private void finishRequest(boolean granted) {
+        if (finished) return;
+        finished = true;
         if (getIntent().getBooleanExtra("from_tile", false)) {
             OrbsiTileService.onVpnPermissionResult(this, granted);
         } else {
             OrbsiVpn.authorized(this, getIntent().getIntExtra("session", 0), granted);
         }
-        finish();
+        if (!isFinishing()) finish();
     }
 }

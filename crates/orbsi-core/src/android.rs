@@ -465,13 +465,30 @@ pub extern "system" fn Java_dev_lingcore_orbsi_OrbsiTileService_nativeDisconnect
     });
 }
 
-/// Keeps JNI tile entry points reachable through LTO and section GC in `libnsh.so`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_lingcore_orbsi_OrbsiVpn_nativeOnNetworkChanged(
+    mut env: JNIEnv,
+    _class: JClass,
+    ctx: JObject,
+) {
+    register_host(&mut env, &ctx);
+    let Ok(paths) = AppPaths::default_app() else {
+        return;
+    };
+    let engine = ProxyEngine::for_android_service(paths);
+    tile_runtime().spawn(async move {
+        engine.on_network_changed().await;
+    });
+}
+
+/// Keeps JNI entry points reachable through LTO and section GC in `libnsh.so`.
 pub fn keep_tile_jni_symbols() {
-    let ptrs: [usize; 4] = [
+    let ptrs: [usize; 5] = [
         Java_dev_lingcore_orbsi_OrbsiTileService_nativeQueryState as *const () as usize,
         Java_dev_lingcore_orbsi_OrbsiTileService_nativeQuerySubtitle as *const () as usize,
         Java_dev_lingcore_orbsi_OrbsiTileService_nativeConnect as *const () as usize,
         Java_dev_lingcore_orbsi_OrbsiTileService_nativeDisconnect as *const () as usize,
+        Java_dev_lingcore_orbsi_OrbsiVpn_nativeOnNetworkChanged as *const () as usize,
     ];
     std::hint::black_box(ptrs);
 }

@@ -93,6 +93,16 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
+[Registry]
+; Register orbsi:// and clash:// URI schemes (per-user or all-users via HKA).
+; All incoming deep links are gated by an explicit confirmation card inside Orbsi.
+Root: HKA; Subkey: "Software\Classes\orbsi"; ValueType: string; ValueName: ""; ValueData: "URL:Orbsi Protocol"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\orbsi"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\orbsi\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\clash"; ValueType: string; ValueName: ""; ValueData: "URL:Clash Subscription Protocol"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\clash"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\clash\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""
+
 [Run]
 ; Interactive install: optional Launch checkbox ticked by default
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent runasoriginaluser
@@ -100,6 +110,9 @@ Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchApp}"; Flags: nowait postin
 Filename: "{app}\{#AppExe}"; Flags: nowait skipifnotsilent runasoriginaluser
 
 [Code]
+var
+  HadHelperService: Boolean;
+
 procedure StopRunningOrbsi(const Dir: string);
 var
   ExePath: string;
@@ -110,15 +123,41 @@ begin
   begin
     Exec(ExePath, '--quit', Dir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
-  // Stop TUN helper service if installed so mihomo.exe / orbsi-helper.exe release cleanly
-  Exec(ExpandConstant('{sys}\sc.exe'), 'stop OrbsiTunHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(400);
+  // Detect and stop TUN helper service if installed so mihomo.exe / orbsi-helper.exe release cleanly
+  if Exec(ExpandConstant('{sys}\sc.exe'), 'query OrbsiTunHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+  begin
+    HadHelperService := True;
+    Exec(ExpandConstant('{sys}\sc.exe'), 'stop OrbsiTunHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(500);
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
+  HadHelperService := False;
   StopRunningOrbsi(ExpandConstant('{app}'));
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  HelperDir, SrcHelper, SrcCore: string;
+  ResultCode: Integer;
+begin
+  if (CurStep = ssPostInstall) and HadHelperService and IsAdminInstallMode then
+  begin
+    HelperDir := ExpandConstant('{commonpf64}\Orbsi\Helper');
+    SrcHelper := ExpandConstant('{app}\orbsi-helper.exe');
+    SrcCore := ExpandConstant('{app}\core\mihomo.exe');
+    if DirExists(HelperDir) then
+    begin
+      if FileExists(SrcHelper) then
+        FileCopy(SrcHelper, AddBackslash(HelperDir) + 'orbsi-helper.exe', False);
+      if FileExists(SrcCore) then
+        FileCopy(SrcCore, AddBackslash(HelperDir) + 'mihomo.exe', False);
+    end;
+    Exec(ExpandConstant('{sys}\sc.exe'), 'start OrbsiTunHelper', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

@@ -9,15 +9,16 @@
 //! - Every downloaded package is verified by byte length + SHA-256 before unpacking or running.
 
 use flate2::read::DeflateDecoder;
+use flate2::Crc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use crate::config::now_epoch_secs;
@@ -628,14 +629,32 @@ where
         let _ = fs::remove_file(target_path);
     }
 
+    let allow_loopback = loopback_http_allowed();
     let client = reqwest::Client::builder()
         .user_agent("Orbsi-Updater/1.0")
         .connect_timeout(Duration::from_secs(12))
+        .read_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            let downgraded = attempt
+                .previous()
+                .last()
+                .is_some_and(|prev| prev.scheme() == "https" && attempt.url().scheme() != "https");
+            if attempt.previous().len() >= 6
+                || downgraded
+                || crate::parser::validate_remote_http_url(attempt.url().as_str(), allow_loopback)
+                    .is_err()
+            {
+                attempt.error("更新下载重定向不安全或次数过多")
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
 
     let partial = target_path.with_extension("partial");
     let mut last_err = String::from("所有下载源均失败");
+    const MAX_DOWNLOAD_SECS: u64 = 600;
 
     for url in &urls {
         if cancel.load(Ordering::Relaxed) {
@@ -644,6 +663,7 @@ where
         }
         let _ = fs::remove_file(&partial);
         on_progress(0, asset.size);
+        let attempt_started = Instant::now();
 
         let resp = match client.get(url).send().await {
             Ok(r) if r.status().is_success() => r,
@@ -652,7 +672,7 @@ where
                 continue;
             }
             Err(e) => {
-                last_err = format!("连接下载源失败: {e}");
+                last_err = format!("连接下载源失败: {}", e.without_url());
                 continue;
             }
         };
@@ -672,6 +692,10 @@ where
                 failed = Some("已取消更新下载".to_string());
                 break;
             }
+            if attempt_started.elapsed() > Duration::from_secs(MAX_DOWNLOAD_SECS) {
+                failed = Some("更新包下载超时，正在切换备用源".to_string());
+                break;
+            }
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
                     received = received.saturating_add(chunk.len() as u64);
@@ -688,7 +712,7 @@ where
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    failed = Some(format!("下载中断: {e}"));
+                    failed = Some(format!("下载中断: {}", e.without_url()));
                     break;
                 }
             }
@@ -748,10 +772,28 @@ where
 struct ZipEntryMeta {
     name: String,
     compression: u16,
+    crc32: u32,
     compressed_size: u64,
     uncompressed_size: u64,
     local_header_offset: u64,
     external_attrs: u32,
+}
+
+struct StreamCrcWriter<W> {
+    inner: W,
+    crc: Crc,
+}
+
+impl<W: Write> Write for StreamCrcWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.crc.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn read_u16_le(buf: &[u8], off: usize) -> Result<u16, String> {
@@ -769,67 +811,71 @@ fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, String> {
 }
 
 fn is_windows_reserved_name(part: &str) -> bool {
-    let stem = part.split('.').next().unwrap_or(part).trim();
-    let upper = stem.to_ascii_uppercase();
-    if matches!(
-        upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) {
-        return true;
-    }
-    if upper.len() == 4
-        && (upper.starts_with("COM") || upper.starts_with("LPT"))
-        && upper.as_bytes()[3].is_ascii_digit()
-    {
-        return true;
-    }
-    false
+    crate::parser::is_windows_reserved_filename(part)
 }
 
-fn parse_zip_central_directory(data: &[u8]) -> Result<Vec<ZipEntryMeta>, String> {
-    if data.len() < 22 {
+fn parse_zip_central_directory_from_file(
+    file: &mut File,
+    file_len: u64,
+) -> Result<Vec<ZipEntryMeta>, String> {
+    if file_len < 22 {
         return Err("无效的 ZIP 压缩包".to_string());
     }
-    let search_start = data.len().saturating_sub(65_557);
+    let tail_len = file_len.min(65_557) as usize;
+    let tail_start = file_len - tail_len as u64;
+    file.seek(SeekFrom::Start(tail_start))
+        .map_err(|e| format!("读取 ZIP 结尾目录失败: {e}"))?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail)
+        .map_err(|e| format!("读取 ZIP 结尾目录失败: {e}"))?;
+
     let mut eocd_pos = None;
-    for i in (search_start..=data.len() - 22).rev() {
-        if &data[i..i + 4] == b"PK\x05\x06" {
-            let comment_len = read_u16_le(data, i + 20)? as usize;
-            if i + 22 + comment_len == data.len() {
+    for i in (0..=tail.len() - 22).rev() {
+        if &tail[i..i + 4] == b"PK\x05\x06" {
+            let comment_len = read_u16_le(&tail, i + 20)? as usize;
+            if i + 22 + comment_len == tail.len() {
                 eocd_pos = Some(i);
                 break;
             }
         }
     }
     let eocd = eocd_pos.ok_or_else(|| "ZIP 缺少中央目录结束标记".to_string())?;
-    let total_entries = read_u16_le(data, eocd + 10)? as usize;
-    let cd_size = read_u32_le(data, eocd + 12)? as usize;
-    let cd_offset = read_u32_le(data, eocd + 16)? as usize;
+    let total_entries = read_u16_le(&tail, eocd + 10)? as usize;
+    let cd_size = u64::from(read_u32_le(&tail, eocd + 12)?);
+    let cd_offset = u64::from(read_u32_le(&tail, eocd + 16)?);
 
     if total_entries == 0 || total_entries > MAX_ZIP_ENTRIES {
         return Err(format!("ZIP 文件条目数异常（{total_entries}）"));
     }
-    if cd_offset.saturating_add(cd_size) > data.len() {
+    const MAX_CD_BYTES: u64 = 16 * 1024 * 1024;
+    if cd_size > MAX_CD_BYTES || cd_offset.saturating_add(cd_size) > file_len {
         return Err("ZIP 中央目录越界".to_string());
     }
 
+    file.seek(SeekFrom::Start(cd_offset))
+        .map_err(|e| format!("定位 ZIP 中央目录失败: {e}"))?;
+    let mut cd = vec![0u8; cd_size as usize];
+    file.read_exact(&mut cd)
+        .map_err(|e| format!("读取 ZIP 中央目录失败: {e}"))?;
+
     let mut entries = Vec::with_capacity(total_entries);
-    let mut pos = cd_offset;
+    let mut pos = 0usize;
     for _ in 0..total_entries {
-        if pos + 46 > data.len() || &data[pos..pos + 4] != b"PK\x01\x02" {
+        if pos + 46 > cd.len() || &cd[pos..pos + 4] != b"PK\x01\x02" {
             return Err("ZIP 中央目录条目损坏".to_string());
         }
-        let compression = read_u16_le(data, pos + 10)?;
-        let compressed_size = u64::from(read_u32_le(data, pos + 20)?);
-        let uncompressed_size = u64::from(read_u32_le(data, pos + 24)?);
-        let name_len = read_u16_le(data, pos + 28)? as usize;
-        let extra_len = read_u16_le(data, pos + 30)? as usize;
-        let comment_len = read_u16_le(data, pos + 32)? as usize;
-        let external_attrs = read_u32_le(data, pos + 38)?;
-        let local_header_offset = u64::from(read_u32_le(data, pos + 42)?);
+        let compression = read_u16_le(&cd, pos + 10)?;
+        let crc32 = read_u32_le(&cd, pos + 16)?;
+        let compressed_size = u64::from(read_u32_le(&cd, pos + 20)?);
+        let uncompressed_size = u64::from(read_u32_le(&cd, pos + 24)?);
+        let name_len = read_u16_le(&cd, pos + 28)? as usize;
+        let extra_len = read_u16_le(&cd, pos + 30)? as usize;
+        let comment_len = read_u16_le(&cd, pos + 32)? as usize;
+        let external_attrs = read_u32_le(&cd, pos + 38)?;
+        let local_header_offset = u64::from(read_u32_le(&cd, pos + 42)?);
 
         let name_end = pos + 46 + name_len;
-        let name_bytes = data
+        let name_bytes = cd
             .get(pos + 46..name_end)
             .ok_or_else(|| "ZIP 条目文件名越界".to_string())?;
         let name = String::from_utf8_lossy(name_bytes).replace('\\', "/");
@@ -837,6 +883,7 @@ fn parse_zip_central_directory(data: &[u8]) -> Result<Vec<ZipEntryMeta>, String>
         entries.push(ZipEntryMeta {
             name,
             compression,
+            crc32,
             compressed_size,
             uncompressed_size,
             local_header_offset,
@@ -849,8 +896,9 @@ fn parse_zip_central_directory(data: &[u8]) -> Result<Vec<ZipEntryMeta>, String>
     Ok(entries)
 }
 
-/// Safely unpacks a verified portable ZIP into `stage_dir`, stripping a single common top-level
-/// directory (e.g. `Orbsi/`), never touching `data/`, and verifying `orbsi.exe` is present.
+/// Safely unpacks a verified portable ZIP into `stage_dir` in streaming O(1) memory,
+/// verifying per-entry CRC-32, rejecting symlink stage directories, stripping a single common
+/// top-level directory (e.g. `Orbsi/`), never touching `data/`, and verifying `orbsi.exe`.
 pub fn unpack_portable_zip(zip_path: &Path, stage_dir: &Path) -> Result<(), String> {
     let zip_len = fs::metadata(zip_path)
         .map_err(|e| format!("读取便携版更新包元数据失败: {e}"))?
@@ -858,8 +906,16 @@ pub fn unpack_portable_zip(zip_path: &Path, stage_dir: &Path) -> Result<(), Stri
     if zip_len == 0 || zip_len > MAX_PACKAGE_BYTES {
         return Err("便携版更新包体积超出安全限制".to_string());
     }
-    let data = fs::read(zip_path).map_err(|e| format!("读取便携版更新包失败: {e}"))?;
-    let entries = parse_zip_central_directory(&data)?;
+    if let Ok(stage_meta) = fs::symlink_metadata(stage_dir) {
+        if stage_meta.file_type().is_symlink() {
+            return Err("临时解压目录不允许为符号链接".to_string());
+        }
+        fs::remove_dir_all(stage_dir)
+            .map_err(|e| format!("清理旧的临时解压目录失败: {e}"))?;
+    }
+    let mut zip_file =
+        File::open(zip_path).map_err(|e| format!("打开便携版更新包失败: {e}"))?;
+    let entries = parse_zip_central_directory_from_file(&mut zip_file, zip_len)?;
 
     // Determine if all entries share a single non-empty root directory (e.g. "Orbsi/...")
     let mut top_dirs: HashSet<String> = HashSet::new();
@@ -883,10 +939,6 @@ pub fn unpack_portable_zip(zip_path: &Path, stage_dir: &Path) -> Result<(), Stri
         None
     };
 
-    if stage_dir.exists() {
-        fs::remove_dir_all(stage_dir)
-            .map_err(|e| format!("清理旧的临时解压目录失败: {e}"))?;
-    }
     fs::create_dir_all(stage_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
 
     let mut total_unpacked: u64 = 0;
@@ -962,38 +1014,55 @@ pub fn unpack_portable_zip(zip_path: &Path, stage_dir: &Path) -> Result<(), Stri
             return Err("更新包解压总大小超出安全限制".to_string());
         }
 
-        let lh = e.local_header_offset as usize;
-        if lh + 30 > data.len() || &data[lh..lh + 4] != b"PK\x03\x04" {
+        if e.local_header_offset.saturating_add(30) > zip_len {
             return Err(format!("ZIP 本地文件头损坏: {}", e.name));
         }
-        let lh_name_len = read_u16_le(&data, lh + 26)? as usize;
-        let lh_extra_len = read_u16_le(&data, lh + 28)? as usize;
-        let data_start = lh + 30 + lh_name_len + lh_extra_len;
-        let data_end = data_start.saturating_add(e.compressed_size as usize);
-        let payload = data
-            .get(data_start..data_end)
-            .ok_or_else(|| format!("ZIP 条目数据越界: {}", e.name))?;
+        zip_file
+            .seek(SeekFrom::Start(e.local_header_offset))
+            .map_err(|err| format!("定位 ZIP 条目失败 ({}): {err}", e.name))?;
+        let mut lh_buf = [0u8; 30];
+        zip_file
+            .read_exact(&mut lh_buf)
+            .map_err(|err| format!("读取 ZIP 本地文件头失败 ({}): {err}", e.name))?;
+        if &lh_buf[..4] != b"PK\x03\x04" {
+            return Err(format!("ZIP 本地文件头损坏: {}", e.name));
+        }
+        let lh_name_len = u64::from(read_u16_le(&lh_buf, 26)?);
+        let lh_extra_len = u64::from(read_u16_le(&lh_buf, 28)?);
+        let data_start = e
+            .local_header_offset
+            .saturating_add(30)
+            .saturating_add(lh_name_len)
+            .saturating_add(lh_extra_len);
+        if data_start.saturating_add(e.compressed_size) > zip_len {
+            return Err(format!("ZIP 条目数据越界: {}", e.name));
+        }
+        zip_file
+            .seek(SeekFrom::Start(data_start))
+            .map_err(|err| format!("定位 ZIP 数据失败 ({}): {err}", e.name))?;
 
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(|err| format!("创建解压目录失败: {err}"))?;
         }
         let raw_out =
             File::create(&dst).map_err(|err| format!("写入解压文件失败 {}: {err}", dst.display()))?;
-        let mut out_file = io::BufWriter::with_capacity(128 * 1024, raw_out);
+        let mut out_file = StreamCrcWriter {
+            inner: io::BufWriter::with_capacity(128 * 1024, raw_out),
+            crc: Crc::new(),
+        };
 
         let entry_cap = e.uncompressed_size.min(remaining_budget);
+        let mut compressed_reader = (&mut zip_file).take(e.compressed_size);
         let written = match e.compression {
             0 => {
-                if payload.len() as u64 != e.uncompressed_size {
+                if e.compressed_size != e.uncompressed_size {
                     return Err(format!("解压文件大小校验失败: {}", e.name));
                 }
-                out_file
-                    .write_all(payload)
-                    .map_err(|err| format!("写入解压数据失败: {err}"))?;
-                payload.len() as u64
+                io::copy(&mut compressed_reader, &mut out_file)
+                    .map_err(|err| format!("写入解压数据失败: {err}"))?
             }
             8 => {
-                let mut dec = DeflateDecoder::new(payload).take(entry_cap.saturating_add(1));
+                let mut dec = DeflateDecoder::new(compressed_reader).take(entry_cap.saturating_add(1));
                 let n = io::copy(&mut dec, &mut out_file)
                     .map_err(|err| format!("解压 Deflate 流失败 ({}): {err}", e.name))?;
                 if n > entry_cap {
@@ -1019,6 +1088,9 @@ pub fn unpack_portable_zip(zip_path: &Path, stage_dir: &Path) -> Result<(), Stri
             .map_err(|err| format!("刷新解压文件失败 {}: {err}", dst.display()))?;
         if written != e.uncompressed_size {
             return Err(format!("解压文件大小校验失败: {}", e.name));
+        }
+        if out_file.crc.sum() != e.crc32 {
+            return Err(format!("更新包条目 CRC-32 校验失败: {}", e.name));
         }
         total_unpacked = total_unpacked.saturating_add(written);
     }
@@ -1368,6 +1440,9 @@ mod tests {
             } else {
                 (0u16, content.to_vec())
             };
+            let mut crc = Crc::new();
+            crc.update(content);
+            let crc_val = crc.sum();
             let name_b = name.as_bytes();
             // Local file header
             buf.extend_from_slice(b"PK\x03\x04");
@@ -1375,7 +1450,7 @@ mod tests {
             buf.extend_from_slice(&0u16.to_le_bytes());
             buf.extend_from_slice(&method.to_le_bytes());
             buf.extend_from_slice(&0u32.to_le_bytes());
-            buf.extend_from_slice(&0u32.to_le_bytes()); // crc ignored by reader
+            buf.extend_from_slice(&crc_val.to_le_bytes());
             buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             buf.extend_from_slice(&(content.len() as u32).to_le_bytes());
             buf.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
@@ -1390,7 +1465,7 @@ mod tests {
             cd.extend_from_slice(&0u16.to_le_bytes());
             cd.extend_from_slice(&method.to_le_bytes());
             cd.extend_from_slice(&0u32.to_le_bytes());
-            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc_val.to_le_bytes());
             cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             cd.extend_from_slice(&(content.len() as u32).to_le_bytes());
             cd.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
@@ -1529,6 +1604,30 @@ mod tests {
         // Verify we capped disk write to at most declared + 1 bytes (17 bytes), NOT 64 KiB!
         let written_len = fs::metadata(bomb_stage.join("orbsi.exe")).map(|m| m.len()).unwrap_or(0);
         assert!(written_len <= 17, "deflate decoder wrote {written_len} bytes past forged cap");
+
+        // Corrupted CRC-32 must be rejected even when byte length matches!
+        let mut crc_bad_bytes = build_test_zip(&[("Orbsi/orbsi.exe", b"GOOD_EXE", false)]);
+        let cd_pos2 = crc_bad_bytes
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .unwrap();
+        crc_bad_bytes[cd_pos2 + 16] ^= 0xff;
+        let crc_zip = dir.path().join("crc_bad.zip");
+        fs::write(&crc_zip, &crc_bad_bytes).unwrap();
+        let crc_err = unpack_portable_zip(&crc_zip, &dir.path().join("crc_stage")).unwrap_err();
+        assert!(crc_err.contains("CRC-32"), "expected CRC-32 failure, got: {crc_err}");
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside_target");
+            fs::create_dir_all(&outside).unwrap();
+            let sym_stage = dir.path().join("sym_stage");
+            std::os::unix::fs::symlink(&outside, &sym_stage).unwrap();
+            assert!(
+                unpack_portable_zip(&zip_path, &sym_stage).is_err(),
+                "symlink stage_dir must be rejected"
+            );
+        }
     }
 
     #[test]

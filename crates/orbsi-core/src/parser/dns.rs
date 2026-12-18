@@ -1,8 +1,13 @@
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::HashSet;
+use std::net::Ipv4Addr;
 
 use super::uri::percent_decode_simple;
 use crate::config::{ProxyMode, UserRule, UserRuleAction, UserRuleKind};
+use crate::global_rules::{
+    CAPTIVE_PORTAL_DOMAINS, CompiledAiMeta, LAN_PRIVATE_DOMAINS, NTP_DIRECT_DOMAINS,
+    VERTEX_AI_REGIONAL_HOSTS,
+};
 
 /// Encodes characters that have special syntactic meaning inside Mihomo DNS URL fragments
 /// (`#proxy&param=val`), keeping ASCII, spaces, CJK, and emoji readable.
@@ -38,7 +43,13 @@ fn value_contains_geo_dat_ref(val: &Value) -> bool {
 fn value_contains_system_dns(val: &Value) -> bool {
     match val {
         Value::String(s) => {
-            let base = s.trim().split('#').next().unwrap_or("").trim().to_ascii_lowercase();
+            let base = s
+                .trim()
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
             matches!(base.as_str(), "system" | "dhcp://system")
         }
         Value::Sequence(seq) => seq.iter().any(value_contains_system_dns),
@@ -47,7 +58,10 @@ fn value_contains_system_dns(val: &Value) -> bool {
     }
 }
 
-pub(super) fn value_contains_missing_rule_set(val: &Value, active_providers: &HashSet<String>) -> bool {
+pub(super) fn value_contains_missing_rule_set(
+    val: &Value,
+    active_providers: &HashSet<String>,
+) -> bool {
     match val {
         Value::String(s) => {
             let trimmed = s.trim();
@@ -105,10 +119,9 @@ fn collect_valid_dns_proxy_targets(map: &Mapping) -> HashSet<String> {
     valid
 }
 
-/// Returns true if a `proxy-server-nameserver` entry is an unproxied (`#DIRECT` or bare) overseas
-/// public resolver that is blocked/throttled by the GFW in Mainland China (e.g. `1.1.1.1`,
-/// `8.8.8.8`, `dns.google`, `cloudflare-dns.com`). Keeping those in `proxy-server-nameserver`
-/// stalls or spams failed TLS handshakes during cold proxy bootstrap.
+/// Returns true if a DNS server string is an unproxied (`#DIRECT` or bare) overseas public
+/// resolver blocked/poisoned by the GFW in Mainland China (e.g. `1.1.1.1`, `8.8.8.8`,
+/// `dns.google`, `cloudflare-dns.com`).
 fn is_unproxied_overseas_bootstrap_dns(raw: &str) -> bool {
     let trimmed = raw.trim();
     let (base, frag) = match trimmed.split_once('#') {
@@ -142,6 +155,38 @@ fn is_unproxied_overseas_bootstrap_dns(raw: &str) -> bool {
         "doh.opendns.com",
     ];
     BLOCKED_OVERSEAS_DNS.iter().any(|marker| lower.contains(marker))
+}
+
+fn is_domestic_public_dns(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains("223.5.5.5")
+        || lower.contains("223.6.6.6")
+        || lower.contains("119.29.29.29")
+        || lower.contains("119.28.28.28")
+        || lower.contains("1.12.12.12")
+        || lower.contains("120.53.53.53")
+        || lower.contains("114.114.114.114")
+        || lower.contains("180.76.76.76")
+        || lower.contains("alidns.com")
+        || lower.contains("doh.pub")
+        || lower.contains("dnspod.cn")
+        || lower.contains("360.cn")
+}
+
+/// Validates that an imported `fake-ip-range` stays safely inside RFC 2544 `198.18.0.0/15` so
+/// synthetic Fake-IPs never collide with `tun.route-exclude-address` (RFC1918/CGNAT/loopback).
+fn is_safe_fake_ip_range(raw: &str) -> bool {
+    let Some((ip_str, mask_str)) = raw.trim().split_once('/') else {
+        return false;
+    };
+    let Ok(ip) = ip_str.trim().parse::<Ipv4Addr>() else {
+        return false;
+    };
+    let Ok(prefix) = mask_str.trim().parse::<u8>() else {
+        return false;
+    };
+    let oct = ip.octets();
+    oct[0] == 198 && (oct[1] == 18 || oct[1] == 19) && (15..=24).contains(&prefix)
 }
 
 /// Rewrites any `#<group>` fragment on a DNS server string (or array of strings) to
@@ -183,37 +228,242 @@ fn repair_dns_value_proxy_tags(
     }
 }
 
+fn desktop_lan_dns(domestic_dns: &[Value]) -> Vec<Value> {
+    // Private/LAN/corporate domains must resolve via physical local DNS on desktop without
+    // racing concurrently against public domestic resolvers (prevents leaking `.corp`/`.lan`
+    // hostnames to AliDNS/DNSPod and prevents faster NXDOMAIN races).
+    #[cfg(windows)]
+    {
+        let _ = domestic_dns;
+        vec![Value::String("dhcp://system".into())]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(iface) = crate::macos::primary_physical_interface() {
+            vec![Value::String(format!("dhcp://{iface}"))]
+        } else {
+            domestic_dns.to_vec()
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        domestic_dns.to_vec()
+    }
+}
+
+fn captive_portal_dns(domestic_dns: &[Value]) -> Vec<Value> {
+    // Hotel/airport captive portals block external UDP/53 & DoH until login and rely on local
+    // DHCP DNS to answer portal probes; keep domestic DNS as fallback after DHCP.
+    #[cfg(windows)]
+    {
+        let mut servers = Vec::with_capacity(domestic_dns.len() + 1);
+        servers.push(Value::String("dhcp://system".into()));
+        servers.extend(domestic_dns.iter().cloned());
+        servers
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut servers = Vec::with_capacity(domestic_dns.len() + 1);
+        if let Some(iface) = crate::macos::primary_physical_interface() {
+            servers.push(Value::String(format!("dhcp://{iface}")));
+        }
+        servers.extend(domestic_dns.iter().cloned());
+        servers
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        domestic_dns.to_vec()
+    }
+}
+
+fn tailscale_magic_dns(lan_dns: &[Value]) -> Vec<Value> {
+    let mut servers = Vec::with_capacity(lan_dns.len() + 1);
+    servers.push(Value::String("100.100.100.100#DIRECT".into()));
+    servers.extend(lan_dns.iter().cloned());
+    servers
+}
+
+fn insert_default_lan_and_domestic_policies(
+    policy: &mut Mapping,
+    mode: ProxyMode,
+    domestic_dns: &[Value],
+    active_providers: &HashSet<String>,
+    preserve_existing: bool,
+) {
+    let lan_dns = desktop_lan_dns(domestic_dns);
+    let ts_dns = tailscale_magic_dns(&lan_dns);
+    let portal_dns = captive_portal_dns(domestic_dns);
+
+    let mut set_policy = |key: &str, val: Vec<Value>| {
+        let k = Value::String(key.into());
+        if preserve_existing && policy.contains_key(&k) {
+            return;
+        }
+        policy.insert(k, Value::Sequence(val));
+    };
+
+    for domain in LAN_PRIVATE_DOMAINS {
+        let key = format!("+.{domain}");
+        if *domain == "ts.net" {
+            set_policy(&key, ts_dns.clone());
+        } else {
+            set_policy(&key, lan_dns.clone());
+        }
+    }
+    for domain in CAPTIVE_PORTAL_DOMAINS {
+        set_policy(&format!("+.{domain}"), portal_dns.clone());
+    }
+    for domain in NTP_DIRECT_DOMAINS {
+        set_policy(&format!("+.{domain}"), domestic_dns.to_vec());
+    }
+
+    for priv_rs in ["private_domain", "orbsi_geosite_private"] {
+        if active_providers.contains(priv_rs) {
+            #[cfg(windows)]
+            let private_dns = {
+                let mut v = vec![Value::String("dhcp://system".into())];
+                v.extend(domestic_dns.iter().cloned());
+                v
+            };
+            #[cfg(target_os = "macos")]
+            let private_dns = {
+                let mut v = lan_dns.clone();
+                if v.iter().all(|s| s.as_str().is_some_and(|x| x.starts_with("dhcp://"))) {
+                    v.extend(domestic_dns.iter().cloned());
+                }
+                v
+            };
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let private_dns = domestic_dns.to_vec();
+            set_policy(&format!("rule-set:{priv_rs}"), private_dns);
+        }
+    }
+
+    if mode != ProxyMode::Global {
+        let mut has_cn_provider = false;
+        for rs in [
+            "cn_domain",
+            "icloud",
+            "apple_cn",
+            "microsoft_cn",
+            "steam_cn",
+            "orbsi_geosite_cn",
+            "orbsi_geosite_icloud",
+            "orbsi_geosite_apple_cn",
+            "orbsi_geosite_microsoft_cn",
+            "orbsi_geosite_steam_cn",
+        ] {
+            if active_providers.contains(rs) {
+                if rs == "cn_domain" || rs == "orbsi_geosite_cn" {
+                    has_cn_provider = true;
+                }
+                set_policy(&format!("rule-set:{rs}"), domestic_dns.to_vec());
+            }
+        }
+        if !has_cn_provider || !preserve_existing {
+            for domain in [
+                "+.cn",
+                "+.baidu.com",
+                "+.qq.com",
+                "+.weixin.qq.com",
+                "+.taobao.com",
+                "+.tmall.com",
+                "+.jd.com",
+                "+.bilibili.com",
+                "+.zhihu.com",
+                "+.douyin.com",
+                "+.aliyun.com",
+                "+.163.com",
+                "+.weibo.com",
+                "+.alipay.com",
+            ] {
+                set_policy(domain, domestic_dns.to_vec());
+            }
+        }
+    }
+}
+
 /// Sanitizes an imported subscription's `dns:` block when `override_dns == false` and TUN is active:
-/// - Missing `dns:`, `dns.enable: false`, empty `nameserver`, unbundled `geosite:`/`geoip:` refs,
-///   `fallback-filter.geosite`, `fallback-filter.geoip: true` (including Mihomo's implicit default
-///   `geoip: true` whenever `dns.fallback` is non-empty!), or `rule-set:` refs missing from active
-///   `rule-providers` all fall back cleanly to Orbsi's instant `fake-ip` DNS so Mihomo boots in
-///   milliseconds without stalling on `MMDB invalid, remove and download`.
-/// - Valid self-contained custom `dns:` blocks are preserved with `ipv6` aligned, unreachable
-///   direct overseas resolvers pruned from `proxy-server-nameserver`, and stale `#group` tags repaired.
+/// - Replaces unsafe/broken/leaking DNS configs (missing, disabled, non-`fake-ip` / `redir-host`,
+///   `fake-ip-filter-mode: whitelist`, out-of-range `fake-ip-range`, unproxied blocked overseas
+///   `nameserver`, domestic-only `nameserver` without split policy, unbundled `geosite:`/`geoip:`/
+///   MMDB `fallback`, missing `rule-set:`, or `system` DNS in any field including `fallback`) with
+///   Orbsi's instant, leak-proof `fake-ip` DNS.
+/// - Preserves clean self-contained `fake-ip` DNS blocks with `ipv6` & `prefer-h3: false` aligned,
+///   unreachable overseas resolvers pruned from `default-nameserver` & `proxy-server-nameserver`,
+///   stale `#group` tags repaired (including `fallback`), essential Fake-IP filters & LAN/domestic
+///   policies merged, and SSOT AI DNS policies applied.
 pub(super) fn harden_imported_dns(
     map: &mut Mapping,
     ipv6: bool,
     mode: ProxyMode,
     primary_group: &str,
     ai_group: Option<&str>,
+    ai_meta: &CompiledAiMeta,
     active_providers: &HashSet<String>,
 ) {
     let key = Value::String("dns".into());
+    // In Direct mode, always use Orbsi's direct-capable DNS so dead proxy nodes never break DNS.
+    if mode == ProxyMode::Direct {
+        map.insert(
+            key,
+            build_stable_tun_dns(
+                ipv6,
+                false,
+                mode,
+                primary_group,
+                None,
+                ai_meta,
+                active_providers,
+            ),
+        );
+        return;
+    }
+
     let needs_replacement = match map.get(&key) {
         Some(Value::Mapping(dns_map)) => {
             let disabled = dns_map
                 .get(Value::String("enable".into()))
                 .and_then(|v| v.as_bool())
                 == Some(false);
-            let missing_nameserver = dns_map
+            let is_fake_ip = dns_map
+                .get(Value::String("enhanced-mode".into()))
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.eq_ignore_ascii_case("fake-ip"));
+            let is_whitelist_filter = dns_map
+                .get(Value::String("fake-ip-filter-mode".into()))
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.eq_ignore_ascii_case("whitelist"));
+            let unsafe_fake_ip_range = dns_map
+                .get(Value::String("fake-ip-range".into()))
+                .and_then(|v| v.as_str())
+                .is_some_and(|r| !is_safe_fake_ip_range(r));
+            let nameservers = dns_map
                 .get(Value::String("nameserver".into()))
-                .and_then(|v| v.as_sequence())
-                .is_none_or(|s| s.is_empty());
+                .and_then(|v| v.as_sequence());
+            let missing_nameserver = nameservers.is_none_or(|s| s.is_empty());
+            let has_unproxied_overseas_ns = nameservers.is_some_and(|seq| {
+                seq.iter()
+                    .filter_map(Value::as_str)
+                    .any(is_unproxied_overseas_bootstrap_dns)
+            });
             let has_fallback = dns_map
                 .get(Value::String("fallback".into()))
                 .and_then(|v| v.as_sequence())
                 .is_some_and(|s| !s.is_empty());
+            let has_policy = dns_map
+                .get(Value::String("nameserver-policy".into()))
+                .and_then(|v| v.as_mapping())
+                .is_some_and(|m| !m.is_empty());
+            let domestic_only_ns = !has_fallback
+                && !has_policy
+                && nameservers.is_some_and(|seq| {
+                    !seq.is_empty()
+                        && seq
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .all(is_domestic_public_dns)
+                });
             let fallback_filter = dns_map
                 .get(Value::String("fallback-filter".into()))
                 .and_then(|v| v.as_mapping());
@@ -251,6 +501,7 @@ pub(super) fn harden_imported_dns(
                 "direct-nameserver",
                 "proxy-server-nameserver",
                 "nameserver-policy",
+                "fallback",
             ]
             .iter()
             .any(|k| {
@@ -258,7 +509,16 @@ pub(super) fn harden_imported_dns(
                     .get(Value::String((*k).into()))
                     .is_some_and(value_contains_system_dns)
             });
-            disabled || missing_nameserver || uses_unbundled_geo || uses_missing_ruleset || uses_system_dns
+            disabled
+                || !is_fake_ip
+                || is_whitelist_filter
+                || unsafe_fake_ip_range
+                || missing_nameserver
+                || has_unproxied_overseas_ns
+                || domestic_only_ns
+                || uses_unbundled_geo
+                || uses_missing_ruleset
+                || uses_system_dns
         }
         _ => true,
     };
@@ -266,27 +526,53 @@ pub(super) fn harden_imported_dns(
     if needs_replacement {
         map.insert(
             key,
-            build_stable_tun_dns(ipv6, false, mode, primary_group, ai_group, active_providers),
+            build_stable_tun_dns(
+                ipv6,
+                false,
+                mode,
+                primary_group,
+                ai_group,
+                ai_meta,
+                active_providers,
+            ),
         );
         return;
     }
 
     let valid_targets = collect_valid_dns_proxy_targets(map);
     let encoded_primary = encode_dns_proxy_tag(primary_group);
+    let domestic_dns = vec![
+        Value::String("223.5.5.5#DIRECT".into()),
+        Value::String("119.29.29.29#DIRECT".into()),
+    ];
     if let Some(Value::Mapping(dns_map)) = map.get_mut(&key) {
         dns_map.insert(Value::String("enable".into()), Value::Bool(true));
         dns_map.insert(Value::String("ipv6".into()), Value::Bool(ipv6));
-        for field in ["nameserver", "direct-nameserver", "proxy-server-nameserver", "nameserver-policy"] {
+        dns_map.insert(Value::String("prefer-h3".into()), Value::Bool(false));
+        for field in [
+            "nameserver",
+            "direct-nameserver",
+            "proxy-server-nameserver",
+            "nameserver-policy",
+            "fallback",
+        ] {
             if let Some(v) = dns_map.get_mut(Value::String(field.into())) {
                 repair_dns_value_proxy_tags(v, &valid_targets, &encoded_primary);
             }
         }
         let default_ns_key = Value::String("default-nameserver".into());
-        let missing_default_ns = dns_map
+        let cleaned_default_ns: Vec<Value> = dns_map
             .get(&default_ns_key)
             .and_then(|v| v.as_sequence())
-            .is_none_or(|s| s.is_empty());
-        if missing_default_ns {
+            .into_iter()
+            .flatten()
+            .filter(|v| {
+                v.as_str()
+                    .is_none_or(|s| !is_unproxied_overseas_bootstrap_dns(s))
+            })
+            .cloned()
+            .collect();
+        if cleaned_default_ns.is_empty() {
             dns_map.insert(
                 default_ns_key,
                 Value::Sequence(vec![
@@ -294,6 +580,8 @@ pub(super) fn harden_imported_dns(
                     Value::String("119.29.29.29".into()),
                 ]),
             );
+        } else {
+            dns_map.insert(default_ns_key, Value::Sequence(cleaned_default_ns));
         }
         let proxy_ns_key = Value::String("proxy-server-nameserver".into());
         let current_proxy_ns: Vec<Value> = dns_map
@@ -307,39 +595,19 @@ pub(super) fn harden_imported_dns(
             })
             .cloned()
             .collect();
-        let has_domestic_proxy_ns = current_proxy_ns.iter().any(|v| {
-            v.as_str().is_some_and(|s| {
-                let l = s.to_ascii_lowercase();
-                l.contains("223.5.5.5")
-                    || l.contains("223.6.6.6")
-                    || l.contains("119.29.29.29")
-                    || l.contains("1.12.12.12")
-                    || l.contains("alidns.com")
-                    || l.contains("doh.pub")
-            })
-        });
+        let has_domestic_proxy_ns = current_proxy_ns
+            .iter()
+            .any(|v| v.as_str().is_some_and(is_domestic_public_dns));
         if current_proxy_ns.is_empty() {
-            dns_map.insert(
-                proxy_ns_key,
-                Value::Sequence(vec![
-                    Value::String("223.5.5.5#DIRECT".into()),
-                    Value::String("119.29.29.29#DIRECT".into()),
-                ]),
-            );
+            dns_map.insert(proxy_ns_key, Value::Sequence(domestic_dns.clone()));
         } else if !has_domestic_proxy_ns {
-            let mut merged = vec![
-                Value::String("223.5.5.5#DIRECT".into()),
-                Value::String("119.29.29.29#DIRECT".into()),
-            ];
+            let mut merged = domestic_dns.clone();
             merged.extend(current_proxy_ns);
             dns_map.insert(proxy_ns_key, Value::Sequence(merged));
         } else {
             dns_map.insert(proxy_ns_key, Value::Sequence(current_proxy_ns));
         }
 
-        // When imported DNS enables `respect-rules: true` without `direct-nameserver`, domestic
-        // `DIRECT` domains would otherwise fall back to proxied overseas `nameserver` (routing CN
-        // sites to overseas CDNs). Ensure fast domestic `#DIRECT` resolvers are present.
         let respects_rules = dns_map
             .get(Value::String("respect-rules".into()))
             .and_then(|v| v.as_bool())
@@ -350,61 +618,56 @@ pub(super) fn harden_imported_dns(
             .and_then(|v| v.as_sequence())
             .is_none_or(|s| s.is_empty());
         if respects_rules && missing_direct_ns {
-            dns_map.insert(
-                direct_ns_key,
-                Value::Sequence(vec![
-                    Value::String("223.5.5.5#DIRECT".into()),
-                    Value::String("119.29.29.29#DIRECT".into()),
-                ]),
-            );
+            dns_map.insert(direct_ns_key, Value::Sequence(domestic_dns.clone()));
         }
 
-        // When preserving an imported `fake-ip` DNS config, ensure captive portal, NTP, APNs,
-        // Windows NCSI, local SSO, and RFC local domains are excluded from synthetic Fake-IPs.
-        let is_fake_ip = dns_map
-            .get(Value::String("enhanced-mode".into()))
-            .and_then(|v| v.as_str())
-            .is_some_and(|m| m.eq_ignore_ascii_case("fake-ip"));
-        if is_fake_ip {
-            let filter_key = Value::String("fake-ip-filter".into());
-            let entry = dns_map
-                .entry(filter_key)
-                .or_insert_with(|| Value::Sequence(Vec::new()));
-            if let Some(seq) = entry.as_sequence_mut() {
-                let existing: HashSet<String> = seq
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
-                    .collect();
-                for domain in ESSENTIAL_FAKE_IP_FILTERS {
-                    if !existing.contains(&domain.to_ascii_lowercase()) {
-                        seq.push(Value::String((*domain).into()));
-                    }
+        // Preserve user's `fake-ip-filter`, merging essential LAN/portal/NTP/STUN/Tailscale filters.
+        let filter_key = Value::String("fake-ip-filter".into());
+        let entry = dns_map
+            .entry(filter_key)
+            .or_insert_with(|| Value::Sequence(Vec::new()));
+        if let Some(seq) = entry.as_sequence_mut() {
+            let existing: HashSet<String> = seq
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                .collect();
+            for domain in ESSENTIAL_FAKE_IP_FILTERS {
+                if !existing.contains(&domain.to_ascii_lowercase()) {
+                    seq.push(Value::String((*domain).into()));
                 }
             }
         }
 
-        // When a dedicated AI outlet is active, resolve AI & anti-fraud domains through the AI
-        // group so DNS geo-locality matches the AI node's egress IP and never leaks via daily DNS.
-        if let Some(ai_grp) = ai_group {
-            let policy_key = Value::String("nameserver-policy".into());
-            let entry = dns_map
-                .entry(policy_key)
-                .or_insert_with(|| Value::Mapping(Mapping::new()));
-            if !entry.is_mapping() {
-                *entry = Value::Mapping(Mapping::new());
-            }
-            if let Some(policy) = entry.as_mapping_mut() {
-                insert_ai_dns_policies(policy, ai_grp);
+        // Merge missing LAN/Tailscale/Captive/domestic policies without overriding explicit entries.
+        let policy_key = Value::String("nameserver-policy".into());
+        let entry = dns_map
+            .entry(policy_key)
+            .or_insert_with(|| Value::Mapping(Mapping::new()));
+        if !entry.is_mapping() {
+            *entry = Value::Mapping(Mapping::new());
+        }
+        if let Some(policy) = entry.as_mapping_mut() {
+            insert_default_lan_and_domestic_policies(
+                policy,
+                mode,
+                &domestic_dns,
+                active_providers,
+                true,
+            );
+            if let Some(ai_grp) = ai_group {
+                insert_ai_dns_policies(policy, ai_grp, ai_meta, active_providers);
             }
         }
     }
 }
 
 const ESSENTIAL_FAKE_IP_FILTERS: &[&str] = &[
-    "*.lan",
-    "*.local",
-    "*.localhost",
-    "*.test",
+    // Multi-level local / LAN / corporate / mesh-VPN suffixes (use `+.` so `svc.cluster.local` matches!)
+    "+.lan",
+    "+.local",
+    "+.localhost",
+    "localhost",
+    "+.test",
     "+.home.arpa",
     "+.corp",
     "+.internal",
@@ -412,20 +675,46 @@ const ESSENTIAL_FAKE_IP_FILTERS: &[&str] = &[
     "+.ts.net",
     "host.docker.internal",
     "+.docker.internal",
+    "+.nip.io",
+    "+.sslip.io",
+    "+.lvh.me",
+    "+.localtest.me",
+    // Captive portals & OS connectivity probes (Apple / Windows NCSI / Android / Firefox / CN OEM)
     "captive.apple.com",
     "+.captive.apple.com",
+    "+.msftconnecttest.com",
+    "+.msftncsi.com",
+    "connectivitycheck.gstatic.com",
+    "connectivitycheck.android.com",
+    "clients3.google.com",
+    "detectportal.firefox.com",
+    "nmcheck.gnome.org",
+    "connect.rom.miui.com",
+    "connectivitycheck.platform.hicloud.com",
+    // NTP time sync & Apple Push
     "time.apple.com",
     "+.time.apple.com",
     "time.windows.com",
+    "time.android.com",
+    "+.pool.ntp.org",
+    "time.cloudflare.com",
+    "time.nist.gov",
     "+.push.apple.com",
-    "+.msftconnecttest.com",
-    "+.msftncsi.com",
+    // Local SSO loopback endpoints
     "localhost.ptlogin2.qq.com",
     "localhost.sec.qq.com",
     "localhost.work.weixin.qq.com",
+    "localhost.weixin.qq.com",
+    // WebRTC STUN / Discord Voice / Game Consoles
     "+.stun.*.*",
     "+.stun.*.*.*",
     "+.stun.*.*.*.*",
+    "stun.l.google.com",
+    "stun1.l.google.com",
+    "stun2.l.google.com",
+    "stun3.l.google.com",
+    "stun4.l.google.com",
+    "*.discord.media",
     "lens.l.google.com",
     "*.srv.nintendo.net",
     "+.stun.playstation.net",
@@ -433,96 +722,52 @@ const ESSENTIAL_FAKE_IP_FILTERS: &[&str] = &[
     "*.*.xboxlive.com",
 ];
 
-pub(super) fn insert_ai_dns_policies(policy: &mut Mapping, ai_group: &str) {
+/// Dynamically binds AI DNS resolution to `ai_group` directly from `CompiledAiMeta` (extracted
+/// from the active compiled rules), guaranteeing 100% single-source-of-truth parity with both
+/// built-in and user-customized `global-rules.yaml`.
+pub(super) fn insert_ai_dns_policies(
+    policy: &mut Mapping,
+    ai_group: &str,
+    ai_meta: &CompiledAiMeta,
+    active_providers: &HashSet<String>,
+) {
     let ai_tag = encode_dns_proxy_tag(ai_group);
     let ai_dns = vec![
         Value::String(format!("tcp://8.8.8.8#{ai_tag}")),
         Value::String(format!("tcp://1.1.1.1#{ai_tag}")),
     ];
-    for domain in [
-        "+.anthropic.com",
-        "+.anthropic.ai",
-        "+.anthropic.team",
-        "+.anthropicusercontent.com",
-        "+.claude.ai",
-        "+.claude.com",
-        "+.claude.app",
-        "+.claude.dev",
-        "+.clau.de",
-        "+.claudeusercontent.com",
-        "+.claudemcpclient.com",
-        "+.claudemcpcontent.com",
-        "+.modelcontextprotocol.io",
-        "+.openai.com",
-        "+.openai.org",
-        "+.chatgpt.com",
-        "+.chatgpt.site",
-        "+.chatgpt-team.site",
-        "+.chat.com",
-        "+.sora.com",
-        "+.oaistatic.com",
-        "+.oaistatsig.com",
-        "+.oaiusercontent.com",
-        "+.gemini.google.com",
-        "+.aistudio.google.com",
-        "+.generativelanguage.googleapis.com",
-        "+.notebooklm.google.com",
-        "+.deepmind.google",
-        "+.cursor.sh",
-        "+.cursor.com",
-        "+.perplexity.ai",
-        "+.grok.com",
-        "+.x.ai",
-        "+.siftscience.com",
-        "+.sift.com",
-        "+.withpersona.com",
-        "+.auth0.com",
-        "+.workos.com",
-        "+.stripe.com",
-        "+.stripe.network",
-        "+.stripecdn.com",
-        "+.statsig.com",
-        "+.statsigapi.net",
-        "+.statsigcdn.com",
-        "+.featuregates.org",
-        "+.beyondwickedmapping.org",
-        "+.assetsconfigcdn.org",
-        "+.arkoselabs.com",
-        "+.hcaptcha.com",
-    ] {
-        // Also remove any bare non-prefixed duplicate (e.g. `openai.auth0.com`) if covered, while
-        // explicitly setting the `+.` policy so AI domains never leak via daily nameserver-policy.
-        policy.insert(Value::String(domain.into()), Value::Sequence(ai_dns.clone()));
+    for domain in &ai_meta.domains {
+        policy.insert(Value::String(domain.clone()), Value::Sequence(ai_dns.clone()));
     }
-    for exact in [
-        "openai.auth0.com",
-        "anthropic.auth0.com",
-        crate::global_rules::CHALLENGE_HOST,
-        "a.nel.cloudflare.com",
-        "servd-anthropic-website.b-cdn.net",
-        "openaiapi-site.azureedge.net",
-        "openaiassets.blob.core.windows.net",
-        "openaicomproductionae4b.blob.core.windows.net",
-        "production-openaicom-storage.azureedge.net",
-    ] {
-        policy.insert(Value::String(exact.into()), Value::Sequence(ai_dns.clone()));
+    for rs in &ai_meta.domain_rule_sets {
+        if active_providers.contains(rs) {
+            policy.insert(
+                Value::String(format!("rule-set:{rs}")),
+                Value::Sequence(ai_dns.clone()),
+            );
+        }
+    }
+    if ai_meta.has_vertex_ai_regex {
+        for host in VERTEX_AI_REGIONAL_HOSTS {
+            policy.insert(Value::String((*host).into()), Value::Sequence(ai_dns.clone()));
+        }
     }
 }
 
 /// Builds Orbsi's low-latency, poison-proof `fake-ip` TUN DNS block:
-/// - Answers overseas domains in <3ms (`198.18.0.1/16`), eliminating the 200–1000ms serial TCP DNS
-///   handshake delay AND preventing Windows multi-homed (`SMHNR`) fallback to poisoned LAN DNS.
-/// - Excludes LAN, Captive Portal, APNs, NTP, STUN, local SSO, and (in non-Global mode) offline
-///   bundled `.mrs` domestic rulesets (`private_domain`, `cn_domain`, `icloud`, `apple_cn`) from
-///   Fake-IP so domestic and system traffic always receives real IPs via `#DIRECT` CN resolvers.
-/// - Pairs with hardened `sniffer.override-destination: true` so even browser-cached Fake-IPs from
-///   prior sessions self-heal instantaneously via TLS/HTTP/QUIC SNI.
+/// - Answers overseas domains in <3ms (`198.18.0.1/16`), eliminating serial TCP DNS handshake
+///   delay AND preventing Windows multi-homed (`SMHNR`) fallback to poisoned LAN DNS.
+/// - Excludes LAN, Tailscale (`100.100.100.100#DIRECT`), Captive Portal (`dhcp://` first),
+///   APNs, NTP, STUN, local SSO, and (in non-Global mode) offline bundled `.mrs` domestic rulesets
+///   from Fake-IP so domestic and system traffic always receives real IPs via `#DIRECT`.
+/// - In `ProxyMode::Direct`, resolves directly via domestic DNS so a dead proxy node never stalls DNS.
 pub(super) fn build_stable_tun_dns(
     ipv6: bool,
     encrypted_domestic_doh: bool,
     mode: ProxyMode,
     primary_group: &str,
     ai_group: Option<&str>,
+    ai_meta: &CompiledAiMeta,
     active_providers: &HashSet<String>,
 ) -> Value {
     let domestic_dns: Vec<Value> = if encrypted_domestic_doh {
@@ -542,108 +787,73 @@ pub(super) fn build_stable_tun_dns(
         .map(|d| Value::String((*d).into()))
         .collect();
 
-    let mut policy = Mapping::new();
-    // Private/LAN/intranet domains must resolve via physical local DNS on desktop instead of
-    // public AliDNS/DNSPod which always return NXDOMAIN for NAS/routers/corp.
-    // On Windows, `dhcp://system` enumerates non-TUN adapters; on macOS, `dhcp://system` reads
-    // `/etc/resolv.conf` (which `tun.dns-mode: native` sets to blacklisted `198.18.0.2`), so we
-    // target the active physical interface (`dhcp://en0`) with domestic DNS fallback.
-    #[cfg(windows)]
-    let lan_dns: Vec<Value> = vec![Value::String("dhcp://system".into())];
-    #[cfg(target_os = "macos")]
-    let lan_dns: Vec<Value> = {
-        let mut servers = Vec::with_capacity(domestic_dns.len() + 1);
-        if let Some(iface) = crate::macos::primary_physical_interface() {
-            servers.push(Value::String(format!("dhcp://{iface}")));
+    for priv_rs in ["private_domain", "orbsi_geosite_private"] {
+        if active_providers.contains(priv_rs) {
+            fake_ip_filter.push(Value::String(format!("rule-set:{priv_rs}")));
         }
-        servers.extend(domestic_dns.clone());
-        servers
-    };
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let lan_dns: Vec<Value> = domestic_dns.clone();
-    for domain in [
-        "+.lan",
-        "+.local",
-        "+.home.arpa",
-        "+.corp",
-        "+.internal",
-        "+.intranet",
-        "+.ts.net",
-    ] {
-        policy.insert(
-            Value::String(domain.into()),
-            Value::Sequence(lan_dns.clone()),
-        );
-    }
-    for domain in [
-        "captive.apple.com",
-        "+.captive.apple.com",
-        "+.msftconnecttest.com",
-        "+.msftncsi.com",
-    ] {
-        policy.insert(
-            Value::String(domain.into()),
-            Value::Sequence(domestic_dns.clone()),
-        );
-    }
-
-    if active_providers.contains("private_domain") {
-        fake_ip_filter.push(Value::String("rule-set:private_domain".into()));
-        #[cfg(windows)]
-        let private_dns = {
-            let mut v = vec![Value::String("dhcp://system".into())];
-            v.extend(domestic_dns.clone());
-            v
-        };
-        #[cfg(target_os = "macos")]
-        let private_dns = lan_dns.clone();
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let private_dns = domestic_dns.clone();
-        policy.insert(
-            Value::String("rule-set:private_domain".into()),
-            Value::Sequence(private_dns),
-        );
     }
 
     if mode != ProxyMode::Global {
-        for rs in ["cn_domain", "icloud", "apple_cn"] {
+        let mut has_cn_provider = false;
+        for rs in [
+            "cn_domain",
+            "icloud",
+            "apple_cn",
+            "microsoft_cn",
+            "steam_cn",
+            "orbsi_geosite_cn",
+            "orbsi_geosite_icloud",
+            "orbsi_geosite_apple_cn",
+            "orbsi_geosite_microsoft_cn",
+            "orbsi_geosite_steam_cn",
+        ] {
             if active_providers.contains(rs) {
-                let token = format!("rule-set:{rs}");
-                fake_ip_filter.push(Value::String(token.clone()));
-                policy.insert(Value::String(token), Value::Sequence(domestic_dns.clone()));
+                if rs == "cn_domain" || rs == "orbsi_geosite_cn" {
+                    has_cn_provider = true;
+                }
+                fake_ip_filter.push(Value::String(format!("rule-set:{rs}")));
             }
         }
-        for domain in [
-            "+.cn",
-            "+.baidu.com",
-            "+.qq.com",
-            "+.weixin.qq.com",
-            "+.taobao.com",
-            "+.tmall.com",
-            "+.jd.com",
-            "+.bilibili.com",
-            "+.zhihu.com",
-            "+.douyin.com",
-            "+.aliyun.com",
-            "+.163.com",
-            "+.weibo.com",
-            "+.alipay.com",
-        ] {
-            if !active_providers.contains("cn_domain") {
+        if !has_cn_provider {
+            for domain in [
+                "+.cn",
+                "+.baidu.com",
+                "+.qq.com",
+                "+.weixin.qq.com",
+                "+.taobao.com",
+                "+.tmall.com",
+                "+.jd.com",
+                "+.bilibili.com",
+                "+.zhihu.com",
+                "+.douyin.com",
+                "+.aliyun.com",
+                "+.163.com",
+                "+.weibo.com",
+                "+.alipay.com",
+            ] {
                 fake_ip_filter.push(Value::String(domain.into()));
             }
-            policy.insert(
-                Value::String(domain.into()),
-                Value::Sequence(domestic_dns.clone()),
-            );
         }
     }
 
-    if let Some(ai_grp) = ai_group {
-        insert_ai_dns_policies(&mut policy, ai_grp);
+    let mut policy = Mapping::new();
+    insert_default_lan_and_domestic_policies(&mut policy, mode, &domestic_dns, active_providers, false);
+
+    if mode == ProxyMode::Rule
+        && let Some(ai_grp) = ai_group
+    {
+        insert_ai_dns_policies(&mut policy, ai_grp, ai_meta, active_providers);
     }
 
-    let proxy_tag = encode_dns_proxy_tag(primary_group);
+    let default_nameservers: Vec<Value> = if mode == ProxyMode::Direct {
+        domestic_dns.clone()
+    } else {
+        let proxy_tag = encode_dns_proxy_tag(primary_group);
+        vec![
+            Value::String(format!("tcp://8.8.8.8#{proxy_tag}")),
+            Value::String(format!("tcp://1.1.1.1#{proxy_tag}")),
+        ]
+    };
 
     let mut dns = Mapping::new();
     dns.insert(Value::String("enable".into()), Value::Bool(true));
@@ -661,6 +871,12 @@ pub(super) fn build_stable_tun_dns(
         Value::String("fake-ip-range".into()),
         Value::String("198.18.0.1/16".into()),
     );
+    if ipv6 {
+        dns.insert(
+            Value::String("fake-ip-range6".into()),
+            Value::String("fc00::/18".into()),
+        );
+    }
     dns.insert(
         Value::String("fake-ip-filter".into()),
         Value::Sequence(fake_ip_filter),
@@ -691,10 +907,7 @@ pub(super) fn build_stable_tun_dns(
     );
     dns.insert(
         Value::String("nameserver".into()),
-        Value::Sequence(vec![
-            Value::String(format!("tcp://8.8.8.8#{proxy_tag}")),
-            Value::String(format!("tcp://1.1.1.1#{proxy_tag}")),
-        ]),
+        Value::Sequence(default_nameservers),
     );
     Value::Mapping(dns)
 }
@@ -738,17 +951,15 @@ pub(super) fn ensure_sniffer(map: &mut Mapping) {
         let ports = sequence_entry(config, "ports");
         if protocol == "HTTP" {
             if ports.is_empty() {
-                ports.extend([Value::from(80), Value::from("8080-8880")]);
+                ports.extend([Value::from(80), Value::from(8080), Value::from(8880)]);
             }
-        } else {
-            if ports.is_empty() {
-                ports.extend([Value::from(443), Value::from(8443)]);
-            } else if !ports
-                .iter()
-                .any(|p| p.as_u64() == Some(443) || p.as_str() == Some("443"))
-            {
-                ports.push(443.into());
-            }
+        } else if ports.is_empty() {
+            ports.extend([Value::from(443), Value::from(8443)]);
+        } else if !ports
+            .iter()
+            .any(|p| p.as_u64() == Some(443) || p.as_str() == Some("443"))
+        {
+            ports.push(443.into());
         }
     }
 
@@ -766,6 +977,11 @@ pub(super) fn ensure_sniffer(map: &mut Mapping) {
             "+.push.apple.com",
             "+.lan",
             "+.local",
+            "+.home.arpa",
+            "+.ts.net",
+            "+.corp",
+            "+.internal",
+            "+.intranet",
             // An ECH outer name is a cover, not a replacement destination.
             "+.cloudflare-ech.com",
         ],
@@ -801,12 +1017,14 @@ pub(super) fn merge_domains(map: &mut Mapping, key: &str, domains: &[&str]) {
 }
 
 /// Aligns `dns.fake-ip-filter` and `dns.nameserver-policy` with user-defined Direct / Proxy / AI
-/// domain rules so a domain marked `DIRECT` receives real local/domestic IPs (without leaking
-/// plaintext DHCP DNS when encrypted DoH is enabled) and a domain marked `PROXY` / `AI` resolves
-/// cleanly through the chosen outbound group even if it previously belonged to domestic filters.
+/// domain rules, strictly respecting the active `ProxyMode`:
+/// - `Direct` mode never binds Proxy/AI UserRules to proxied DNS.
+/// - `Global` mode binds `Ai` UserRules to `primary_group` (matching Safe Global routing).
+/// - `Direct` UserRules include local DHCP on both Windows and macOS when `!encrypted_domestic_doh`.
 pub(super) fn apply_user_rule_dns_overrides(
     map: &mut Mapping,
     user_rules: &[UserRule],
+    mode: ProxyMode,
     encrypted_domestic_doh: bool,
     primary_group: &str,
     ai_group: Option<&str>,
@@ -827,12 +1045,16 @@ pub(super) fn apply_user_rule_dns_overrides(
             Value::String("https://1.12.12.12/dns-query#DIRECT".into()),
         ]
     } else {
-        vec![
-            #[cfg(windows)]
-            Value::String("dhcp://system".into()),
-            Value::String("223.5.5.5#DIRECT".into()),
-            Value::String("119.29.29.29#DIRECT".into()),
-        ]
+        let mut servers = Vec::with_capacity(3);
+        #[cfg(windows)]
+        servers.push(Value::String("dhcp://system".into()));
+        #[cfg(target_os = "macos")]
+        if let Some(iface) = crate::macos::primary_physical_interface() {
+            servers.push(Value::String(format!("dhcp://{iface}")));
+        }
+        servers.push(Value::String("223.5.5.5#DIRECT".into()));
+        servers.push(Value::String("119.29.29.29#DIRECT".into()));
+        servers
     };
     let make_proxied_dns = |grp: &str| {
         let tag = encode_dns_proxy_tag(grp);
@@ -842,9 +1064,16 @@ pub(super) fn apply_user_rule_dns_overrides(
         ]
     };
     let primary_dns = make_proxied_dns(primary_group);
-    let ai_dns = make_proxied_dns(ai_group.unwrap_or(primary_group));
+    let ai_dns = if mode == ProxyMode::Rule {
+        make_proxied_dns(ai_group.unwrap_or(primary_group))
+    } else {
+        primary_dns.clone()
+    };
 
     for rule in user_rules {
+        if !rule.enabled {
+            continue;
+        }
         let pattern = match rule.kind {
             UserRuleKind::DomainSuffix => format!("+.{}", rule.value),
             UserRuleKind::Domain => rule.value.clone(),
@@ -865,26 +1094,32 @@ pub(super) fn apply_user_rule_dns_overrides(
                 policy.insert(Value::String(pattern), Value::Sequence(domestic_dns.clone()));
             }
             UserRuleAction::Proxy => {
+                if mode == ProxyMode::Direct {
+                    continue;
+                }
                 if is_fake_ip
                     && let Some(Value::Sequence(filter_seq)) =
                         dns_map.get_mut(Value::String("fake-ip-filter".into()))
-                    {
-                        filter_seq.retain(|v| {
-                            !v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&pattern))
-                        });
-                    }
+                {
+                    filter_seq.retain(|v| {
+                        !v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&pattern))
+                    });
+                }
                 let policy = mapping_entry(dns_map, "nameserver-policy");
                 policy.insert(Value::String(pattern), Value::Sequence(primary_dns.clone()));
             }
             UserRuleAction::Ai => {
+                if mode == ProxyMode::Direct {
+                    continue;
+                }
                 if is_fake_ip
                     && let Some(Value::Sequence(filter_seq)) =
                         dns_map.get_mut(Value::String("fake-ip-filter".into()))
-                    {
-                        filter_seq.retain(|v| {
-                            !v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&pattern))
-                        });
-                    }
+                {
+                    filter_seq.retain(|v| {
+                        !v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&pattern))
+                    });
+                }
                 let policy = mapping_entry(dns_map, "nameserver-policy");
                 policy.insert(Value::String(pattern), Value::Sequence(ai_dns.clone()));
             }

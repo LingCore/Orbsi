@@ -5,12 +5,13 @@ use orbsi_core::helper_proto::{
     HELPER_PROTOCOL_VERSION, MACOS_HELPER_INSTALL_DIR, MACOS_HELPER_LABEL,
     MACOS_HELPER_PLIST_PATH, MACOS_HELPER_SOCKET_PATH,
 };
+use orbsi_core::parser::{validate_helper_runtime_yaml, MAX_SUBSCRIPTION_YAML_BYTES};
 use std::ffi::{CStr, CString};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
@@ -64,6 +65,8 @@ struct ServiceState {
     owner_gid: u32,
     allowed_root: PathBuf,
     core_exe: PathBuf,
+    pid_file: PathBuf,
+    staged_config: PathBuf,
     lifecycle: Mutex<()>,
     verified_core: Mutex<Option<CoreMetaStamp>>,
     managed: Mutex<Option<ManagedCore>>,
@@ -78,11 +81,14 @@ impl ServiceState {
     }
 
     fn cleanup_stopped_home(&self, home_dir: &Path) {
+        let _ = fs::remove_file(&self.staged_config);
         if self.is_root {
             flush_macos_dns_cache();
-            if let Ok(allowed_canon) = fs::canonicalize(&self.allowed_root) {
+            if let Ok((allowed_fd, allowed_norm)) = open_dir_nofollow_from_root(&self.allowed_root)
+            {
                 restore_runtime_ownership(
-                    &allowed_canon,
+                    allowed_fd.as_raw_fd(),
+                    &allowed_norm,
                     home_dir,
                     self.owner_uid,
                     self.owner_gid,
@@ -98,6 +104,7 @@ impl ServiceState {
         };
         if let Some(mc) = taken {
             terminate_child_gracefully(mc.child);
+            remove_core_pidfile(&self.pid_file);
             self.cleanup_stopped_home(&mc.home_dir);
         }
     }
@@ -119,6 +126,7 @@ impl ServiceState {
         };
         if let Some(mc) = taken {
             terminate_child_gracefully(mc.child);
+            remove_core_pidfile(&self.pid_file);
             self.cleanup_stopped_home(&mc.home_dir);
         }
     }
@@ -136,28 +144,13 @@ impl ServiceState {
         // Stop any prior instance BEFORE validating paths to eliminate the multi-second TOCTOU window.
         self.stop_core_locked();
 
-        let allowed_canon = fs::canonicalize(&self.allowed_root)
-            .map_err(|e| format!("无法解析允许的数据目录: {e}"))?;
-        let home_raw = PathBuf::from(&req.home_dir);
-        let cfg_raw = PathBuf::from(&req.config_path);
+        // Walk EVERY segment of `self.allowed_root` from `/` with O_NOFOLLOW so replacing the
+        // user's Orbsi folder with a symlink to `/etc` can NEVER bypass containment.
+        let (allowed_fd, allowed_norm) = open_dir_nofollow_from_root(&self.allowed_root)?;
+        let home_norm = normalize_macos_system_prefix(Path::new(&req.home_dir))?;
+        let cfg_norm = normalize_macos_system_prefix(Path::new(&req.config_path))?;
 
-        let cfg_meta = fs::symlink_metadata(&cfg_raw)
-            .map_err(|_| format!("运行配置文件不存在: {}", cfg_raw.display()))?;
-        if cfg_meta.file_type().is_symlink() || !cfg_meta.is_file() {
-            return Err("运行配置文件必须是普通文件".to_string());
-        }
-        let home_meta = fs::symlink_metadata(&home_raw)
-            .map_err(|_| format!("运行目录不存在: {}", home_raw.display()))?;
-        if home_meta.file_type().is_symlink() || !home_meta.is_dir() {
-            return Err("运行目录必须是普通目录".to_string());
-        }
-
-        let home_canon = fs::canonicalize(&home_raw)
-            .map_err(|e| format!("无法解析运行目录: {e}"))?;
-        let cfg_canon = fs::canonicalize(&cfg_raw)
-            .map_err(|e| format!("无法解析运行配置路径: {e}"))?;
-
-        security::validate_contained_paths(&allowed_canon, &home_canon, &cfg_canon)?;
+        security::validate_contained_paths(&allowed_norm, &home_norm, &cfg_norm)?;
         if !self.core_exe.is_file() {
             return Err(format!("内核文件缺失: {}", self.core_exe.display()));
         }
@@ -179,9 +172,22 @@ impl ServiceState {
             }
         }
 
-        // Walk every directory segment under `allowed_canon` with O_NOFOLLOW, then open `mihomo.log`
-        // via openat(O_NOFOLLOW) and reject hardlinks (`st_nlink > 1`).
-        let home_dirfd = open_dir_nofollow_within(&allowed_canon, &home_canon)?;
+        // Walk `home_norm` and `cfg_norm` strictly via openat(O_NOFOLLOW) anchored at `allowed_fd`.
+        let home_dirfd =
+            open_dir_nofollow_within_fd(allowed_fd.as_raw_fd(), &allowed_norm, &home_norm)?;
+        let cfg_parent = cfg_norm
+            .parent()
+            .ok_or_else(|| "运行配置文件路径无效".to_string())?;
+        let cfg_name = cfg_norm
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+            .ok_or_else(|| "运行配置文件名无效".to_string())?;
+        let cfg_parent_fd =
+            open_dir_nofollow_within_fd(allowed_fd.as_raw_fd(), &allowed_norm, cfg_parent)?;
+        let validated_yaml = read_and_validate_config_in_dir(cfg_parent_fd.as_raw_fd(), cfg_name)?;
+        write_staged_config(&self.staged_config, &validated_yaml)?;
+
         let log_file = open_safe_log_in_dir(home_dirfd.as_raw_fd())?;
         let log_err = log_file
             .try_clone()
@@ -189,10 +195,10 @@ impl ServiceState {
 
         let mut cmd = Command::new(&self.core_exe);
         cmd.arg("-d")
-            .arg(&home_canon)
+            .arg(&home_norm)
             .arg("-f")
-            .arg(&cfg_canon)
-            .env("GOMEMLIMIT", "96MiB")
+            .arg(&self.staged_config)
+            .env("GOMEMLIMIT", "160MiB")
             .env("GOGC", "40")
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
@@ -205,18 +211,20 @@ impl ServiceState {
             });
         }
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("启动 Mihomo 失败: {e}"))?;
+        let child = cmd.spawn().map_err(|e| {
+            let _ = fs::remove_file(&self.staged_config);
+            format!("启动 Mihomo 失败: {e}")
+        })?;
         let pid = child.id();
         let gen_id = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        write_core_pidfile(&self.pid_file, pid, &self.core_exe);
 
         {
             let mut guard = self.managed.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(ManagedCore {
                 child,
                 generation: gen_id,
-                home_dir: home_canon,
+                home_dir: home_norm,
             });
         }
 
@@ -326,8 +334,12 @@ fn run_server_loop(
     unsafe { libc::umask(old_umask) };
     let listener = bind_res.map_err(|e| format!("绑定 Unix socket 失败: {e}"))?;
     if is_root {
-        let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o660));
-        lchown_path(&socket_path, 0, owner_gid);
+        // Restrict socket strictly to `owner_uid` (0o600) instead of 0o660/staff so no other
+        // local user in `staff` can connect or occupy client slots; `/var/run` is root-owned so
+        // `owner_uid` cannot unlink or swap the socket.
+        lchown_path(&socket_path, owner_uid, owner_gid);
+        let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
+        rotate_helper_log_if_oversized(Path::new(MACOS_HELPER_INSTALL_DIR).join("helper.log"));
     } else {
         let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
     }
@@ -349,11 +361,30 @@ fn run_server_loop(
         SHUTDOWN_WAKE_FD.store(wake_fds[1], Ordering::Release);
     }
 
+    let state_dir = if is_root {
+        PathBuf::from(MACOS_HELPER_INSTALL_DIR)
+    } else {
+        socket_path
+            .parent()
+            .unwrap_or_else(|| Path::new(MACOS_HELPER_INSTALL_DIR))
+            .to_path_buf()
+    };
+    let pid_file = state_dir.join("core.pid");
+    let staged_config = state_dir.join("staged-config.yaml");
+    let _ = fs::remove_file(&staged_config);
+    // Reap any orphaned root `mihomo` left behind if a previous helper instance crashed or was
+    // SIGKILLed while launchd KeepAlive respawned us (verified via `proc_pidpath` against PID reuse).
+    if reap_orphan_core_from_pidfile(&pid_file, &core_exe) && is_root {
+        flush_macos_dns_cache();
+    }
+
     let state = Arc::new(ServiceState {
         owner_uid,
         owner_gid,
         allowed_root,
         core_exe,
+        pid_file,
+        staged_config,
         lifecycle: Mutex::new(()),
         verified_core: Mutex::new(None),
         managed: Mutex::new(None),
@@ -633,7 +664,11 @@ fn watch_client_exit(state: Arc<ServiceState>, client_pid: u32, gen_id: u64) {
         unsafe { libc::close(kq) };
         if err == Some(libc::ESRCH) {
             state.stop_core_if_generation(gen_id);
+            return;
         }
+        // Fallback to lightweight kill(pid, 0) polling if kqueue registration fails (e.g. ENFILE/EMFILE)
+        // instead of silently abandoning orphan cleanup.
+        watch_client_exit_polling(state, client_pid as libc::pid_t, gen_id);
         return;
     }
 
@@ -656,10 +691,111 @@ fn watch_client_exit(state: Arc<ServiceState>, client_pid: u32, gen_id: u64) {
             if err == Some(libc::EINTR) {
                 continue;
             }
-            break;
+            unsafe { libc::close(kq) };
+            watch_client_exit_polling(state, client_pid as libc::pid_t, gen_id);
+            return;
         }
     }
     unsafe { libc::close(kq) };
+}
+
+fn watch_client_exit_polling(state: Arc<ServiceState>, peer_pid: i32, gen_id: u64) {
+    loop {
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) || state.current_generation() != gen_id {
+            break;
+        }
+        let rc = unsafe { libc::kill(peer_pid, 0) };
+        if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            state.stop_core_if_generation(gen_id);
+            break;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn process_executable_path(pid: libc::pid_t) -> Option<PathBuf> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len = unsafe {
+        libc::proc_pidpath(
+            pid,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len() as u32,
+        )
+    };
+    if len <= 0 {
+        return None;
+    }
+    let s = std::str::from_utf8(&buf[..len as usize]).ok()?;
+    Some(PathBuf::from(s))
+}
+
+fn write_core_pidfile(pid_file: &Path, pid: u32, core_exe: &Path) {
+    let exe = fs::canonicalize(core_exe).unwrap_or_else(|_| core_exe.to_path_buf());
+    let content = format!("{pid}\n{}\n", exe.display());
+    let tmp = pid_file.with_extension("pid.tmp");
+    let _ = fs::remove_file(&tmp);
+    if let Ok(mut f) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        && f.write_all(content.as_bytes()).is_ok()
+    {
+        let _ = fs::rename(&tmp, pid_file);
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn remove_core_pidfile(pid_file: &Path) {
+    let _ = fs::remove_file(pid_file);
+}
+
+/// Checks `core.pid` left behind by a previously crashed helper. Verifies via `proc_pidpath`
+/// that the live PID still executes the exact expected binary before terminating it (PID-reuse safe).
+fn reap_orphan_core_from_pidfile(pid_file: &Path, expected_core_exe: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(pid_file) else {
+        return false;
+    };
+    let mut lines = raw.lines();
+    let pid_opt = lines.next().and_then(|s| s.trim().parse::<libc::pid_t>().ok());
+    let recorded_exe = lines.next().map(str::trim).filter(|s| !s.is_empty());
+    remove_core_pidfile(pid_file);
+    let Some(pid) = pid_opt.filter(|&p| p > 1) else {
+        return false;
+    };
+    let Some(actual_path) = process_executable_path(pid) else {
+        return false;
+    };
+    let actual_canon = fs::canonicalize(&actual_path).unwrap_or(actual_path);
+    let expected_canon =
+        fs::canonicalize(expected_core_exe).unwrap_or_else(|_| expected_core_exe.to_path_buf());
+    let matches_recorded = recorded_exe.is_some_and(|rec| {
+        let rec_canon = fs::canonicalize(rec).unwrap_or_else(|_| PathBuf::from(rec));
+        actual_canon == rec_canon
+    });
+    if actual_canon != expected_canon && !matches_recorded {
+        return false;
+    }
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_millis(1600);
+    while Instant::now() < deadline {
+        if unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    true
 }
 
 fn terminate_child_gracefully(mut child: Child) {
@@ -695,12 +831,32 @@ fn flush_macos_dns_cache() {
         .status();
 }
 
-fn open_dir_nofollow_within(allowed_canon: &Path, target: &Path) -> Result<OwnedFd, String> {
-    let rel = target
-        .strip_prefix(allowed_canon)
-        .map_err(|_| "配置路径不在允许的 Orbsi 用户数据目录内".to_string())?;
-    let root_c = CString::new(allowed_canon.as_os_str().as_bytes())
-        .map_err(|_| "无效的允许目录路径".to_string())?;
+/// Normalizes only macOS SIP-immutable depth-1 root aliases (`/tmp` -> `/private/tmp`,
+/// `/var` -> `/private/var`) without touching the filesystem or following user-owned symlinks.
+fn normalize_macos_system_prefix(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err("路径必须是绝对路径".to_string());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err("路径不允许包含相对目录跳转".to_string());
+    }
+    if let Ok(rest) = path.strip_prefix("/tmp") {
+        return Ok(Path::new("/private/tmp").join(rest));
+    }
+    if let Ok(rest) = path.strip_prefix("/var") {
+        return Ok(Path::new("/private/var").join(rest));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Walks EVERY directory segment starting from `/` with `O_NOFOLLOW | O_DIRECTORY`, guaranteeing
+/// that neither `allowed_root` nor any ancestor segment can be swapped to a symlink.
+fn open_dir_nofollow_from_root(path: &Path) -> Result<(OwnedFd, PathBuf), String> {
+    let norm = normalize_macos_system_prefix(path)?;
+    let root_c = CString::new("/").unwrap();
     let mut dir_fd = unsafe {
         libc::open(
             root_c.as_ptr(),
@@ -709,7 +865,55 @@ fn open_dir_nofollow_within(allowed_canon: &Path, target: &Path) -> Result<Owned
     };
     if dir_fd < 0 {
         return Err(format!(
-            "无法打开允许的数据目录: {}",
+            "无法打开根目录: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    for comp in norm.components() {
+        match comp {
+            Component::RootDir => continue,
+            Component::Normal(seg) => {
+                let Ok(seg_c) = CString::new(seg.as_bytes()) else {
+                    unsafe { libc::close(dir_fd) };
+                    return Err("目录路径包含无效字符".to_string());
+                };
+                let next_fd = unsafe {
+                    libc::openat(
+                        dir_fd,
+                        seg_c.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                unsafe { libc::close(dir_fd) };
+                if next_fd < 0 {
+                    return Err(format!(
+                        "无法安全打开目录（拒绝符号链接）: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                dir_fd = next_fd;
+            }
+            _ => {
+                unsafe { libc::close(dir_fd) };
+                return Err("目录路径包含非法组件".to_string());
+            }
+        }
+    }
+    Ok((unsafe { OwnedFd::from_raw_fd(dir_fd) }, norm))
+}
+
+fn open_dir_nofollow_within_fd(
+    allowed_fd: RawFd,
+    allowed_norm: &Path,
+    target: &Path,
+) -> Result<OwnedFd, String> {
+    let rel = target
+        .strip_prefix(allowed_norm)
+        .map_err(|_| "配置路径不在允许的 Orbsi 用户数据目录内".to_string())?;
+    let mut dir_fd = unsafe { libc::fcntl(allowed_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dir_fd < 0 {
+        return Err(format!(
+            "无法复制允许目录句柄: {}",
             std::io::Error::last_os_error()
         ));
     }
@@ -739,6 +943,111 @@ fn open_dir_nofollow_within(allowed_canon: &Path, target: &Path) -> Result<Owned
         dir_fd = next_fd;
     }
     Ok(unsafe { OwnedFd::from_raw_fd(dir_fd) })
+}
+
+/// Opens a regular, single-link, size-capped `config.yaml` via `openat(O_NOFOLLOW)` inside a
+/// verified directory fd and validates its full YAML against the privileged helper allowlist.
+fn read_and_validate_config_in_dir(parent_dirfd: RawFd, filename: &str) -> Result<String, String> {
+    let name_c = CString::new(filename).map_err(|_| "无效的配置文件名".to_string())?;
+    let fd = unsafe {
+        libc::openat(
+            parent_dirfd,
+            name_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "无法安全读取运行配置文件（拒绝符号链接）: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        unsafe { libc::close(fd) };
+        return Err("无法校验运行配置文件元数据".to_string());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_nlink != 1 {
+        unsafe { libc::close(fd) };
+        return Err("运行配置文件必须是普通单链接文件".to_string());
+    }
+    if st.st_size < 0 || (st.st_size as usize) > MAX_SUBSCRIPTION_YAML_BYTES {
+        unsafe { libc::close(fd) };
+        return Err("运行配置文件超过 16 MiB 安全上限".to_string());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let mut buf = Vec::with_capacity((st.st_size as usize).min(256 * 1024));
+    file.take(MAX_SUBSCRIPTION_YAML_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取运行配置文件失败: {e}"))?;
+    if buf.len() > MAX_SUBSCRIPTION_YAML_BYTES {
+        return Err("运行配置文件超过 16 MiB 安全上限".to_string());
+    }
+    let yaml = String::from_utf8(buf).map_err(|_| "运行配置文件不是有效 UTF-8 编码".to_string())?;
+    validate_helper_runtime_yaml(&yaml)?;
+    Ok(yaml)
+}
+
+/// Atomically stages validated YAML into a helper-owned `0o600` file so unprivileged processes
+/// cannot TOCTOU-swap `config.yaml` between validation and Mihomo startup.
+fn write_staged_config(dst: &Path, yaml: &str) -> Result<(), String> {
+    let tmp = dst.with_extension(format!("yaml.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let tmp_c = CString::new(tmp.as_os_str().as_bytes())
+        .map_err(|_| "无效的暂存配置路径".to_string())?;
+    let raw_fd = unsafe {
+        libc::open(
+            tmp_c.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(format!(
+            "无法创建暂存配置文件: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut f = unsafe { File::from_raw_fd(raw_fd) };
+    if let Err(e) = f.write_all(yaml.as_bytes()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入暂存配置文件失败: {e}"));
+    }
+    drop(f);
+    fs::rename(&tmp, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("部署暂存配置文件失败: {e}")
+    })
+}
+
+fn rotate_helper_log_if_oversized(log_path: PathBuf) {
+    const MAX_HELPER_LOG_BYTES: i64 = 2 * 1024 * 1024;
+    let Ok(cpath) = CString::new(log_path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return;
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } == 0
+        && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && st.st_nlink == 1
+        && st.st_size > MAX_HELPER_LOG_BYTES
+    {
+        unsafe {
+            let _ = libc::ftruncate(fd, 0);
+        }
+    }
+    unsafe {
+        libc::close(fd);
+    }
 }
 
 fn open_safe_log_in_dir(home_dirfd: RawFd) -> Result<File, String> {
@@ -802,8 +1111,14 @@ fn safe_fchown_regular_child(
     ok
 }
 
-fn restore_runtime_ownership(allowed_canon: &Path, home_dir: &Path, uid: u32, gid: u32) {
-    let Ok(home_dirfd) = open_dir_nofollow_within(allowed_canon, home_dir) else {
+fn restore_runtime_ownership(
+    allowed_fd: RawFd,
+    allowed_norm: &Path,
+    home_dir: &Path,
+    uid: u32,
+    gid: u32,
+) {
+    let Ok(home_dirfd) = open_dir_nofollow_within_fd(allowed_fd, allowed_norm, home_dir) else {
         return;
     };
 
@@ -887,8 +1202,7 @@ fn install_service(
         return Err("安装 macOS TUN 服务需要 root 权限".to_string());
     }
     security::validate_macos_install_params(owner_uid, owner_gid, allowed_root)?;
-    let allowed_canon = fs::canonicalize(allowed_root)
-        .map_err(|e| format!("无法解析用户数据目录: {e}"))?;
+    let (_allowed_fd, allowed_canon) = open_dir_nofollow_from_root(allowed_root)?;
 
     let install_dir = Path::new(MACOS_HELPER_INSTALL_DIR);
     fs::create_dir_all(install_dir).map_err(|e| format!("创建服务目录失败: {e}"))?;
@@ -1080,9 +1394,19 @@ mod mac_security_tests {
         fs::create_dir_all(&runtime).unwrap();
         fs::create_dir_all(&outside).unwrap();
 
-        let allowed_canon = fs::canonicalize(&allowed).unwrap();
-        let runtime_canon = fs::canonicalize(&runtime).unwrap();
-        let dirfd = open_dir_nofollow_within(&allowed_canon, &runtime_canon).unwrap();
+        let (allowed_fd, allowed_norm) = open_dir_nofollow_from_root(&allowed).unwrap();
+        let runtime_norm = normalize_macos_system_prefix(&runtime).unwrap();
+        let dirfd =
+            open_dir_nofollow_within_fd(allowed_fd.as_raw_fd(), &allowed_norm, &runtime_norm)
+                .unwrap();
+
+        // Symlinked allowed_root itself must be rejected BEFORE any containment check (P0-1)!
+        let sym_allowed = base.join("sym_allowed");
+        symlink(&outside, &sym_allowed).unwrap();
+        assert!(
+            open_dir_nofollow_from_root(&sym_allowed).is_err(),
+            "symlinked allowed_root must be rejected"
+        );
 
         // Regular log file passes
         let log = open_safe_log_in_dir(dirfd.as_raw_fd()).unwrap();
@@ -1114,13 +1438,57 @@ mod mac_security_tests {
         );
 
         // Symlinked intermediate directory inside allowed_root is rejected
-        let sym_dir = allowed_canon.join("sym_runtime");
+        let sym_dir = allowed_norm.join("sym_runtime");
         symlink(&outside, &sym_dir).unwrap();
         assert!(
-            open_dir_nofollow_within(&allowed_canon, &sym_dir).is_err(),
+            open_dir_nofollow_within_fd(allowed_fd.as_raw_fd(), &allowed_norm, &sym_dir).is_err(),
             "symlinked directory must be rejected"
         );
 
+        // Config reader blocks hardlinks, symlinks, and disallowed YAML keys (P0-1)
+        let good_cfg = "external-controller: 127.0.0.1:19090\nsecret: helper-unit-secret-123\nmode: rule\nproxies: []\nrules:\n  - MATCH,DIRECT\n";
+        fs::write(runtime.join("good.yaml"), good_cfg).unwrap();
+        assert!(read_and_validate_config_in_dir(dirfd.as_raw_fd(), "good.yaml").is_ok());
+
+        let evil_cfg = "external-controller: 0.0.0.0:19090\nsecret: helper-unit-secret-123\nntp:\n  write-to-system: true\n";
+        fs::write(runtime.join("evil.yaml"), evil_cfg).unwrap();
+        assert!(
+            read_and_validate_config_in_dir(dirfd.as_raw_fd(), "evil.yaml").is_err(),
+            "evil YAML with ntp/0.0.0.0 controller must be rejected by helper"
+        );
+
+        fs::hard_link(&target, runtime.join("hard_cfg.yaml")).unwrap();
+        assert!(
+            read_and_validate_config_in_dir(dirfd.as_raw_fd(), "hard_cfg.yaml").is_err(),
+            "hardlinked config.yaml must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn orphan_pidfile_reaper_verifies_executable_path_before_terminating() {
+        let base = std::env::temp_dir().join(format!("orbsi_pid_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let pidfile = base.join("core.pid");
+
+        // 1. Mismatched binary path (PID reuse defense): must NOT kill the running sleep process!
+        let mut benign = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let wrong_exe = Path::new("/nonexistent/mihomo");
+        fs::write(&pidfile, format!("{}\n{}\n", benign.id(), wrong_exe.display())).unwrap();
+        assert!(
+            !reap_orphan_core_from_pidfile(&pidfile, wrong_exe),
+            "must refuse to terminate PID whose proc_pidpath does not match"
+        );
+        assert!(benign.try_wait().unwrap().is_none(), "benign process must still be alive");
+        assert!(!pidfile.exists(), "stale pidfile should be cleared");
+
+        // 2. Matching binary path: reaps the orphan process cleanly!
+        write_core_pidfile(&pidfile, benign.id(), Path::new("/bin/sleep"));
+        assert!(reap_orphan_core_from_pidfile(&pidfile, Path::new("/bin/sleep")));
+        let _ = benign.wait();
+        assert!(!pidfile.exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -30,13 +30,22 @@ fn find_workspace_binaries() -> Option<(PathBuf, PathBuf)> {
     if !mihomo.is_file() {
         return None;
     }
-    let helper = [
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(deps_dir) = exe.parent()
+        && let Some(profile_dir) = deps_dir.parent()
+    {
+        candidates.push(profile_dir.join("orbsi-helper.exe"));
+    }
+    candidates.extend([
         root.join("target/debug/orbsi-helper.exe"),
         root.join("target/quick-release/orbsi-helper.exe"),
         root.join("target/release/orbsi-helper.exe"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())?;
+        root.join("target/x86_64-pc-windows-msvc/debug/orbsi-helper.exe"),
+        root.join("target/x86_64-pc-windows-msvc/quick-release/orbsi-helper.exe"),
+        root.join("target/x86_64-pc-windows-msvc/release/orbsi-helper.exe"),
+    ]);
+    let helper = candidates.into_iter().find(|p| p.is_file())?;
     Some((helper, mihomo))
 }
 
@@ -83,6 +92,12 @@ fn fake_gui_client_starts_core_then_waits() {
 #[tokio::test]
 async fn windows_helper_enforces_named_pipe_security_and_crash_teardown() {
     let Some((helper_bin, mihomo_bin)) = find_workspace_binaries() else {
+        if std::env::var("ORBSI_REQUIRE_LIVE_CORE")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+            .unwrap_or(false)
+        {
+            panic!("ORBSI_REQUIRE_LIVE_CORE=1 but Windows orbsi-helper.exe or core/mihomo.exe is missing");
+        }
         eprintln!("skipping windows_helper test: orbsi-helper.exe or core/mihomo.exe not built yet");
         return;
     };
@@ -153,6 +168,52 @@ async fn windows_helper_enforces_named_pipe_security_and_crash_teardown() {
         },
     );
     assert!(escaped.is_err(), "path outside allowed_root must be rejected");
+
+    // 3b. NTFS Directory Junction inside allowed_root pointing outside must be rejected
+    //     by reparse-point chain validation before canonicalization or spawning Mihomo.
+    let junction = allowed_root.join("junction_escape");
+    let mklink = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&outside)
+        .status()
+        .expect("run cmd mklink /J");
+    assert!(mklink.success(), "mklink /J should create test junction");
+    let junction_attempt = helper_start_at(
+        &pipe_name,
+        &HelperStartRequest {
+            home_dir: junction.to_string_lossy().into_owned(),
+            config_path: junction.join("config.yaml").to_string_lossy().into_owned(),
+            client_pid: std::process::id(),
+        },
+    );
+    assert!(
+        junction_attempt.is_err(),
+        "NTFS junction reparse point escape must be rejected"
+    );
+    let _ = fs::remove_dir(&junction);
+
+    // 3c. Malicious runtime config.yaml containing forbidden top-level keys (e.g. listeners /
+    //     external-doh-server) must be rejected by validate_helper_runtime_yaml before spawn.
+    let evil_cfg = runtime.join("evil-config.yaml");
+    fs::write(
+        &evil_cfg,
+        format!("{cfg_text}listeners:\n  - name: backdoor\n    type: socks\n    port: 10809\n"),
+    )
+    .unwrap();
+    let evil_attempt = helper_start_at(
+        &pipe_name,
+        &HelperStartRequest {
+            home_dir: runtime.to_string_lossy().into_owned(),
+            config_path: evil_cfg.to_string_lossy().into_owned(),
+            client_pid: std::process::id(),
+        },
+    );
+    assert!(
+        evil_attempt.is_err(),
+        "config.yaml with forbidden top-level keys must be rejected by helper"
+    );
+    let _ = fs::remove_file(&evil_cfg);
 
     // 4. Legitimate start launches real Mihomo; controller answers /version; stop cleans up.
     let core_pid = helper_start_at(

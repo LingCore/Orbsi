@@ -112,4 +112,30 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap().as_slice(), ARCHIVE);
         assert_eq!(std::fs::read(cache).unwrap(), b"newer");
     }
+
+    #[test]
+    fn embedded_archive_contains_every_default_global_rule_provider() {
+        assert!(ARCHIVE.starts_with(b"7z\xbc\xaf\x27\x1c"), "invalid 7z header");
+        let urls = bundled_urls();
+        assert!(
+            urls.len() >= 16,
+            "expected at least 16 MetaCubeX MRS providers in DEFAULT_GLOBAL_RULES_YAML, got {}",
+            urls.len()
+        );
+        for url in urls {
+            let rel = url
+                .strip_prefix(SOURCE)
+                .unwrap_or_else(|| panic!("unexpected rule provider URL outside MetaCubeX SOURCE: {url}"));
+            // 7z stores filenames as UTF-16LE NUL-terminated entries inside its header.
+            let needle: Vec<u8> = rel
+                .encode_utf16()
+                .chain(std::iter::once(0u16))
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            assert!(
+                ARCHIVE.windows(needle.len()).any(|w| w == needle.as_slice()),
+                "BundleMRS.7z is missing embedded provider `{rel}` — run scripts/update-rule-bundle.py"
+            );
+        }
+    }
 }

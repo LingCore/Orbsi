@@ -511,7 +511,7 @@ fn format_system_proxy_warning(
         return None;
     }
     Some(format!(
-        "检测到 macOS 系统代理已开启（{}），请关闭 FlClash 或其他代理软件的系统代理以免冲突",
+        "检测到 macOS 系统代理已开启（{}），请关闭其他代理软件的系统代理以免冲突",
         active.join(" / ")
     ))
 }
@@ -598,10 +598,58 @@ pub fn is_tun_adapter_up() -> bool {
     found
 }
 
-/// Returns the first UP, RUNNING physical Ethernet / Wi-Fi interface (`en*`) holding a usable
-/// non-link-local IP address (e.g. `"en0"`), so macOS LAN DNS can query interface DHCP directly
-/// instead of reading `/etc/resolv.conf` (which `tun.dns-mode: native` sets to `198.18.0.2`).
+/// Extracts the active physical `PrimaryInterface` from `scutil` `State:/Network/Global/IPv4`
+/// or `IPv6` output, skipping virtual tunnel/loopback interfaces (`utun*`, `lo*`, `ipsec*`).
+pub fn parse_scutil_primary_interface(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some((key, val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if key.trim() == "PrimaryInterface" {
+            let iface = val.trim();
+            if !iface.is_empty()
+                && iface
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                && !iface.starts_with("utun")
+                && !iface.starts_with("lo")
+                && !iface.starts_with("ipsec")
+                && !iface.starts_with("gif")
+                && !iface.starts_with("stf")
+            {
+                return Some(iface.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn scutil_primary_physical_interface() -> Option<String> {
+    use std::io::Write;
+    let mut child = Command::new("/usr/sbin/scutil")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"show State:/Network/Global/IPv4\nshow State:/Network/Global/IPv6\n");
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_scutil_primary_interface(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Returns the active primary physical interface (via `scutil` `State:/Network/Global/IPv4|IPv6`,
+/// falling back to `getifaddrs` across `en*`/`bridge*`/`ppp*`/`pdp_ip*`) so macOS LAN DNS tracks
+/// Ethernet docks, USB hotspots, and Wi-Fi switches accurately instead of hardcoding `en0`.
 pub fn primary_physical_interface() -> Option<String> {
+    if let Some(primary) = scutil_primary_physical_interface() {
+        return Some(primary);
+    }
     let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut addrs) } != 0 || addrs.is_null() {
         return None;
@@ -616,7 +664,11 @@ pub fn primary_physical_interface() -> Option<String> {
             && (flags & libc::IFF_LOOPBACK) == 0;
         if up && !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
             let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
-            if name.starts_with("en") {
+            if name.starts_with("en")
+                || name.starts_with("bridge")
+                || name.starts_with("ppp")
+                || name.starts_with("pdp_ip")
+            {
                 let sa = unsafe { &*ifa.ifa_addr };
                 match sa.sa_family as i32 {
                     libc::AF_INET => {
@@ -647,22 +699,186 @@ pub fn primary_physical_interface() -> Option<String> {
     found
 }
 
+/// Spawns a zero-CPU background watcher on macOS BSD `PF_ROUTE` socket that invokes `on_change`
+/// (debounced) whenever IP addresses, interface link states, or default routes change.
+pub fn spawn_network_change_watcher(on_change: impl Fn() + Send + 'static) {
+    let _ = std::thread::Builder::new()
+        .name("orbsi-mac-netwatch".into())
+        .spawn(move || {
+            let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, 0) };
+            if fd < 0 {
+                return;
+            }
+            let mut buf = [0u8; 4096];
+            let mut last_notify: Option<std::time::Instant> = None;
+            loop {
+                let n = unsafe {
+                    libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error();
+                    if err == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                if n < 4 {
+                    continue;
+                }
+                // `rt_msghdr.rtm_type` is byte offset 3 on macOS BSD routing messages:
+                // RTM_NEWADDR=0x0c, RTM_DELADDR=0x0d, RTM_IFINFO=0x0e, RTM_ADD=0x01, RTM_DELETE=0x02
+                let rtm_type = buf[3];
+                if !matches!(rtm_type, 0x0c..=0x0e) {
+                    continue;
+                }
+                let now = std::time::Instant::now();
+                if last_notify
+                    .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(1500))
+                {
+                    continue;
+                }
+                last_notify = Some(now);
+                on_change();
+            }
+            unsafe { libc::close(fd) };
+        });
+}
+
 /// Checks whether at least one physical Ethernet / Wi-Fi interface (`en*`) is UP, RUNNING,
 /// and holds a usable non-link-local IP address.
 pub fn has_operational_physical_nic() -> bool {
     primary_physical_interface().is_some()
 }
 
-/// Sums received and transmitted bytes across operational physical interfaces (`en*`)
-/// so the floating speed bar can display live throughput even while disconnected.
-pub fn read_system_nic_totals() -> Option<(u64, u64)> {
+fn is_virtual_macos_iface(name: &str) -> bool {
+    name.starts_with("utun")
+        || name.starts_with("bridge")
+        || name.starts_with("vmnet")
+        || name.starts_with("vmenet")
+        || name.starts_with("awdl")
+        || name.starts_with("llw")
+        || name.starts_with("anpi")
+        || name.starts_with("gif")
+        || name.starts_with("stf")
+        || name.starts_with("lo")
+        || name.starts_with("ap")
+}
+
+fn select_best_lan_ipv4(
+    primary_iface: Option<&str>,
+    candidates: &[(String, Ipv4Addr)],
+) -> Option<Ipv4Addr> {
+    candidates
+        .iter()
+        .filter(|(name, ip)| {
+            !name.starts_with("utun")
+                && !name.starts_with("lo")
+                && crate::win_net::is_usable_lan_ipv4(*ip)
+        })
+        .min_by_key(|(name, ip)| {
+            let is_primary = primary_iface.is_some_and(|p| p == name.as_str());
+            let is_en = name.starts_with("en");
+            let is_virt = is_virtual_macos_iface(name);
+            let is_priv = ip.is_private();
+            let tier: u8 = if is_primary && is_priv {
+                0
+            } else if is_primary {
+                1
+            } else if is_en && is_priv {
+                2
+            } else if is_en {
+                3
+            } else if !is_virt && is_priv {
+                4
+            } else if is_priv {
+                5
+            } else {
+                6
+            };
+            (tier, name.as_str())
+        })
+        .map(|(_, ip)| *ip)
+}
+
+/// Resolves the active physical LAN IPv4 address directly via `getifaddrs` + `scutil` primary
+/// interface lookup so active TUN interfaces (`utun*` with `198.18.0.0/15` split default routes)
+/// and VM bridges (`bridge100`) never mask the real Wi-Fi/Ethernet LAN IP.
+pub fn primary_lan_ipv4() -> Option<String> {
+    let primary = primary_physical_interface();
     let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut addrs) } != 0 || addrs.is_null() {
         return None;
     }
-    let mut rx: u64 = 0;
-    let mut tx: u64 = 0;
-    let mut saw_any = false;
+    let mut candidates: Vec<(String, Ipv4Addr)> = Vec::new();
+    let mut cur = addrs;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        let flags = ifa.ifa_flags as i32;
+        let usable_iface = (flags & libc::IFF_UP) != 0
+            && (flags & libc::IFF_RUNNING) != 0
+            && (flags & libc::IFF_LOOPBACK) == 0
+            && (flags & libc::IFF_POINTOPOINT) == 0;
+        if usable_iface && !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+            let sa = unsafe { &*ifa.ifa_addr };
+            if sa.sa_family as i32 == libc::AF_INET {
+                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                if crate::win_net::is_usable_lan_ipv4(ip) {
+                    let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
+                        .to_string_lossy()
+                        .into_owned();
+                    candidates.push((name, ip));
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(addrs) };
+    select_best_lan_ipv4(primary.as_deref(), &candidates).map(|ip| ip.to_string())
+}
+
+#[derive(Default)]
+struct NicMonotonicAccum {
+    per_iface: std::collections::HashMap<String, (u32, u64, u32, u64)>,
+}
+
+impl NicMonotonicAccum {
+    fn update<'a>(&mut self, samples: impl IntoIterator<Item = (&'a str, u32, u32)>) -> Option<(u64, u64)> {
+        let mut rx_total: u64 = 0;
+        let mut tx_total: u64 = 0;
+        let mut saw_any = false;
+        for (name, rx32, tx32) in samples {
+            saw_any = true;
+            let entry = self
+                .per_iface
+                .entry(name.to_string())
+                .or_insert((rx32, u64::from(rx32), tx32, u64::from(tx32)));
+            let drx = rx32.wrapping_sub(entry.0);
+            let dtx = tx32.wrapping_sub(entry.2);
+            entry.0 = rx32;
+            entry.1 = entry.1.saturating_add(u64::from(drx));
+            entry.2 = tx32;
+            entry.3 = entry.3.saturating_add(u64::from(dtx));
+            rx_total = rx_total.saturating_add(entry.1);
+            tx_total = tx_total.saturating_add(entry.3);
+        }
+        saw_any.then_some((rx_total, tx_total))
+    }
+}
+
+/// Sums received and transmitted bytes across operational physical interfaces (`en*`)
+/// so the floating speed bar can display live throughput even while disconnected.
+/// Tracks per-interface 32-bit `if_data.ifi_ibytes`/`ifi_obytes` wraps into monotonic `u64`
+/// totals so crossing 4 GiB never produces a `0 B/s` drop spike.
+pub fn read_system_nic_totals() -> Option<(u64, u64)> {
+    use std::sync::{Mutex, OnceLock};
+    static ACCUM: OnceLock<Mutex<NicMonotonicAccum>> = OnceLock::new();
+
+    let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut addrs) } != 0 || addrs.is_null() {
+        return None;
+    }
+    let mut samples: Vec<(String, u32, u32)> = Vec::new();
     let mut cur = addrs;
     while !cur.is_null() {
         let ifa = unsafe { &*cur };
@@ -675,15 +891,18 @@ pub fn read_system_nic_totals() -> Option<(u64, u64)> {
             let sa = unsafe { &*ifa.ifa_addr };
             if name.starts_with("en") && sa.sa_family as i32 == libc::AF_LINK {
                 let data = unsafe { &*(ifa.ifa_data as *const libc::if_data) };
-                rx = rx.saturating_add(u64::from(data.ifi_ibytes));
-                tx = tx.saturating_add(u64::from(data.ifi_obytes));
-                saw_any = true;
+                samples.push((name.into_owned(), data.ifi_ibytes, data.ifi_obytes));
             }
         }
         cur = ifa.ifa_next;
     }
     unsafe { libc::freeifaddrs(addrs) };
-    saw_any.then_some((rx, tx))
+    if samples.is_empty() {
+        return None;
+    }
+    let lock = ACCUM.get_or_init(|| Mutex::new(NicMonotonicAccum::default()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.update(samples.iter().map(|(n, r, t)| (n.as_str(), *r, *t)))
 }
 
 fn launch_agent_plist_path() -> Option<PathBuf> {
@@ -853,5 +1072,65 @@ mod tests {
         assert!(out.status.success());
         let expected = parse_scutil_proxy_output(&String::from_utf8_lossy(&out.stdout));
         assert_eq!(detect_system_proxy_warning(), expected);
+    }
+
+    #[test]
+    fn parses_scutil_primary_physical_interface_and_skips_virtual_tunnels() {
+        let dock = r#"<dictionary> {
+  PrimaryInterface : en5
+  PrimaryService : AAA
+  Router : 192.168.1.1
+}"#;
+        assert_eq!(parse_scutil_primary_interface(dock).as_deref(), Some("en5"));
+
+        let tun_then_ipv6 = r#"<dictionary> {
+  PrimaryInterface : utun4
+}
+<dictionary> {
+  PrimaryInterface : en1
+}"#;
+        assert_eq!(
+            parse_scutil_primary_interface(tun_then_ipv6).as_deref(),
+            Some("en1")
+        );
+
+        assert_eq!(parse_scutil_primary_interface("  No such key\n"), None);
+    }
+
+    #[test]
+    fn nic_monotonic_accumulator_handles_32bit_counter_wrap_cleanly() {
+        let mut accum = NicMonotonicAccum::default();
+        let near_max = u32::MAX - 100;
+        let (rx1, tx1) = accum.update([("en0", near_max, 500)]).unwrap();
+        // Wrap past 4 GiB by 250 bytes (100 to MAX + 1 wrap + 149)
+        let (rx2, tx2) = accum.update([("en0", 149, 900)]).unwrap();
+        assert_eq!(rx2 - rx1, 250, "32-bit wrap must preserve exact 250-byte delta");
+        assert_eq!(tx2 - tx1, 400);
+    }
+
+    #[test]
+    fn select_best_lan_ipv4_prefers_physical_en_over_vm_bridges_and_skips_tun_or_tailscale() {
+        let candidates = vec![
+            ("utun4".to_string(), Ipv4Addr::new(198, 18, 0, 1)),
+            ("utun5".to_string(), Ipv4Addr::new(100, 64, 0, 12)),
+            ("bridge100".to_string(), Ipv4Addr::new(10, 211, 55, 2)),
+            ("en1".to_string(), Ipv4Addr::new(192, 168, 50, 4)),
+            ("en0".to_string(), Ipv4Addr::new(169, 254, 10, 2)),
+        ];
+        assert_eq!(
+            select_best_lan_ipv4(Some("en1"), &candidates),
+            Some(Ipv4Addr::new(192, 168, 50, 4))
+        );
+        // Even without scutil primary hint, physical en* beats VM bridge100.
+        assert_eq!(
+            select_best_lan_ipv4(None, &candidates),
+            Some(Ipv4Addr::new(192, 168, 50, 4))
+        );
+        // Fake-IP and Tailscale CGNAT must never be returned as LAN IP.
+        let only_tunnels = vec![
+            ("utun4".to_string(), Ipv4Addr::new(198, 18, 0, 1)),
+            ("en9".to_string(), Ipv4Addr::new(100, 100, 100, 100)),
+        ];
+        assert_eq!(select_best_lan_ipv4(None, &only_tunnels), None);
     }
 }

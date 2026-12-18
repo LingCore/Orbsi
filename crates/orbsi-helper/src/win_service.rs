@@ -5,32 +5,34 @@ use orbsi_core::helper_proto::{
     HELPER_DISPLAY_NAME, HELPER_INSTALL_DIR_REL, HELPER_PROTOCOL_VERSION,
     HELPER_RUNTIME_REG_SUBKEY, HELPER_SERVICE_NAME, WINDOWS_HELPER_PIPE_NAME,
 };
+use orbsi_core::parser::{validate_helper_runtime_yaml, MAX_SUBSCRIPTION_YAML_BYTES};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING,
-    ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR, WAIT_OBJECT_0,
+    ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-    TOKEN_USER,
+    GetTokenInformation, RevertToSelf, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FlushFileBuffers, GetFileInformationByHandle, GetFinalPathNameByHandleW, ReadFile, WriteFile,
+    GetFileAttributesW, GetFileInformationByHandle, GetFinalPathNameByHandleW, ReadFile, WriteFile,
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_FIRST_PIPE_INSTANCE,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_NAME_NORMALIZED, PIPE_ACCESS_DUPLEX,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_NAME_NORMALIZED,
+    INVALID_FILE_ATTRIBUTES, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
@@ -41,7 +43,8 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_WAIT,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
@@ -57,8 +60,8 @@ use windows_sys::Win32::System::Services::{
     SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, OpenProcess, OpenProcessToken, SetEvent, WaitForMultipleObjects,
-    WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, GetCurrentThread, OpenProcess, OpenThreadToken, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject, INFINITE,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
@@ -67,6 +70,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const PIPE_IO_TIMEOUT_MS: u32 = 5_000;
 const PIPE_BUF_BYTES: u32 = 64 * 1024;
+const PIPE_UNLIMITED_INSTANCES_U32: u32 = 255;
 
 struct JobGuard(HANDLE);
 unsafe impl Send for JobGuard {}
@@ -125,9 +129,10 @@ impl PipeStream {
 impl Drop for PipeStream {
     fn drop(&mut self) {
         if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+            // Never call blocking FlushFileBuffers here (unresponsive clients would pin all 16
+            // server slots indefinitely) and avoid DisconnectNamedPipe so fast legitimate clients
+            // can still finish draining the buffered JSON response before seeing EOF.
             unsafe {
-                FlushFileBuffers(self.handle);
-                DisconnectNamedPipe(self.handle);
                 CloseHandle(self.handle);
             }
         }
@@ -235,7 +240,8 @@ impl Write for &PipeStream {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let _ = unsafe { FlushFileBuffers(self.handle) };
+        // Do not call blocking FlushFileBuffers on Named Pipes; WriteFile already queued the
+        // full response into the kernel pipe buffer under PIPE_IO_TIMEOUT_MS.
         Ok(())
     }
 }
@@ -260,23 +266,82 @@ fn core_meta_stamp(path: &Path) -> Option<CoreMetaStamp> {
     })
 }
 
-fn is_reparse_point(path: &Path) -> Result<bool, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("无法检查路径元数据 {}: {e}", path.display()))?;
-    Ok((meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+fn reject_reparse_segment(path: &Path) -> Result<(), String> {
+    let wide = to_wide(&path.to_string_lossy());
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return Err(format!("无法访问路径 {}", path.display()));
+    }
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(format!(
+            "路径包含不允许的符号链接或挂载点: {}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
-fn verify_opened_log_handle(file: &File, allowed_norm: &Path) -> Result<(), String> {
+fn strip_prefix_case_insensitive(anchor: &Path, target: &Path) -> Option<PathBuf> {
+    let a_comps: Vec<_> = anchor.components().collect();
+    let t_comps: Vec<_> = target.components().collect();
+    if t_comps.len() < a_comps.len() {
+        return None;
+    }
+    for (a, t) in a_comps.iter().zip(t_comps.iter()) {
+        if !a
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&t.as_os_str().to_string_lossy())
+        {
+            return None;
+        }
+    }
+    let mut rel = PathBuf::new();
+    for comp in &t_comps[a_comps.len()..] {
+        rel.push(comp.as_os_str());
+    }
+    Some(rel)
+}
+
+/// Walks every directory/file segment from `anchor` (inclusive) down through `target`, rejecting
+/// `..` traversal and any NTFS symlink / junction (`FILE_ATTRIBUTE_REPARSE_POINT`) BEFORE
+/// canonicalization so swapping `%LOCALAPPDATA%\Orbsi` to a junction cannot bypass containment.
+fn reject_reparse_chain(anchor: &Path, target: &Path) -> Result<(), String> {
+    if target
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("路径包含非法目录跳转".to_string());
+    }
+    reject_reparse_segment(anchor)?;
+    let rel = strip_prefix_case_insensitive(anchor, target)
+        .ok_or_else(|| "路径不在允许的 Orbsi 目录范围内".to_string())?;
+    let mut cur = anchor.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return Err("路径包含非法组件".to_string());
+        };
+        cur.push(seg);
+        reject_reparse_segment(&cur)?;
+    }
+    Ok(())
+}
+
+fn verify_opened_file_handle(
+    file: &File,
+    allowed_norm: &Path,
+    label: &str,
+) -> Result<u64, String> {
     let handle: HANDLE = file.as_raw_handle();
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
-        return Err("无法校验日志文件句柄信息".to_string());
+        return Err(format!("无法校验{label}句柄信息"));
     }
     if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        return Err("日志文件不允许为符号链接或重解析点".to_string());
+        return Err(format!("{label}不允许为符号链接或重解析点"));
     }
     if info.nNumberOfLinks > 1 {
-        return Err("日志文件不允许为硬链接".to_string());
+        return Err(format!("{label}不允许为硬链接"));
     }
     let mut buf = vec![0u16; 1024];
     let len = unsafe {
@@ -288,7 +353,7 @@ fn verify_opened_log_handle(file: &File, allowed_norm: &Path) -> Result<(), Stri
         )
     };
     if len == 0 || (len as usize) >= buf.len() {
-        return Err("无法解析日志文件最终路径".to_string());
+        return Err(format!("无法解析{label}最终路径"));
     }
     let raw = String::from_utf16_lossy(&buf[..len as usize]);
     let final_norm = PathBuf::from(
@@ -297,9 +362,35 @@ fn verify_opened_log_handle(file: &File, allowed_norm: &Path) -> Result<(), Stri
             .to_string(),
     );
     if !final_norm.starts_with(allowed_norm) {
-        return Err("日志文件最终路径不在允许的 Orbsi 用户数据目录内".to_string());
+        return Err(format!("{label}最终路径不在允许的 Orbsi 用户数据目录内"));
     }
-    Ok(())
+    let size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+    Ok(size)
+}
+
+fn write_staged_config_win(dst: &Path, yaml: &str) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建暂存配置目录: {e}"))?;
+    }
+    let tmp = dst.with_extension(format!("yaml.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&tmp)
+        .map_err(|e| format!("无法创建暂存配置文件: {e}"))?;
+    if let Err(e) = f.write_all(yaml.as_bytes()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入暂存配置文件失败: {e}"));
+    }
+    drop(f);
+    let _ = fs::remove_file(dst);
+    fs::rename(&tmp, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("部署暂存配置文件失败: {e}")
+    })
 }
 
 struct ManagedCore {
@@ -313,21 +404,27 @@ struct ServiceState {
     owner_profile_root: Option<PathBuf>,
     allowed_root_override: Option<PathBuf>,
     core_exe: PathBuf,
+    staged_config: PathBuf,
     lifecycle: Mutex<()>,
     verified_core: Mutex<Option<CoreMetaStamp>>,
     managed: Mutex<Option<ManagedCore>>,
-    generation: Mutex<u64>,
+    generation: AtomicU64,
     active_clients: Arc<AtomicUsize>,
     shutdown: AtomicBool,
     shutdown_event: EventHandle,
 }
 
 impl ServiceState {
+    fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     fn stop_core_locked(&self) {
         let mut guard = self.managed.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(mut mc) = guard.take() {
             let _ = mc.child.kill();
             let _ = mc.child.wait();
+            let _ = fs::remove_file(&self.staged_config);
             orbsi_core::win_net::flush_windows_dns_cache();
         }
     }
@@ -345,19 +442,25 @@ impl ServiceState {
         {
             let _ = mc.child.kill();
             let _ = mc.child.wait();
+            let _ = fs::remove_file(&self.staged_config);
             orbsi_core::win_net::flush_windows_dns_cache();
         }
     }
 
     fn resolve_allowed_root(&self) -> Result<PathBuf, String> {
         if let Some(ref custom) = self.allowed_root_override {
+            reject_reparse_segment(custom)?;
             return Ok(custom.clone());
         }
         let profile_root = self
             .owner_profile_root
             .as_ref()
             .ok_or_else(|| "无法解析服务所有者的用户目录，拒绝启动".to_string())?;
-        Ok(profile_root.join("AppData").join("Local").join("Orbsi"))
+        let allowed = profile_root.join("AppData").join("Local").join("Orbsi");
+        // Verify every user-writable ancestor segment from profile_root -> AppData -> Local -> Orbsi
+        // BEFORE canonicalization so a junction on `Orbsi` or `Local` can never bypass containment.
+        reject_reparse_chain(profile_root, &allowed)?;
+        Ok(allowed)
     }
 
     fn start_core(
@@ -377,14 +480,14 @@ impl ServiceState {
         self.stop_core_locked();
 
         let allowed = self.resolve_allowed_root()?;
-        let allowed_canon = strict_canonical_lower(&allowed)
-            .map_err(|e| format!("无法解析允许的 Orbsi 数据目录: {e}"))?;
-
         let home_raw = PathBuf::from(&req.home_dir);
         let cfg_raw = PathBuf::from(&req.config_path);
-        if is_reparse_point(&home_raw)? || is_reparse_point(&cfg_raw)? {
-            return Err("运行目录或配置文件不允许为符号链接或挂载点".to_string());
-        }
+        // Reject any NTFS symlink/junction along every segment inside `allowed` BEFORE canonicalize!
+        reject_reparse_chain(&allowed, &home_raw)?;
+        reject_reparse_chain(&allowed, &cfg_raw)?;
+
+        let allowed_canon = strict_canonical_lower(&allowed)
+            .map_err(|e| format!("无法解析允许的 Orbsi 数据目录: {e}"))?;
         let home_canon_real =
             fs::canonicalize(&home_raw).map_err(|e| format!("无法解析运行目录: {e}"))?;
         let cfg_canon_real =
@@ -400,7 +503,32 @@ impl ServiceState {
         let cfg_norm = canonical_lower_from(&cfg_canon_real);
         security::validate_contained_paths(&allowed_canon, &home_norm, &cfg_norm)?;
 
+        // Open, handle-verify, YAML-allowlist-validate, and stage `config.yaml` into a helper-owned
+        // file so an unprivileged process cannot TOCTOU-swap or inject dangerous Mihomo config.
+        let cfg_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&cfg_canon_real)
+            .map_err(|e| format!("无法打开运行配置文件: {e}"))?;
+        let cfg_size = verify_opened_file_handle(&cfg_file, &allowed_canon, "运行配置文件")?;
+        if cfg_size > MAX_SUBSCRIPTION_YAML_BYTES as u64 {
+            return Err("运行配置文件超过 16 MiB 安全上限".to_string());
+        }
+        let mut cfg_buf = Vec::with_capacity((cfg_size as usize).min(256 * 1024));
+        cfg_file
+            .take(MAX_SUBSCRIPTION_YAML_BYTES as u64 + 1)
+            .read_to_end(&mut cfg_buf)
+            .map_err(|e| format!("读取运行配置文件失败: {e}"))?;
+        if cfg_buf.len() > MAX_SUBSCRIPTION_YAML_BYTES {
+            return Err("运行配置文件超过 16 MiB 安全上限".to_string());
+        }
+        let cfg_yaml = String::from_utf8(cfg_buf)
+            .map_err(|_| "运行配置文件不是有效 UTF-8 编码".to_string())?;
+        validate_helper_runtime_yaml(&cfg_yaml)?;
+        write_staged_config_win(&self.staged_config, &cfg_yaml)?;
+
         if !self.core_exe.is_file() {
+            let _ = fs::remove_file(&self.staged_config);
             return Err(format!("内核文件缺失: {}", self.core_exe.display()));
         }
         let stamp = core_meta_stamp(&self.core_exe);
@@ -414,6 +542,7 @@ impl ServiceState {
         if !already_verified {
             let actual_sha = sha256_file(&self.core_exe)?;
             if !actual_sha.eq_ignore_ascii_case(WINDOWS_MIHOMO_SHA256) {
+                let _ = fs::remove_file(&self.staged_config);
                 return Err("Mihomo 内核 SHA-256 校验不匹配，拒绝启动".to_string());
             }
             if let Some(s) = stamp {
@@ -428,7 +557,7 @@ impl ServiceState {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&log_path)
             .map_err(|e| format!("无法打开日志文件: {e}"))?;
-        verify_opened_log_handle(&log_file, &allowed_canon)?;
+        verify_opened_file_handle(&log_file, &allowed_canon, "日志文件")?;
         let log_err = log_file
             .try_clone()
             .map_err(|e| format!("复制日志句柄失败: {e}"))?;
@@ -437,16 +566,19 @@ impl ServiceState {
             .arg("-d")
             .arg(&home_canon_real)
             .arg("-f")
-            .arg(&cfg_canon_real)
+            .arg(&self.staged_config)
             // Cap Go GC heap so mihomo.exe stays ~35-70 MB even with 140k+ rulesets
-            .env("GOMEMLIMIT", "96MiB")
+            .env("GOMEMLIMIT", "160MiB")
             .env("GOGC", "40")
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err))
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .map_err(|e| format!("启动 Mihomo 失败: {e}"))?;
+            .map_err(|e| {
+                let _ = fs::remove_file(&self.staged_config);
+                format!("启动 Mihomo 失败: {e}")
+            })?;
 
         let pid = child.id();
         let job = match create_kill_on_close_job(&child) {
@@ -454,15 +586,12 @@ impl ServiceState {
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = fs::remove_file(&self.staged_config);
                 return Err("无法绑定 Mihomo 进程到 Job Object".to_string());
             }
         };
 
-        let gen_id = {
-            let mut g = self.generation.lock().unwrap_or_else(|e| e.into_inner());
-            *g += 1;
-            *g
-        };
+        let gen_id = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
 
         {
             let mut guard = self.managed.lock().unwrap_or_else(|e| e.into_inner());
@@ -473,16 +602,30 @@ impl ServiceState {
             });
         }
 
-        // Watch caller client_pid: if Orbsi crashes or already exited, immediately stop Mihomo!
+        // Watch caller client_pid with bounded wait intervals so stopping or reconnecting
+        // never leaks OS threads or process handles across the GUI's lifetime.
         let st = Arc::clone(self);
         let client_pid = req.client_pid;
         thread::spawn(move || unsafe {
             let h = OpenProcess(SYNCHRONIZE, 0, client_pid);
-            if !h.is_null() {
-                WaitForSingleObject(h, INFINITE);
-                CloseHandle(h);
+            if h.is_null() {
+                st.stop_core_if_generation(gen_id);
+                return;
             }
-            st.stop_core_if_generation(gen_id);
+            loop {
+                if st.shutdown.load(Ordering::SeqCst) || st.current_generation() != gen_id {
+                    break;
+                }
+                let wait = WaitForSingleObject(h, 2_000);
+                if wait == WAIT_OBJECT_0 {
+                    st.stop_core_if_generation(gen_id);
+                    break;
+                }
+                if wait != WAIT_TIMEOUT {
+                    break;
+                }
+            }
+            CloseHandle(h);
         });
 
         Ok(pid)
@@ -664,7 +807,7 @@ fn create_pipe_instance(
     }
     let pipe_mode =
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-    let max_instances = (MAX_CONCURRENT_CLIENTS as u32) + 2;
+    let max_instances = PIPE_UNLIMITED_INSTANCES_U32;
     let handle = unsafe {
         CreateNamedPipeW(
             pipe_w.as_ptr(),
@@ -755,15 +898,27 @@ fn run_server_loop(
     }
 
     let owner_profile_root = lookup_profile_root_for_sid(&owner_sid);
+    let staged_config = if !console_mode {
+        install_root_dir().join("staged-config.yaml")
+    } else if let Some(ref custom) = allowed_root_override {
+        custom
+            .parent()
+            .unwrap_or(custom)
+            .join(format!("orbsi-staged-{}.yaml", std::process::id()))
+    } else {
+        std::env::temp_dir().join(format!("orbsi-staged-{}.yaml", std::process::id()))
+    };
+    let _ = fs::remove_file(&staged_config);
     let state = Arc::new(ServiceState {
         owner_sid,
         owner_profile_root,
         allowed_root_override,
         core_exe,
+        staged_config,
         lifecycle: Mutex::new(()),
         verified_core: Mutex::new(None),
         managed: Mutex::new(None),
-        generation: Mutex::new(0),
+        generation: AtomicU64::new(0),
         active_clients: Arc::new(AtomicUsize::new(0)),
         shutdown: AtomicBool::new(false),
         shutdown_event,
@@ -996,22 +1151,32 @@ fn write_json_response(mut stream: &PipeStream, status: &str, json: &str) {
     let _ = stream.flush();
 }
 
+struct ImpersonateRevertGuard;
+impl Drop for ImpersonateRevertGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RevertToSelf();
+        }
+    }
+}
+
+/// Verifies client SID directly via `ImpersonateNamedPipeClient` + `OpenThreadToken` (immune to
+/// PID reuse between pipe connect and `OpenProcess`), alongside `GetNamedPipeClientProcessId`.
 fn peer_sid_and_pid_for_pipe(handle: HANDLE) -> Option<(String, u32)> {
     let mut pid: u32 = 0;
     if unsafe { GetNamedPipeClientProcessId(handle, &mut pid) } == 0 || pid == 0 {
         return None;
     }
     unsafe {
-        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if proc_h.is_null() {
+        if ImpersonateNamedPipeClient(handle) == 0 {
             return None;
         }
+        let _revert = ImpersonateRevertGuard;
         let mut token: HANDLE = std::ptr::null_mut();
-        let ok = OpenProcessToken(proc_h, TOKEN_QUERY, &mut token);
-        CloseHandle(proc_h);
-        if ok == 0 {
+        if OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) == 0 {
             return None;
         }
+        drop(_revert);
         let mut needed: u32 = 0;
         GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
         if needed == 0 {

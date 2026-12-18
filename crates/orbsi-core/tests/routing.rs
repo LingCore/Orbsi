@@ -31,8 +31,9 @@ fn tcp_port() -> u16 {
         .port()
 }
 
-// Resolve every A record to a local UDP sink. Unlike a hosts override, this happens
-// after domain matching, so it does not short-circuit on the private-IP rule.
+// Resolve A records to a local UDP sink, except `unlisted-cn-bank.example.com` which resolves to
+// a real Mainland China IP (`114.114.114.114`) so tests can verify `RULE-SET,cn_ip,DIRECT` works
+// for unlisted domestic `.com` domains (requires `cn_ip` WITHOUT `no-resolve`).
 async fn local_dns() -> String {
     let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = dns.local_addr().unwrap();
@@ -46,16 +47,36 @@ async fn local_dns() -> String {
                 continue;
             };
             let end = end + 13;
+            let qname = decode_dns_qname(&buf[12..end]);
             let a = buf[end..end + 2] == [0, 1];
             let mut response = buf[..end + 4].to_vec();
             response[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, a as u8, 0, 0, 0, 0]);
             if a {
-                response.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 1]);
+                let ip: [u8; 4] = if qname.eq_ignore_ascii_case("unlisted-cn-bank.example.com") {
+                    [114, 114, 114, 114]
+                } else {
+                    [127, 0, 0, 1]
+                };
+                response.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, ip[0], ip[1], ip[2], ip[3]]);
             }
             let _ = dns.send_to(&response, peer).await;
         }
     });
     format!("udp://{addr}")
+}
+
+fn decode_dns_qname(raw: &[u8]) -> String {
+    let mut labels = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        let len = raw[i] as usize;
+        if len == 0 || i + 1 + len > raw.len() {
+            break;
+        }
+        labels.push(String::from_utf8_lossy(&raw[i + 1..i + 1 + len]).into_owned());
+        i += 1 + len;
+    }
+    labels.join(".")
 }
 
 fn associate(port: u16) -> (TcpStream, u16) {
@@ -237,6 +258,12 @@ fn probe(relay: u16, log: &Path, host: &str, port: u16, expected: &str) -> UdpSo
     }
 }
 
+fn require_live_core() -> bool {
+    std::env::var("ORBSI_REQUIRE_LIVE_CORE")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offline_rules_and_udp_across_live_selector_switches() {
     let binary = std::env::var_os("ORBSI_TEST_MIHOMO")
@@ -251,6 +278,9 @@ async fn offline_rules_and_udp_across_live_selector_switches() {
                 })
         });
     if !binary.is_file() {
+        if require_live_core() {
+            panic!("ORBSI_REQUIRE_LIVE_CORE=1 but Mihomo binary missing at {}", binary.display());
+        }
         eprintln!("Set ORBSI_TEST_MIHOMO to exercise the routing integration test");
         return;
     }
@@ -376,12 +406,12 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
                 .values()
                 .filter(|p| p["vehicleType"].as_str() != Some("Inline"))
                 .count();
-            if http_count == 14
+            if http_count == 16
                 && all
                     .values()
                     .all(|p| p["ruleCount"].as_u64().unwrap_or(0) > 0)
             {
-                eprintln!("14/14 offline + {} inline providers ready", all.len() - http_count);
+                eprintln!("16/16 offline + {} inline providers ready", all.len() - http_count);
                 break;
             }
         }
@@ -451,13 +481,28 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
         check_udp(relay, "chatgpt.com", 443, "REJECT");
         check_udp(relay, "claude.ai", 443, "REJECT");
         check_udp(relay, "code.claude.com", 443, "REJECT");
+        check_udp(relay, "aistudio.google.com", 443, "REJECT");
+        check_udp(relay, "alkalimakersuite-pa.clients6.google.com", 443, "REJECT");
+        check_udp(relay, "waa-pa.clients6.google.com", 443, "REJECT");
+        check_udp(relay, "cloudcode-pa.googleapis.com", 443, "REJECT");
+        check_udp(relay, "us-central1-aiplatform.googleapis.com", 443, "REJECT");
+        check_udp(relay, "api.individual.githubcopilot.com", 443, "REJECT");
+        check_udp(relay, "gemini.google.com", 443, "REJECT");
+        check_udp(relay, "labs.google", 443, "REJECT");
+        check_udp(relay, "google.cn", 443, "REJECT");
+        check_udp(relay, "unknown.example.org", 443, "REJECT");
         check_udp(relay, "js.stripe.com", 443, "REJECT");
         check_udp(relay, "cdn.auth0.com", 443, "REJECT");
+        check_udp(relay, "clerk.com", 443, "REJECT");
+        check_udp(relay, "mask.icloud.com", 443, "REJECT");
         check_udp(relay, "ad.qq.com", dest, "REJECT");
         assert!(direct.recv(&mut packet).is_err(), "unexpected direct UDP");
         for host in [
             "audit.lan",
             "audit.local",
+            "audit.ts.net",
+            "msftconnecttest.com",
+            "time.apple.com",
             "www.baidu.com",
             "www.icloud.com",
             "audit-openai.example.cn",
@@ -471,11 +516,16 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
             let n = direct.recv(&mut packet).unwrap();
             assert_eq!(&packet[..n], host.as_bytes());
         }
+        // Unlisted CN `.com` banking/gov domain resolving to a CN IP (`114.114.114.114`) must match
+        // `RULE-SET,cn_ip,DIRECT` (no `no-resolve` trap!) instead of falling through to PROXY.
+        check_udp(relay, "unlisted-cn-bank.example.com", dest, "DIRECT");
+        // Domestic CN, iCloud, and LAN UDP/443 must stay DIRECT (never blocked by overseas QUIC rules).
+        for host in ["audit.lan", "audit.ts.net", "www.baidu.com", "www.icloud.com"] {
+            check_udp(relay, host, 443, "DIRECT");
+        }
     }
-    // A normal URL refresh can land while global mode is active. Do not send
-    // any selector PUT after the reload: the very first datagram must use the node.
-    let mut ordinary = cfg.clone();
-    ordinary["mode"] = json!("global");
+    // Safe Global Mode: runs under `mode: rule` with LAN/Captive/NTP DIRECT + global QUIC UDP/443
+    // REJECT + `MATCH,<primary_group>` + `MATCH,REJECT`, while also keeping `GLOBAL` pinned.
     let global_cfg = build_runtime_config(
         &source,
         &RuntimeConfigOptions {
@@ -491,11 +541,21 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
         },
     )
     .unwrap();
-    let rendered: Value = serde_yaml_ng::from_str(&global_cfg.yaml).unwrap();
-    ordinary["proxy-groups"] = rendered["proxy-groups"].clone();
+    let mut rendered: Value = serde_yaml_ng::from_str(&global_cfg.yaml).unwrap();
+    assert_eq!(rendered["mode"], "rule");
+    rendered["tun"] = json!({"enable": false});
+    rendered["mixed-port"] = json!(mixed);
+    rendered["log-level"] = json!("info");
+    rendered["dns"] = cfg["dns"].clone();
+    for provider in rendered["rule-providers"].as_object_mut().unwrap().values_mut() {
+        if provider.get("type").and_then(|v| v.as_str()) == Some("http") {
+            provider["url"] = json!("http://127.0.0.1:1/unavailable");
+            provider["proxy"] = json!("DIRECT");
+        }
+    }
     http.put(format!("http://{control}/configs?force=false"))
         .bearer_auth("test")
-        .json(&json!({"payload":ordinary.to_string()}))
+        .json(&json!({"payload": rendered.to_string()}))
         .send()
         .await
         .unwrap()
@@ -511,13 +571,83 @@ rules: ['SUB-RULE,(NETWORK,TCP),region', 'MATCH,DIRECT']
         .await
         .unwrap();
     assert_eq!(global["now"], "Orbsi");
-    // The global-mode log omits the nested node. The mock upstream below verifies delivery.
-    check_udp(relay, "unknown.example.org", dest, "GLOBAL");
+    // Safe Global Mode keeps LAN & Captive portals DIRECT, blocks QUIC UDP/443, and proxies all
+    // non-LAN traffic (including CN sites) cleanly through the pinned primary node.
+    check_udp(relay, "audit.lan", 443, "DIRECT");
+    check_udp(relay, "msftconnecttest.com", dest, "DIRECT");
+    let n = direct.recv(&mut packet).unwrap();
+    assert_eq!(&packet[..n], b"msftconnecttest.com");
+    check_udp(relay, "aistudio.google.com", 443, "REJECT");
+    check_udp(relay, "unknown.example.org", 443, "REJECT");
+    check_udp(relay, "www.baidu.com", dest, "Orbsi-2[Orbsi]");
+    assert!(proxy.recv(&mut packet).unwrap() > 0);
+    check_udp(relay, "unknown.example.org", dest, "Orbsi-2[Orbsi]");
     assert!(proxy.recv(&mut packet).unwrap() > 0);
     assert!(
         direct.recv(&mut packet).is_err(),
-        "UDP escaped on global reload"
+        "UDP escaped on Safe Global reload"
     );
+
+    // Subscription-bundled rules (`use_global_rules = false`): verify dangling `type: file`
+    // RULE-SET is pruned cleanly, `GEOIP,!CN` rewrites to `NOT,((RULE-SET,orbsi_geoip_cn))`, and
+    // subscription proxied rules still get automatic QUIC UDP/443 REJECT protection!
+    let sub_source = format!(
+        r#"
+proxies:
+  - {{name: Orbsi, type: ss, server: 127.0.0.1, port: {}, cipher: aes-128-gcm, password: fixture, udp: true}}
+proxy-groups:
+  - {{name: SubProxy, type: select, proxies: [Orbsi]}}
+rule-providers:
+  evil_file:
+    type: file
+    behavior: domain
+    path: /etc/passwd
+rules:
+  - RULE-SET,evil_file,SubProxy
+  - DOMAIN-SUFFIX,sub-overseas.example,SubProxy
+  - GEOIP,!CN,SubProxy
+  - MATCH,DIRECT
+"#,
+        proxy.local_addr().unwrap().port(),
+    );
+    let sub_cfg = build_runtime_config(
+        &sub_source,
+        &RuntimeConfigOptions {
+            controller_addr: control.clone(),
+            controller_secret: "test".into(),
+            mode: ProxyMode::Rule,
+            tun_enable: true,
+            ipv6: false,
+            override_dns: false,
+            selected_node: Some("Orbsi".into()),
+            global_rules_yaml: None,
+            ai_outlet: None,
+        },
+    )
+    .unwrap();
+    let mut sub_rendered: Value = serde_yaml_ng::from_str(&sub_cfg.yaml).unwrap();
+    sub_rendered["tun"] = json!({"enable": false});
+    sub_rendered["mixed-port"] = json!(mixed);
+    sub_rendered["log-level"] = json!("info");
+    sub_rendered["dns"] = cfg["dns"].clone();
+    for provider in sub_rendered["rule-providers"].as_object_mut().unwrap().values_mut() {
+        if provider.get("type").and_then(|v| v.as_str()) == Some("http") {
+            provider["url"] = json!("http://127.0.0.1:1/unavailable");
+            provider["proxy"] = json!("DIRECT");
+        }
+    }
+    http.put(format!("http://{control}/configs?force=false"))
+        .bearer_auth("test")
+        .json(&json!({"payload": sub_rendered.to_string()}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    check_udp(relay, "sub-overseas.example", 443, "REJECT");
+    check_udp(relay, "unlisted-cn-bank.example.com", dest, "DIRECT");
+    check_udp(relay, "unknown.example.org", dest, "SubProxy[Orbsi]");
+    assert!(proxy.recv(&mut packet).unwrap() > 0);
 
     // Replace the node list in the running core. Keep the local DNS and mock
     // rule endpoints, with exactly the same disabled TUN and open SOCKS listener.
@@ -729,6 +859,9 @@ async fn live_hot_reload_user_rules_local_port_and_connection_close() {
                 })
         });
     if !binary.is_file() {
+        if require_live_core() {
+            panic!("ORBSI_REQUIRE_LIVE_CORE=1 but Mihomo binary missing at {}", binary.display());
+        }
         eprintln!("Set ORBSI_TEST_MIHOMO to exercise live hot-reload routing test");
         return;
     }
@@ -830,7 +963,7 @@ proxy-groups:
                 .values()
                 .filter(|p| p["vehicleType"].as_str() != Some("Inline"))
                 .count();
-            if http_count == 14
+            if http_count == 16
                 && all
                     .values()
                     .all(|p| p["ruleCount"].as_u64().unwrap_or(0) > 0)
@@ -1055,4 +1188,187 @@ proxy-groups:
         )
     });
     eprintln!("Live hot-reload UserRule + allow-lan + mixed-port (open -> 0 -> open) + DELETE /connections OK");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dedicated_ai_outlet_routes_ai_vs_daily_vs_direct_and_blocks_quic() {
+    let binary = std::env::var_os("ORBSI_TEST_MIHOMO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(if cfg!(target_os = "macos") {
+                    "target/apps/Orbsi.app/Contents/Resources/core/mihomo"
+                } else {
+                    "core/mihomo.exe"
+                })
+        });
+    if !binary.is_file() {
+        if require_live_core() {
+            panic!("ORBSI_REQUIRE_LIVE_CORE=1 but Mihomo binary missing at {}", binary.display());
+        }
+        eprintln!("Set ORBSI_TEST_MIHOMO to exercise dedicated AI dual-outlet routing test");
+        return;
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    // Bind live local TCP sinks for daily & AI SS proxies so Mihomo's dial succeeds and logs `using ...`.
+    let daily_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let daily_port = daily_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((_s, _)) = daily_listener.accept().await {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    let ai_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ai_port = ai_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((_s, _)) = ai_listener.accept().await {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    let control = format!("127.0.0.1:{}", tcp_port());
+    let mixed = tcp_port();
+    let dns_port = tcp_port();
+    let local_dns_addr = local_dns().await;
+
+    let daily_yaml = format!(
+        "proxies:\n  - {{ name: Daily-HK, type: ss, server: 127.0.0.1, port: {daily_port}, cipher: aes-128-gcm, password: daily, udp: true }}\n"
+    );
+    let ai_yaml = format!(
+        "proxies:\n  - {{ name: AI-US, type: ss, server: 127.0.0.1, port: {ai_port}, cipher: aes-128-gcm, password: aius, udp: true }}\n"
+    );
+
+    let built = build_runtime_config(
+        &daily_yaml,
+        &RuntimeConfigOptions {
+            controller_addr: control.clone(),
+            controller_secret: "dual-ai-test-sec".into(),
+            mode: ProxyMode::Rule,
+            override_dns: true,
+            ipv6: false,
+            tun_enable: true,
+            selected_node: Some("Daily-HK".into()),
+            global_rules_yaml: Some(DEFAULT_GLOBAL_RULES_YAML.into()),
+            ai_outlet: Some(orbsi_core::parser::AiOutletConfig {
+                raw_yaml: ai_yaml,
+                selected_node: Some("AI-US".into()),
+                distinct_profile: true,
+            }),
+        },
+    )
+    .unwrap();
+    assert_eq!(built.ai_group.as_deref(), Some("Orbsi-AI"));
+    built.prepare_home(dir).unwrap();
+
+    let mut cfg: serde_json::Value = serde_json::from_str(&built.yaml).unwrap();
+    cfg["mixed-port"] = json!(mixed);
+    cfg["log-level"] = json!("info");
+    cfg["tun"]["enable"] = json!(false);
+    cfg["dns"] = json!({
+        "enable": true,
+        "use-hosts": false,
+        "use-system-hosts": false,
+        "ipv6": false,
+        "listen": format!("127.0.0.1:{dns_port}"),
+        "nameserver": [local_dns_addr]
+    });
+    fs::write(dir.join("config.yaml"), cfg.to_string()).unwrap();
+
+    let log = dir.join("mihomo.log");
+    let out = fs::File::create(&log).unwrap();
+    let err = out.try_clone().unwrap();
+    let _child = Core(
+        Command::new(&binary)
+            .arg("-d")
+            .arg(dir)
+            .arg("-f")
+            .arg(dir.join("config.yaml"))
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .unwrap(),
+    );
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let ready_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(r) = http
+            .get(format!("http://{control}/version"))
+            .bearer_auth("dual-ai-test-sec")
+            .send()
+            .await
+            && r.status().is_success()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "dual-outlet Mihomo never became ready:\n{}",
+            fs::read_to_string(&log).unwrap_or_default()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let check_tcp_decision = |host: &str, expected_using: &str, expected_dial: &str| {
+        let log_path = log.clone();
+        let host = host.to_string();
+        let expected_using = expected_using.to_string();
+        let expected_dial = expected_dial.to_string();
+        async move {
+            let start = fs::metadata(&log_path).unwrap().len() as usize;
+            let mut client = tokio::net::TcpStream::connect(("127.0.0.1", mixed))
+                .await
+                .unwrap();
+            let req = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
+            let _ = client.write_all(req.as_bytes()).await;
+            let target = format!("--> {host}:443 ");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let output = fs::read(&log_path).unwrap();
+                let lines = String::from_utf8_lossy(&output[start..]);
+                if let Some(line) = lines.lines().find(|l| {
+                    l.contains("[TCP]")
+                        && l.contains(&target)
+                        && (l.contains(" using ") || l.contains("dial "))
+                }) {
+                    let matched = line.contains(&format!(" using {expected_using}"))
+                        || line.contains(&format!("[TCP] dial {expected_dial} "));
+                    assert!(
+                        matched,
+                        "expected {host} -> {expected_using} / dial {expected_dial}, got: {line}"
+                    );
+                    eprintln!("TCP {host}:443 -> {expected_using}");
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "missing TCP decision for {host}: {lines}"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+    };
+
+    // 1. AI ecosystem domains (Anthropic, Vertex AI regional host, GitHub Copilot individual, Google AI Studio) -> Orbsi-AI[AI-US]
+    for host in [
+        "api.anthropic.com",
+        "us-central1-aiplatform.googleapis.com",
+        "api.individual.githubcopilot.com",
+        "alkalimakersuite-pa.clients6.google.com",
+        "antigravity.google",
+    ] {
+        check_tcp_decision(host, "Orbsi-AI[AI-US]", "Orbsi-AI").await;
+    }
+    // 2. Daily overseas domain -> primary daily group[Daily-HK]
+    check_tcp_decision("example.org", "Orbsi[Daily-HK]", "Orbsi").await;
+    // 3. Domestic & LAN/Tailscale domains -> DIRECT
+    check_tcp_decision("www.baidu.com", "DIRECT", "DIRECT").await;
+    check_tcp_decision("nas.tail1234.ts.net", "DIRECT", "DIRECT").await;
+    // 4. QUIC UDP/443 for AI & daily overseas -> REJECT
+    let (_assoc, relay) = associate(mixed);
+    let _ = probe(relay, &log, "us-central1-aiplatform.googleapis.com", 443, "REJECT");
+    let _ = probe(relay, &log, "alkalimakersuite-pa.clients6.google.com", 443, "REJECT");
+    let _ = probe(relay, &log, "www.youtube.com", 443, "REJECT");
+    eprintln!("Live Mihomo dual-outlet (Orbsi-AI vs Daily vs DIRECT + QUIC REJECT) OK");
 }

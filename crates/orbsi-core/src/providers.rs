@@ -128,25 +128,52 @@ fn read_local(path: &str, files: &LocalFiles<'_>) -> Result<Vec<Value>, String> 
     }
 }
 
+fn allow_loopback_provider_http() -> bool {
+    cfg!(any(test, debug_assertions))
+}
+
+fn is_forbidden_provider_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "host"
+            | "proxy-authorization"
+            | "x-forwarded-for"
+            | "forwarded"
+            | "x-real-ip"
+            | "cookie"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "te"
+            | "upgrade"
+    )
+}
+
 async fn download(client: &reqwest::Client, p: &Mapping) -> Result<Vec<Value>, String> {
     // A source that explicitly requires a proxy must never silently download
     // directly while the user is offline or before a tunnel exists.
     if !text(p, "proxy").is_empty() && !text(p, "proxy").eq_ignore_ascii_case("DIRECT") {
         return Err("该节点来源指定了下载代理，无法直接拉取".into());
     }
-    let url = url::Url::parse(text(p, "url")).map_err(|_| "节点来源地址无效")?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err("节点来源仅支持 HTTP 或 HTTPS".into());
-    }
+    let url = parser::validate_remote_http_url(text(p, "url"), allow_loopback_provider_http())
+        .map_err(|_| "节点来源地址无效或指向受限内网地址")?;
     let mut req = client.get(url);
     if let Some(headers) = p.get("header").and_then(Value::as_mapping) {
         for (k, v) in headers {
             let name = k.as_str().ok_or("节点来源的请求头无效")?;
+            if name.contains('\r') || name.contains('\n') || is_forbidden_provider_header(name) {
+                continue;
+            }
             let values = v
                 .as_sequence()
                 .map_or_else(|| std::slice::from_ref(v), Vec::as_slice);
             for value in values {
-                req = req.header(name, value.as_str().ok_or("节点来源的请求头无效")?);
+                let val_str = value.as_str().ok_or("节点来源的请求头无效")?;
+                if val_str.contains('\r') || val_str.contains('\n') {
+                    return Err("节点来源的请求头包含非法换行符".into());
+                }
+                req = req.header(name, val_str);
             }
         }
     }
@@ -245,13 +272,20 @@ pub async fn resolve_with_ua(
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let allow_loopback = allow_loopback_provider_http();
+            let downgraded = attempt
+                .previous()
+                .last()
+                .is_some_and(|prev| prev.scheme() == "https" && attempt.url().scheme() != "https");
             if attempt.previous().len() >= 6
+                || downgraded
+                || parser::validate_remote_http_url(attempt.url().as_str(), allow_loopback).is_err()
                 || attempt
                     .previous()
                     .iter()
                     .any(|old| old.origin() != attempt.url().origin())
             {
-                attempt.error("禁止跨站转发订阅请求头")
+                attempt.error("禁止跨站、协议降级或内网重定向")
             } else {
                 attempt.follow()
             }
@@ -525,12 +559,21 @@ fn apply_overrides(
         decoration("additional-suffix")
     )
     .into();
+    let node_type = node
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     for (key, value) in map {
         if let Some(k) = key.as_str()
             && !matches!(
                 k,
                 "additional-prefix" | "additional-suffix" | "proxy-name" | "name" | "type"
             )
+            && !parser::is_dangerous_proxy_key(k)
+            && !(k.eq_ignore_ascii_case("private-key")
+                && !(node_type == "wireguard" && parser::is_safe_inline_wireguard_key(value)))
         {
             node[k] = value.clone();
         }

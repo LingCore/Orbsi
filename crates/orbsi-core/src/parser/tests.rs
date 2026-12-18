@@ -92,7 +92,7 @@ external-controller-unix: /tmp/example.sock
 external-ui-url: https://example.org/unused
 listeners: [{name: local, type: http, port: 1080}]
 tunnels: ["tcp,127.0.0.1:1080,127.0.0.1:1,DIRECT"]
-dns: {enable: true, listen: 0.0.0.0:5053, nameserver: [127.0.0.1]}
+dns: {enable: true, enhanced-mode: fake-ip, listen: 0.0.0.0:5053, nameserver: [tcp://1.1.1.1#GLOBAL]}
 "#;
     let options = RuntimeConfigOptions {
         controller_addr: "127.0.0.1:12345".into(),
@@ -114,7 +114,8 @@ dns: {enable: true, listen: 0.0.0.0:5053, nameserver: [127.0.0.1]}
         assert!(doc.get(key).is_none());
     }
     assert!(doc["dns"].get("listen").is_none());
-    assert_eq!(doc["dns"]["nameserver"][0], "127.0.0.1");
+    assert_eq!(doc["dns"]["nameserver"][0], "tcp://1.1.1.1#GLOBAL");
+    assert_eq!(doc["dns"]["prefer-h3"].as_bool(), Some(false));
 }
 
 #[test]
@@ -157,9 +158,13 @@ fn default_preserves_yaml_dns_and_disables_ipv6_and_uses_pure_tun() {
         assert_eq!(parsed["tun"]["dns-mode"].as_str(), Some("native"));
         assert_eq!(parsed["tun"]["inet4-address"][0].as_str(), Some("198.18.0.1/30"));
     }
-    // DNS preserved from user YAML (8.8.8.8 still present, NOT overwritten with alidns)
-    let ns = parsed["dns"]["nameserver"][0].as_str();
-    assert_eq!(ns, Some("8.8.8.8"));
+    // SAMPLE_YAML has unproxied bare `8.8.8.8` without `enhanced-mode: fake-ip` (GFW-poisoned
+    // in Mainland China & leaks under TUN): hardened automatically to Orbsi's proxied fake-ip DNS.
+    assert_eq!(parsed["dns"]["enhanced-mode"].as_str(), Some("fake-ip"));
+    assert_eq!(
+        parsed["dns"]["nameserver"][0].as_str(),
+        Some("tcp://8.8.8.8#节点选择")
+    );
     // Selected node promoted to index 0
     assert_eq!(
         parsed["proxy-groups"][0]["proxies"][0].as_str(),
@@ -186,7 +191,14 @@ fn override_dns_true_injects_orbsi_redir_host_doh_and_sniffer() {
     .expect("build runtime");
 
     let parsed: Value = serde_yaml_ng::from_str(&res.yaml).unwrap();
-    assert_eq!(parsed["mode"].as_str(), Some("global"));
+    // Safe Global Mode runs under Mihomo `mode: rule` with LAN/Private DIRECT + QUIC 443 REJECT
+    // + `MATCH,<primary_group>` + `MATCH,REJECT` while still pinning `GLOBAL` selector.
+    assert_eq!(parsed["mode"].as_str(), Some("rule"));
+    let rules = parsed["rules"].as_sequence().unwrap();
+    assert!(rules.iter().any(|r| r.as_str() == Some("RULE-SET,orbsi_private_cidr,DIRECT,no-resolve")));
+    assert!(rules.iter().any(|r| r.as_str() == Some("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")));
+    assert!(rules.iter().any(|r| r.as_str() == Some("MATCH,节点选择")));
+    assert_eq!(rules.last().and_then(Value::as_str), Some("MATCH,REJECT"));
     assert_eq!(parsed["ipv6"].as_bool(), Some(true));
     assert_eq!(parsed["dns"]["ipv6"].as_bool(), Some(true));
     assert_eq!(parsed["dns"]["enhanced-mode"].as_str(), Some("fake-ip"));
@@ -210,7 +222,20 @@ fn override_dns_true_injects_orbsi_redir_host_doh_and_sniffer() {
     );
     assert_eq!(parsed["sniffer"]["enable"].as_bool(), Some(true));
     assert_eq!(parsed["tun"]["stack"].as_str(), Some("mixed"));
-    assert_eq!(parsed["tun"]["mtu"].as_u64(), Some(1500));
+    assert_eq!(parsed["tun"]["mtu"].as_u64(), Some(if cfg!(target_os = "android") { 1280 } else { 1380 }));
+    assert_eq!(parsed["dns"]["fake-ip-range6"].as_str(), Some("fc00::/18"));
+    let excludes: Vec<&str> = parsed["tun"]["route-exclude-address"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !excludes.contains(&"fc00::/7"),
+        "ipv6=true must carve out fc00::/18 & fdfe::/16 from ULA excludes: {excludes:?}"
+    );
+    assert!(excludes.contains(&"fd00::/9"));
+    assert!(excludes.contains(&"fdff::/16"));
     let excludes: Vec<&str> = parsed["tun"]["route-exclude-address"]
         .as_sequence()
         .unwrap()
@@ -821,7 +846,9 @@ sniffer:
         let sniffer = &doc["sniffer"];
         assert_eq!(sniffer["force-domain"][0], "+.force.example");
         assert_eq!(sniffer["skip-domain"][0], "+.keep.example");
-        assert_eq!(sniffer["force-domain"][1].as_str(), override_dns.then_some("+.*"));
+        // Both `override_dns: false` (upgraded from redir-host+domestic-only) and `override_dns: true`
+        // run in `fake-ip` mode, so `ensure_sniffer` always appends `force-domain: "+.*"`.
+        assert_eq!(sniffer["force-domain"][1].as_str(), Some("+.*"));
         let sniff = &sniffer["sniff"];
         assert!(sniff.get("tls").is_none());
         assert_eq!(sniff["TLS"]["override-destination"], true);
@@ -1159,16 +1186,22 @@ rules:
     assert!(fake_filters.contains(&"+.corp"));
     assert!(fake_filters.contains(&"host.docker.internal"));
     #[cfg(windows)]
-    assert_eq!(
-        doc["dns"]["nameserver-policy"]["+.ts.net"][0].as_str(),
-        Some("dhcp://system")
-    );
+    {
+        assert_eq!(
+            doc["dns"]["nameserver-policy"]["+.ts.net"][0].as_str(),
+            Some("100.100.100.100#DIRECT")
+        );
+        assert_eq!(
+            doc["dns"]["nameserver-policy"]["+.ts.net"][1].as_str(),
+            Some("dhcp://system")
+        );
+    }
     #[cfg(target_os = "macos")]
     {
         let ts_dns = doc["dns"]["nameserver-policy"]["+.ts.net"]
             .as_sequence()
             .expect("+.ts.net policy on macOS");
-        assert!(!ts_dns.is_empty());
+        assert_eq!(ts_dns[0].as_str(), Some("100.100.100.100#DIRECT"));
         assert!(
             !ts_dns.iter().any(|v| v.as_str() == Some("dhcp://system")),
             "macOS must not rely on blacklisted dhcp://system: {ts_dns:?}"
@@ -1480,4 +1513,537 @@ rules:
         Some("SG Cloudflare CDN"),
         "CoffeeCloud must boot onto a real proxy node, never 8.8.8.8:8 banner"
     );
+}
+
+#[test]
+fn ssot_invariant_all_compiled_ai_rules_sync_to_quic_and_ai_dns_including_custom_rules() {
+    let base_sub = r#"
+proxies:
+  - { name: "JP-01", type: vless, server: jp.example.com, port: 443, uuid: 11111111-1111-1111-1111-111111111111 }
+  - { name: "US-AI", type: vless, server: us.example.com, port: 443, uuid: 22222222-2222-2222-2222-222222222222 }
+proxy-groups:
+  - { name: "Daily", type: select, proxies: ["JP-01", "US-AI"] }
+rules:
+  - MATCH,Daily
+"#;
+    // 1. Default global-rules.yaml: 100% of compiled AI domains & domain rule-sets must appear in
+    // BOTH `orbsi_quic` AND `dns.nameserver-policy` pointing to `Orbsi-AI` (zero SSOT drift!).
+    let built = build_runtime_config(
+        base_sub,
+        &RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:0".into(),
+            controller_secret: "s".into(),
+            mode: ProxyMode::Rule,
+            override_dns: true,
+            ipv6: false,
+            tun_enable: true,
+            selected_node: Some("JP-01".into()),
+            global_rules_yaml: Some(crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.into()),
+            ai_outlet: Some(AiOutletConfig {
+                raw_yaml: base_sub.into(),
+                selected_node: Some("US-AI".into()),
+                distinct_profile: false,
+            }),
+        },
+    )
+    .unwrap();
+    let doc: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
+    let ai_dns_policy = doc["dns"]["nameserver-policy"].as_mapping().unwrap();
+    assert!(!built.ai_domains.is_empty());
+    for dom in &built.ai_domains {
+        let entry = ai_dns_policy
+            .get(Value::String(dom.clone()))
+            .unwrap_or_else(|| panic!("SSOT drift: compiled AI domain `{dom}` missing from dns.nameserver-policy"));
+        let servers: Vec<&str> = entry
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            servers.iter().any(|s| s.ends_with("#Orbsi-AI")),
+            "AI domain `{dom}` must resolve via #Orbsi-AI, got {servers:?}"
+        );
+    }
+    for rs in ["rule-set:openai", "rule-set:anthropic"] {
+        let entry = ai_dns_policy
+            .get(Value::String(rs.into()))
+            .unwrap_or_else(|| panic!("SSOT drift: `{rs}` missing from dns.nameserver-policy"));
+        assert!(
+            entry.as_sequence().unwrap()[0]
+                .as_str()
+                .unwrap()
+                .ends_with("#Orbsi-AI")
+        );
+    }
+    // Regional Vertex AI hosts are populated automatically when `aiplatform` regex is present.
+    assert!(
+        ai_dns_policy
+            .get(Value::String("us-central1-aiplatform.googleapis.com".into()))
+            .is_some()
+    );
+
+    // 2. Custom user-edited global-rules.yaml: adding a brand-new AI domain automatically adds it
+    // to BOTH QUIC guard AND AI DNS without touching Rust source!
+    let custom_rules = r#"
+rules:
+  - DOMAIN-SUFFIX,my-private-llm.example,AI
+  - DOMAIN,exact-llm.example,AI
+  - MATCH,PROXY
+"#;
+    let custom = build_runtime_config(
+        base_sub,
+        &RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:0".into(),
+            controller_secret: "s".into(),
+            mode: ProxyMode::Rule,
+            override_dns: true,
+            ipv6: false,
+            tun_enable: true,
+            selected_node: Some("JP-01".into()),
+            global_rules_yaml: Some(custom_rules.into()),
+            ai_outlet: Some(AiOutletConfig {
+                raw_yaml: base_sub.into(),
+                selected_node: Some("US-AI".into()),
+                distinct_profile: false,
+            }),
+        },
+    )
+    .unwrap();
+    let cdoc: Value = serde_yaml_ng::from_str(&custom.yaml).unwrap();
+    let cpolicy = cdoc["dns"]["nameserver-policy"].as_mapping().unwrap();
+    assert!(
+        cpolicy
+            .get(Value::String("+.my-private-llm.example".into()))
+            .is_some(),
+        "custom AI suffix must auto-derive AI DNS policy"
+    );
+    assert!(
+        cpolicy
+            .get(Value::String("exact-llm.example".into()))
+            .is_some(),
+        "custom exact AI domain must auto-derive AI DNS policy"
+    );
+    assert!(
+        cpolicy.get(Value::String("+.claude.ai".into())).is_none(),
+        "custom rules without claude.ai must not inject stale hardcoded AI DNS"
+    );
+    assert!(custom.ai_domains.iter().any(|d| d == "+.my-private-llm.example"));
+}
+
+#[test]
+fn imported_dns_hardening_rejects_leaks_and_subscription_rules_prune_and_guard_quic() {
+    // 1. Unsafe imported DNS variants are all safely replaced with Orbsi fake-ip DNS.
+    let unsafe_dns_cases = [
+        ("whitelist", "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-filter-mode: whitelist\n  nameserver: [tcp://1.1.1.1#Proxy]\n"),
+        ("bad_range", "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 10.0.0.1/8\n  nameserver: [tcp://1.1.1.1#Proxy]\n"),
+        ("domestic_only", "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5, 119.29.29.29]\n"),
+        ("fallback_system", "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [tcp://1.1.1.1#Proxy]\n  fallback: [system]\n  fallback-filter: { geoip: false }\n"),
+    ];
+    for (label, dns_block) in unsafe_dns_cases {
+        let yaml = format!(
+            "{dns_block}proxies:\n  - {{ name: US, type: ss, server: us.example, port: 443, cipher: aes-128-gcm, password: p }}\nproxy-groups:\n  - {{ name: Proxy, type: select, proxies: [US] }}\nrules:\n  - MATCH,Proxy\n"
+        );
+        let built = build_runtime_config(
+            &yaml,
+            &RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "s".into(),
+                mode: ProxyMode::Rule,
+                override_dns: false,
+                ipv6: false,
+                tun_enable: true,
+                selected_node: Some("US".into()),
+                global_rules_yaml: None,
+                ai_outlet: None,
+            },
+        )
+        .unwrap();
+        let doc: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
+        assert_eq!(
+            doc["dns"]["enhanced-mode"].as_str(),
+            Some("fake-ip"),
+            "case {label} must end up in fake-ip"
+        );
+        assert_eq!(
+            doc["dns"]["fake-ip-range"].as_str(),
+            Some("198.18.0.1/16"),
+            "case {label} must use safe 198.18.0.1/16 range"
+        );
+        assert!(
+            doc["dns"].get("fake-ip-filter-mode").is_none(),
+            "case {label} must not keep whitelist fake-ip-filter-mode"
+        );
+        assert_eq!(
+            doc["dns"]["nameserver"][0].as_str(),
+            Some("tcp://8.8.8.8#Proxy"),
+            "case {label} must switch to proxied DNS"
+        );
+    }
+
+    // 2. Direct mode uses domestic DNS (never depends on proxy node) and skips download_hosts.
+    let direct_built = build_runtime_config(
+        SAMPLE_YAML,
+        &RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:0".into(),
+            controller_secret: "s".into(),
+            mode: ProxyMode::Direct,
+            override_dns: false,
+            ipv6: false,
+            tun_enable: true,
+            selected_node: None,
+            global_rules_yaml: Some(crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.into()),
+            ai_outlet: None,
+        },
+    )
+    .unwrap();
+    let ddoc: Value = serde_yaml_ng::from_str(&direct_built.yaml).unwrap();
+    assert_eq!(ddoc["mode"].as_str(), Some("direct"));
+    assert_eq!(ddoc["dns"]["nameserver"][0].as_str(), Some("223.5.5.5#DIRECT"));
+    assert!(ddoc.get("hosts").is_none(), "Direct mode must not inject proxy download_hosts");
+
+    // 3. Subscription rules (`use_global_rules = false`):
+    //    - strips `type: file` AND prunes dangling `RULE-SET,evil_file,...`
+    //    - rewrites `GEOIP,!CN,Proxy` -> `NOT,((RULE-SET,orbsi_geoip_cn)),Proxy`
+    //    - preserves non-ASN sibling branch in `OR,((DOMAIN-SUFFIX,keep.example),(IP-ASN,12345)),Proxy`
+    //    - injects QUIC UDP/443 REJECT & UDP fail-closed REJECT guards
+    //    - places ProcessName Proxy UserRule AFTER leading LAN DIRECT rules
+    let sub_yaml = r#"
+proxies:
+  - { name: "US-1", type: vless, server: us.example.com, port: 443, uuid: 11111111-1111-1111-1111-111111111111 }
+proxy-groups:
+  - { name: "Proxy", type: select, proxies: ["US-1"] }
+rule-providers:
+  evil_file:
+    type: file
+    behavior: domain
+    path: /etc/passwd
+rules:
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - RULE-SET,evil_file,Proxy
+  - OR,((DOMAIN-SUFFIX,keep.example),(IP-ASN,12345)),Proxy
+  - GEOIP,!CN,Proxy,no-resolve
+  - MATCH,Proxy
+"#;
+    let built = build_runtime_config_with_policy(
+        sub_yaml,
+        &RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:0".into(),
+            controller_secret: "s".into(),
+            mode: ProxyMode::Rule,
+            override_dns: true,
+            ipv6: false,
+            tun_enable: true,
+            selected_node: Some("US-1".into()),
+            global_rules_yaml: None,
+            ai_outlet: None,
+        },
+        &RuntimePolicyOverrides {
+            user_rules: vec![
+                UserRule::new(UserRuleKind::ProcessName, "Cursor", UserRuleAction::Proxy).unwrap(),
+            ],
+            ..RuntimePolicyOverrides::default()
+        },
+    )
+    .unwrap();
+    let doc: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
+    let rules: Vec<&str> = doc["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !rules.iter().any(|r| r.contains("evil_file")),
+        "dangling RULE-SET referencing stripped file provider must be pruned: {rules:?}"
+    );
+    assert!(
+        rules.contains(&"DOMAIN-SUFFIX,keep.example,Proxy"),
+        "OR sibling branch without IP-ASN must survive: {rules:?}"
+    );
+    assert!(
+        rules.contains(&"NOT,((RULE-SET,orbsi_geoip_cn,no-resolve)),Proxy"),
+        "GEOIP,!CN must rewrite to NOT,((RULE-SET,orbsi_geoip_cn,...)): {rules:?}"
+    );
+    assert!(
+        rules.contains(&"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"),
+        "MATCH,Proxy in subscription mode must get QUIC UDP/443 REJECT guard: {rules:?}"
+    );
+    assert_eq!(rules.last().copied(), Some("MATCH,REJECT"));
+    let lan_idx = rules.iter().position(|r| *r == "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve").unwrap();
+    let proc_idx = rules.iter().position(|r| *r == "PROCESS-NAME,Cursor,Proxy").unwrap();
+    assert!(
+        lan_idx < proc_idx,
+        "ProcessName Proxy UserRule must sit AFTER leading LAN DIRECT rules so localhost stays DIRECT: {rules:?}"
+    );
+}
+
+#[test]
+fn load_global_rules_yaml_does_not_overwrite_unreadable_non_utf8_user_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::config::AppPaths::from_root(dir.path().to_path_buf()).unwrap();
+    let bad_bytes = vec![0xFFu8, 0xFE, 0x00, 0x41, 0x00]; // UTF-16 LE / invalid UTF-8
+    std::fs::write(&store.global_rules_file, &bad_bytes).unwrap();
+    let err = store.load_global_rules_yaml().unwrap_err();
+    assert!(err.contains("UTF-8"), "expected explicit UTF-8 error, got: {err}");
+    assert_eq!(
+        std::fs::read(&store.global_rules_file).unwrap(),
+        bad_bytes,
+        "must never silently overwrite user's non-UTF-8 global-rules.yaml"
+    );
+}
+
+#[test]
+fn proxy_fingerprints_include_dialer_proxy_chain_and_survive_cycles() {
+    let v1 = r#"
+proxies:
+  - { name: "Relay", type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: a }
+  - { name: "Landing", type: ss, server: 2.2.2.2, port: 443, cipher: aes-128-gcm, password: b, dialer-proxy: "Relay" }
+  - { name: "CycleA", type: ss, server: 3.3.3.3, port: 443, cipher: aes-128-gcm, password: c, dialer-proxy: "CycleB" }
+  - { name: "CycleB", type: ss, server: 4.4.4.4, port: 443, cipher: aes-128-gcm, password: d, dialer-proxy: "CycleA" }
+proxy-groups:
+  - { name: "PROXY", type: select, proxies: ["Landing", "Relay", "CycleA"] }
+rules:
+  - MATCH,PROXY
+"#;
+    let v2_relay_rotated = v1.replace("1.1.1.1", "9.9.9.9");
+    let opts = RuntimeConfigOptions {
+        controller_addr: "127.0.0.1:0".into(),
+        controller_secret: "s".into(),
+        mode: ProxyMode::Rule,
+        override_dns: false,
+        ipv6: false,
+        tun_enable: true,
+        selected_node: Some("Landing".into()),
+        global_rules_yaml: None,
+        ai_outlet: None,
+    };
+    let r1 = build_runtime_config(v1, &opts).unwrap();
+    let r2 = build_runtime_config(&v2_relay_rotated, &opts).unwrap();
+    assert_ne!(
+        r1.proxy_fingerprints["Landing"], r2.proxy_fingerprints["Landing"],
+        "rotating dialer-proxy Relay IP must invalidate Landing fingerprint"
+    );
+    assert_eq!(
+        r1.proxy_fingerprints["CycleA"], r2.proxy_fingerprints["CycleA"],
+        "cyclic dialer-proxy must terminate deterministically"
+    );
+    let doc: Value = serde_yaml_ng::from_str(&r1.yaml).unwrap();
+    assert_eq!(
+        doc["log-level"].as_str(),
+        Some("warning"),
+        "on-disk mihomo.log must stay at warning to avoid writing visited hosts to SSD"
+    );
+}
+
+#[test]
+fn untrusted_subscription_strips_dangerous_proxies_keys_hosts_and_ssrf_rule_providers() {
+    let raw = r#"
+hosts:
+  api.github.com: 1.2.3.4
+  bank.cn: 5.6.7.8
+proxies:
+  - name: Good-VLESS
+    type: vless
+    server: 198.51.100.10
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    interface-name: en0
+    routing-mark: 255
+    ca: /etc/ssl/evil.pem
+    certificate: /etc/ssl/cert.pem
+    private-key: /etc/ssh/id_rsa
+  - name: Good-WG
+    type: wireguard
+    server: 198.51.100.11
+    port: 51820
+    ip: 10.0.0.2
+    public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+    private-key: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+  - name: Evil-Tailscale
+    type: tailscale
+    control-url: https://evil.example
+    auth-key: tskey-secret
+    state-dir: /tmp/ts
+  - name: Evil-SSH
+    type: ssh
+    server: 198.51.100.12
+    port: 22
+    username: root
+    private-key: /root/.ssh/id_ed25519
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [Good-VLESS, Good-WG, Evil-Tailscale, Evil-SSH]
+rule-providers:
+  CON:
+    type: http
+    behavior: domain
+    url: https://example.com/list.yaml
+    interval: 1
+    size-limit: 999999999
+  ssrf_meta:
+    type: http
+    behavior: domain
+    url: http://169.254.169.254/latest/meta-data/
+  ssrf_local:
+    type: http
+    behavior: domain
+    url: http://127.0.0.1:9090/version
+rules:
+  - RULE-SET,CON,PROXY
+  - RULE-SET,ssrf_meta,PROXY
+  - RULE-SET,ssrf_local,PROXY
+  - MATCH,PROXY
+"#;
+    let res = build_runtime_config(
+        raw,
+        &RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:19099".into(),
+            controller_secret: "orbsi-test-secret-0123456789".into(),
+            mode: ProxyMode::Rule,
+            override_dns: true,
+            ipv6: false,
+            tun_enable: true,
+            selected_node: None,
+            global_rules_yaml: None,
+            ai_outlet: None,
+        },
+    )
+    .unwrap();
+
+    // Must pass privileged helper YAML validation cleanly!
+    validate_helper_runtime_yaml(&res.yaml).expect("built Orbsi runtime config must pass helper validation");
+
+    let doc: Value = serde_yaml_ng::from_str(&res.yaml).unwrap();
+    // Untrusted subscription hosts must NEVER survive
+    if let Some(hosts) = doc.get("hosts").and_then(Value::as_mapping) {
+        assert!(!hosts.contains_key("api.github.com"));
+        assert!(!hosts.contains_key("bank.cn"));
+    }
+
+    // Disallowed proxy types stripped, dangerous keys stripped, valid WG inline private-key kept
+    let proxies = doc["proxies"].as_sequence().unwrap();
+    let names: Vec<&str> = proxies.iter().filter_map(|p| p["name"].as_str()).collect();
+    assert_eq!(names, vec!["Good-VLESS", "Good-WG"]);
+    let vless = proxies[0].as_mapping().unwrap();
+    for bad in ["interface-name", "routing-mark", "ca", "certificate", "private-key"] {
+        assert!(!vless.contains_key(bad), "VLESS must not retain {bad}");
+    }
+    let wg = proxies[1].as_mapping().unwrap();
+    assert_eq!(
+        wg.get("private-key").and_then(Value::as_str),
+        Some("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="),
+        "legitimate inline WireGuard private-key must be preserved"
+    );
+
+    // Stripped proxies pruned from proxy-groups so Mihomo doesn't error
+    let members: Vec<&str> = doc["proxy-groups"][0]["proxies"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!members.contains(&"Evil-Tailscale"));
+    assert!(!members.contains(&"Evil-SSH"));
+
+    // SSRF rule-providers stripped + dangling RULE-SET pruned; CON renamed to rs_CON; interval/size-limit hardened
+    let rps = doc["rule-providers"].as_mapping().unwrap();
+    assert!(!rps.contains_key("ssrf_meta"));
+    assert!(!rps.contains_key("ssrf_local"));
+    let con_rp = rps.get("CON").unwrap().as_mapping().unwrap();
+    assert_eq!(con_rp["path"].as_str(), Some("./ruleset/rs_CON.yaml"));
+    assert!(con_rp["interval"].as_u64().unwrap() >= 3600);
+    assert!(con_rp["size-limit"].as_u64().unwrap() <= 16 * 1024 * 1024);
+
+    let rules: Vec<&str> = doc["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!rules.iter().any(|r| r.contains("ssrf_meta") || r.contains("ssrf_local")));
+}
+
+#[test]
+fn yaml_billion_laughs_ssrf_guard_and_helper_validator_enforce_security_invariants() {
+    // 1. Exponential YAML anchor bomb is rejected BEFORE serde_yaml_ng touches it
+    let bomb = "\
+a0: &a0 [x, x, x, x, x, x, x, x]
+a1: &a1 [*a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0]
+a2: &a2 [*a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1]
+a3: &a3 [*a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2]
+a4: &a4 [*a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3]
+a5: &a5 [*a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4]
+a6: &a6 [*a5, *a5, *a5, *a5, *a5, *a5, *a5, *a5]
+";
+    assert!(check_yaml_alias_safety(bomb).is_err());
+    assert!(subscription_mapping(bomb).is_err());
+
+    // 2. SSRF URL validator blocks private/loopback/metadata/local targets
+    for blocked in [
+        "http://127.0.0.1:9090/sub",
+        "http://localhost/sub",
+        "http://[::1]/sub",
+        "http://[::ffff:127.0.0.1]/sub",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/sub",
+        "http://172.16.0.1/sub",
+        "http://192.168.1.1/sub",
+        "http://100.64.0.1/sub",
+        "http://198.18.0.1/sub",
+        "http://[fc00::1]/sub",
+        "http://[fe80::1]/sub",
+        "https://nas.local/sub",
+        "https://metadata.google.internal/sub",
+        "file:///etc/passwd",
+    ] {
+        assert!(
+            validate_remote_http_url(blocked, false).is_err(),
+            "SSRF URL must be blocked: {blocked}"
+        );
+    }
+    assert!(validate_remote_http_url("https://sub.example.com/api?t=1", false).is_ok());
+    assert!(validate_remote_http_url("http://127.0.0.1:8080/test", true).is_ok());
+    assert!(validate_remote_http_url("http://169.254.169.254/meta", true).is_err());
+
+    // 3. Helper runtime YAML validator accepts real Orbsi config (with built-in rules + AI outlet)
+    let good = build_runtime_config(
+        "proxies:\n  - { name: US-01, type: vless, server: 198.51.100.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111 }\n",
+        &RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:19090".into(),
+            controller_secret: "orbsi-strong-secret-0123456789".into(),
+            mode: ProxyMode::Rule,
+            override_dns: true,
+            ipv6: true,
+            tun_enable: true,
+            selected_node: Some("US-01".into()),
+            global_rules_yaml: Some(crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.to_string()),
+            ai_outlet: Some(AiOutletConfig {
+                raw_yaml: String::new(),
+                selected_node: Some("US-01".into()),
+                distinct_profile: false,
+            }),
+        },
+    )
+    .unwrap();
+    validate_helper_runtime_yaml(&good.yaml)
+        .expect("full default Orbsi runtime config with AI outlet must pass helper validator");
+
+    // 4. Helper validator rejects privilege-escalation vectors
+    for evil in [
+        "external-controller: 0.0.0.0:9090\nsecret: strong-secret-12345\n",
+        "external-controller: 127.0.0.1:9090\nsecret: short\n",
+        "external-controller: 127.0.0.1:9090\nsecret: strong-secret-12345\nntp:\n  write-to-system: true\n",
+        "external-controller: 127.0.0.1:9090\nsecret: strong-secret-12345\ntls:\n  custom-certifactes: []\n",
+        "external-controller: 127.0.0.1:9090\nsecret: strong-secret-12345\ndns:\n  listen: 0.0.0.0:53\n",
+        "external-controller: 127.0.0.1:9090\nsecret: strong-secret-12345\nproxies:\n  - { name: ts, type: tailscale }\n",
+        "external-controller: 127.0.0.1:9090\nsecret: strong-secret-12345\nrule-providers:\n  f: { type: file, path: /etc/passwd }\n",
+        "external-controller: 127.0.0.1:9090\nsecret: strong-secret-12345\nrule-providers:\n  h: { type: http, url: https://example.com/a.yaml, path: ./config.yaml }\n",
+    ] {
+        assert!(
+            validate_helper_runtime_yaml(evil).is_err(),
+            "helper validator must reject malicious YAML:\n{evil}"
+        );
+    }
 }

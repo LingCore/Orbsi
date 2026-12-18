@@ -46,3 +46,20 @@ pub struct HelperStopResponse {
     pub ok: bool,
     pub error: Option<String>,
 }
+
+/// Returns true when the installed helper's compiled-in Mihomo SHA-256 matches our expected pin.
+pub fn helper_core_sha_matches(ping: &HelperPingResponse, expected_core_sha: &str) -> bool {
+    ping.core_sha256
+        .as_deref()
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(expected_core_sha))
+}
+
+/// Returns true when the running privileged helper binary or its pinned Mihomo core has drifted
+/// behind this version of Orbsi and should be upgraded in place.
+pub fn helper_ping_needs_upgrade(ping: &HelperPingResponse, expected_core_sha: &str) -> bool {
+    let version_ok = ping
+        .helper_version
+        .as_deref()
+        .is_some_and(|v| v.trim() == env!("CARGO_PKG_VERSION"));
+    !(version_ok && helper_core_sha_matches(ping, expected_core_sha))
+}

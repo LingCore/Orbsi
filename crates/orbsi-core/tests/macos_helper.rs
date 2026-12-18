@@ -60,6 +60,12 @@ fn wait_for_ping(sock: &Path) {
 #[tokio::test]
 async fn macos_helper_enforces_security_boundaries_and_kqueue_crash_teardown() {
     let Some((helper_bin, mihomo_bin)) = find_workspace_binaries() else {
+        if std::env::var("ORBSI_REQUIRE_LIVE_CORE")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+            .unwrap_or(false)
+        {
+            panic!("ORBSI_REQUIRE_LIVE_CORE=1 but macOS orbsi-helper or mihomo binary is missing");
+        }
         eprintln!("Skipping macos_helper integration test (build orbsi-helper and bundle mihomo first)");
         return;
     };
@@ -139,6 +145,23 @@ async fn macos_helper_enforces_security_boundaries_and_kqueue_crash_teardown() {
         },
     );
     assert!(sym.is_err(), "symlink config must be rejected");
+
+    // 3b. Reject malicious YAML attempting root-level config injection (ntp/0.0.0.0/tailscale)
+    let evil_yaml_cfg = runtime.join("evil-keys.yaml");
+    fs::write(
+        &evil_yaml_cfg,
+        format!("external-controller: 127.0.0.1:{port}\nsecret: helper-test-sec\nntp:\n  write-to-system: true\n"),
+    )
+    .unwrap();
+    let evil_res = helper_start_at(
+        &sock,
+        &HelperStartRequest {
+            home_dir: runtime.to_string_lossy().into_owned(),
+            config_path: evil_yaml_cfg.to_string_lossy().into_owned(),
+            client_pid: std::process::id(),
+        },
+    );
+    assert!(evil_res.is_err(), "malicious YAML keys must be rejected by helper");
 
     // 4. Valid start spawns real Mihomo, serves controller, and stops cleanly
     let core_pid = helper_start_at(

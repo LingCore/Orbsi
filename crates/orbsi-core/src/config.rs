@@ -237,6 +237,8 @@ pub struct UserRule {
     pub kind: UserRuleKind,
     pub value: String,
     pub action: UserRuleAction,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 impl UserRule {
@@ -310,6 +312,7 @@ impl UserRule {
             kind,
             value: normalized,
             action,
+            enabled: true,
         })
     }
 
@@ -551,6 +554,12 @@ impl AppSettings {
 
     pub fn remove_user_rule(&mut self, idx: usize) -> Option<UserRule> {
         (idx < self.user_rules.len()).then(|| self.user_rules.remove(idx))
+    }
+
+    pub fn toggle_user_rule(&mut self, idx: usize) -> Option<UserRule> {
+        let rule = self.user_rules.get_mut(idx)?;
+        rule.enabled = !rule.enabled;
+        Some(rule.clone())
     }
 }
 
@@ -814,17 +823,31 @@ impl AppPaths {
     }
 
     /// Ensures `global-rules.yaml` exists and reads its current contents (including any user edits)
-    /// in a single disk read on the steady-state path.
+    /// in a single disk read on the steady-state path. Never silently overwrites an unreadable or
+    /// non-UTF-8 user file — surfaces an explicit error instead.
     pub fn load_global_rules_yaml(&self) -> Result<String, String> {
-        if let Ok(existing) = fs::read_to_string(&self.global_rules_file)
-            && !crate::global_rules::is_previous_unmodified_default(&existing) {
-                return Ok(existing);
+        match fs::read_to_string(&self.global_rules_file) {
+            Ok(existing) => {
+                if !crate::global_rules::is_previous_unmodified_default(&existing) {
+                    return Ok(existing);
+                }
+                atomic_write(
+                    &self.global_rules_file,
+                    crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.as_bytes(),
+                )?;
+                Ok(crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.to_string())
             }
-        atomic_write(
-            &self.global_rules_file,
-            crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.as_bytes(),
-        )?;
-        Ok(crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.to_string())
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                atomic_write(
+                    &self.global_rules_file,
+                    crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.as_bytes(),
+                )?;
+                Ok(crate::global_rules::DEFAULT_GLOBAL_RULES_YAML.to_string())
+            }
+            Err(e) => Err(format!(
+                "读取全局规则文件 global-rules.yaml 失败（请确认文件为 UTF-8 编码或未损坏，可在设置中恢复默认）: {e}"
+            )),
+        }
     }
 
     /// Validate the chosen document before replacing the app-private template.

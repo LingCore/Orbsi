@@ -8,8 +8,7 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use crate::helper_proto::{
     HelperPingResponse, HelperStartRequest, HelperStartResponse, HelperStopResponse,
-    HELPER_PORT_REG_VALUE, HELPER_PROTOCOL_VERSION, HELPER_RUNTIME_REG_SUBKEY,
-    HELPER_SERVICE_NAME, WINDOWS_HELPER_PIPE_NAME,
+    HELPER_PROTOCOL_VERSION, HELPER_SERVICE_NAME, WINDOWS_HELPER_PIPE_NAME,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,16 +109,14 @@ pub fn current_user_sid() -> Result<String, String> {
 }
 
 /// Checks SCM state and the Windows Named Pipe (`\\.\pipe\OrbsiTunHelper`) exposed by
-/// `OrbsiTunHelper`. Falls back to the legacy volatile registry port only when upgrading from
-/// a pre-Named-Pipe helper service so existing installations keep working seamlessly.
+/// `OrbsiTunHelper`. Only the kernel-ACL Named Pipe channel is accepted (legacy loopback HTTP
+/// helper fallback has been retired).
 #[cfg(windows)]
 pub fn query_helper_state() -> HelperServiceState {
     match query_helper_scm_status() {
         Some(true) => {
             if helper_pipe_exists(WINDOWS_HELPER_PIPE_NAME) {
                 HelperServiceState::Running { port: 0 }
-            } else if let Some(port) = read_helper_runtime_port() {
-                HelperServiceState::Running { port }
             } else {
                 HelperServiceState::InstalledStopped
             }
@@ -523,40 +520,6 @@ pub fn query_helper_state() -> HelperServiceState {
     HelperServiceState::NotInstalled
 }
 
-#[cfg(windows)]
-pub fn read_helper_runtime_port() -> Option<u16> {
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
-        REG_DWORD,
-    };
-
-    let subkey = to_wide(HELPER_RUNTIME_REG_SUBKEY);
-    let valname = to_wide(HELPER_PORT_REG_VALUE);
-    unsafe {
-        let mut hkey: HKEY = std::ptr::null_mut();
-        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
-            return None;
-        }
-        let mut dtype: u32 = 0;
-        let mut data: u32 = 0;
-        let mut size: u32 = std::mem::size_of::<u32>() as u32;
-        let rc = RegQueryValueExW(
-            hkey,
-            valname.as_ptr(),
-            std::ptr::null_mut(),
-            &mut dtype,
-            &mut data as *mut u32 as *mut u8,
-            &mut size,
-        );
-        RegCloseKey(hkey);
-        if rc == 0 && dtype == REG_DWORD && data > 0 && data <= u16::MAX as u32 {
-            Some(data as u16)
-        } else {
-            None
-        }
-    }
-}
-
 /// Returns `None` if service is not installed, `Some(true)` if `SERVICE_RUNNING`,
 /// or `Some(false)` if installed in another state.
 #[cfg(windows)]
@@ -662,49 +625,74 @@ pub fn detect_system_proxy_warning() -> Option<String> {
     let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
     let enable_name = to_wide("ProxyEnable");
     let server_name = to_wide("ProxyServer");
+    let pac_name = to_wide("AutoConfigURL");
+    let auto_detect_name = to_wide("AutoDetect");
 
     unsafe {
         let mut hkey: HKEY = std::ptr::null_mut();
         if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
             return None;
         }
-        let mut dtype: u32 = 0;
-        let mut enabled: u32 = 0;
-        let mut size: u32 = std::mem::size_of::<u32>() as u32;
-        let rc = RegQueryValueExW(
-            hkey,
-            enable_name.as_ptr(),
-            std::ptr::null_mut(),
-            &mut dtype,
-            &mut enabled as *mut u32 as *mut u8,
-            &mut size,
-        );
-        if rc != 0 || dtype != REG_DWORD || enabled == 0 {
-            RegCloseKey(hkey);
-            return None;
-        }
-        let mut buf = vec![0u16; 256];
-        let mut bsize = (buf.len() * 2) as u32;
-        let mut stype: u32 = 0;
-        let srv_rc = RegQueryValueExW(
-            hkey,
-            server_name.as_ptr(),
-            std::ptr::null_mut(),
-            &mut stype,
-            buf.as_mut_ptr() as *mut u8,
-            &mut bsize,
-        );
+        let read_reg_dword = |name: &[u16]| -> Option<u32> {
+            let mut dtype: u32 = 0;
+            let mut val: u32 = 0;
+            let mut size: u32 = std::mem::size_of::<u32>() as u32;
+            let rc = RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut dtype,
+                &mut val as *mut u32 as *mut u8,
+                &mut size,
+            );
+            (rc == 0 && dtype == REG_DWORD).then_some(val)
+        };
+        let read_reg_string = |name: &[u16]| -> Option<String> {
+            let mut buf = vec![0u16; 256];
+            let mut bsize = (buf.len() * 2) as u32;
+            let mut stype: u32 = 0;
+            let rc = RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut stype,
+                buf.as_mut_ptr() as *mut u8,
+                &mut bsize,
+            );
+            if rc == 0 && stype == REG_SZ && bsize >= 2 {
+                let len = (bsize as usize / 2).saturating_sub(1);
+                let s = String::from_utf16_lossy(&buf[..len])
+                    .trim_end_matches('\0')
+                    .trim()
+                    .to_string();
+                return (!s.is_empty()).then_some(s);
+            }
+            None
+        };
+
+        let proxy_enabled = read_reg_dword(&enable_name).unwrap_or(0) != 0;
+        let proxy_server = if proxy_enabled {
+            read_reg_string(&server_name)
+        } else {
+            None
+        };
+        let pac_url = read_reg_string(&pac_name);
+        let wpad_enabled = read_reg_dword(&auto_detect_name).unwrap_or(0) != 0;
         RegCloseKey(hkey);
-        if srv_rc == 0 && stype == REG_SZ && bsize >= 2 {
-            let len = (bsize as usize / 2).saturating_sub(1);
-            let server = String::from_utf16_lossy(&buf[..len])
-                .trim_end_matches('\0')
-                .to_string();
-            if !server.is_empty() {
+
+        if proxy_enabled {
+            if let Some(server) = proxy_server {
                 return Some(format!("检测到其他程序开启了系统代理 ({server})，可能绕过 TUN"));
             }
+            return Some("检测到系统代理已开启，建议关闭其他代理软件以避免冲突".to_string());
         }
-        Some("检测到系统代理已开启，建议关闭其他代理软件以避免冲突".to_string())
+        if pac_url.is_some() {
+            return Some("检测到系统已配置自动代理脚本 (PAC)，可能绕过或干扰 TUN 分流".to_string());
+        }
+        if wpad_enabled {
+            return Some("检测到系统开启了自动检测代理 (WPAD)，如遇网页异常建议在系统代理设置中关闭".to_string());
+        }
+        None
     }
 }
 
@@ -796,15 +784,18 @@ pub fn is_tun_adapter_up(_alias: &str) -> bool {
     true
 }
 
-/// Checks whether at least one hardware Ethernet or Wi-Fi adapter is operationally UP
-/// (`IfOperStatusUp`), so `--autostart` boot reconnection can wait cleanly for Windows DHCP/Wi-Fi
-/// before bringing up TUN.
+/// Checks whether at least one operational physical/cellular/PPPoE uplink adapter is UP
+/// (`IfOperStatusUp`), including Ethernet (6), Wi-Fi (71), PPPoE/PPP (23), and 4G/5G WWAN
+/// (243/244), with a `GetBestRoute2` fallback for exotic USB tethering / NDIS uplinks.
 #[cfg(windows)]
 pub fn has_operational_physical_nic() -> bool {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
+        FreeMibTable, GetBestRoute2, GetIfTable2, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211,
+        IF_TYPE_PPP, IF_TYPE_WWANPP, IF_TYPE_WWANPP2, MIB_IF_ROW2, MIB_IF_TABLE2,
+        MIB_IPFORWARD_ROW2,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_INET};
 
     unsafe {
         let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
@@ -820,14 +811,18 @@ pub fn has_operational_physical_nic() -> bool {
             if row.OperStatus != IfOperStatusUp {
                 return false;
             }
-            // MIB_IF_TYPE_ETHERNET_CSMACD = 6, IF_TYPE_IEEE80211 = 71
-            if row.Type != 6 && row.Type != 71 {
+            let is_eth_or_wifi =
+                row.Type == IF_TYPE_ETHERNET_CSMACD || row.Type == IF_TYPE_IEEE80211;
+            let is_ppp_or_wwan = row.Type == IF_TYPE_PPP
+                || row.Type == IF_TYPE_WWANPP
+                || row.Type == IF_TYPE_WWANPP2;
+            if !is_eth_or_wifi && !is_ppp_or_wwan {
                 return false;
             }
             let flags = row.InterfaceAndOperStatusFlags._bitfield;
             let is_hardware = (flags & 0x01) != 0;
             let is_filter = (flags & 0x02) != 0;
-            if !is_hardware || is_filter {
+            if is_filter || (is_eth_or_wifi && !is_hardware) {
                 return false;
             }
             let len = row
@@ -839,9 +834,95 @@ pub fn has_operational_physical_nic() -> bool {
             !name.eq_ignore_ascii_case("Orbsi")
         });
         FreeMibTable(table_ptr as *const _);
-        found
+        if found {
+            return true;
+        }
+        // Fallback for non-standard USB tethering / virtual bridge uplinks: verify a non-loopback
+        // default IPv4 route exists via `GetBestRoute2`.
+        let mut dest: SOCKADDR_INET = std::mem::zeroed();
+        dest.Ipv4.sin_family = AF_INET;
+        dest.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes([1, 1, 1, 1]);
+        let mut route: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
+        let mut src: SOCKADDR_INET = std::mem::zeroed();
+        GetBestRoute2(
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            &dest,
+            0,
+            &mut route,
+            &mut src,
+        ) == 0
+            && !route.Loopback
     }
 }
+
+/// Registers a native Windows `NotifyIpInterfaceChange` callback (debounced) so Wi-Fi/Ethernet/
+/// hotspot switches trigger prompt connection/DNS refresh without waiting for polling intervals.
+#[cfg(windows)]
+pub fn spawn_network_change_watcher(on_change: impl Fn() + Send + Sync + 'static) {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MibInitialNotification,
+        NotifyIpInterfaceChange,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
+
+    struct Ctx {
+        cb: Box<dyn Fn() + Send + Sync>,
+        last: Mutex<Option<Instant>>,
+    }
+
+    unsafe extern "system" fn handler(
+        caller_ctx: *const core::ffi::c_void,
+        _row: *const MIB_IPINTERFACE_ROW,
+        notification_type: MIB_NOTIFICATION_TYPE,
+    ) {
+        if caller_ctx.is_null() || notification_type == MibInitialNotification {
+            return;
+        }
+        let ctx = unsafe { &*(caller_ctx as *const Ctx) };
+        let now = Instant::now();
+        if let Ok(mut last) = ctx.last.lock() {
+            if last.is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(1500)) {
+                return;
+            }
+            *last = Some(now);
+        }
+        (ctx.cb)();
+    }
+
+    let boxed = Box::new(Ctx {
+        cb: Box::new(on_change),
+        last: Mutex::new(None),
+    });
+    let ptr = Box::into_raw(boxed);
+    let mut handle: HANDLE = std::ptr::null_mut();
+    let rc = unsafe {
+        NotifyIpInterfaceChange(
+            AF_UNSPEC,
+            Some(handler),
+            ptr as *const core::ffi::c_void,
+            false,
+            &mut handle,
+        )
+    };
+    if rc != 0 {
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn spawn_network_change_watcher(on_change: impl Fn() + Send + Sync + 'static) {
+    crate::macos::spawn_network_change_watcher(on_change);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn spawn_network_change_watcher(_on_change: impl Fn() + Send + Sync + 'static) {}
 
 #[cfg(target_os = "macos")]
 pub fn has_operational_physical_nic() -> bool {
@@ -851,6 +932,163 @@ pub fn has_operational_physical_nic() -> bool {
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn has_operational_physical_nic() -> bool {
     true
+}
+
+pub(crate) fn is_usable_lan_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    let is_fake_ip = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
+    let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_link_local()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+        && !is_fake_ip
+        && !is_cgnat
+}
+
+#[cfg(windows)]
+fn is_virtual_windows_adapter(name_lower: &str) -> bool {
+    [
+        "orbsi",
+        "wintun",
+        "wireguard",
+        "tailscale",
+        "zerotier",
+        "hyper-v",
+        "vethernet",
+        "wsl",
+        "docker",
+        "vmware",
+        "virtualbox",
+        "loopback",
+        "teredo",
+        "isatap",
+    ]
+    .iter()
+    .any(|kw| name_lower.contains(kw))
+}
+
+/// Enumerates active Windows IPv4 unicast addresses on physical Ethernet/Wi-Fi adapters via
+/// `GetIfTable2` + `GetUnicastIpAddressTable` so an active Wintun default route never masks
+/// the real LAN IP with `198.18.0.1` or `0.0.0.0`.
+#[cfg(windows)]
+fn primary_lan_ipv4_from_adapters() -> Option<String> {
+    use std::collections::HashMap;
+    use std::net::Ipv4Addr;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, GetUnicastIpAddressTable, IF_TYPE_ETHERNET_CSMACD,
+        IF_TYPE_IEEE80211, MIB_IF_ROW2, MIB_IF_TABLE2, MIB_UNICASTIPADDRESS_ROW,
+        MIB_UNICASTIPADDRESS_TABLE,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, IpDadStatePreferred};
+
+    unsafe {
+        let mut if_table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut if_table) != 0 || if_table.is_null() {
+            return None;
+        }
+        let if_rows = std::slice::from_raw_parts(
+            (*if_table).Table.as_ptr() as *const MIB_IF_ROW2,
+            (*if_table).NumEntries as usize,
+        );
+        // Map InterfaceIndex -> adapter tier (0 = physical eth/wifi, 1 = other non-virtual UP NIC)
+        let mut iface_tier: HashMap<u32, u8> = HashMap::new();
+        for row in if_rows {
+            if row.OperStatus != IfOperStatusUp {
+                continue;
+            }
+            let flags = row.InterfaceAndOperStatusFlags._bitfield;
+            let is_hardware = (flags & 0x01) != 0;
+            let is_filter = (flags & 0x02) != 0;
+            if is_filter {
+                continue;
+            }
+            let alias_len = row
+                .Alias
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(row.Alias.len());
+            let desc_len = row
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(row.Description.len());
+            let alias = String::from_utf16_lossy(&row.Alias[..alias_len]).to_ascii_lowercase();
+            let desc =
+                String::from_utf16_lossy(&row.Description[..desc_len]).to_ascii_lowercase();
+            if is_virtual_windows_adapter(&alias) || is_virtual_windows_adapter(&desc) {
+                continue;
+            }
+            let is_eth_or_wifi =
+                row.Type == IF_TYPE_ETHERNET_CSMACD || row.Type == IF_TYPE_IEEE80211;
+            let tier = if is_eth_or_wifi && is_hardware {
+                0
+            } else if is_eth_or_wifi {
+                1
+            } else {
+                continue;
+            };
+            iface_tier.insert(row.InterfaceIndex, tier);
+        }
+        FreeMibTable(if_table as *const _);
+
+        let mut addr_table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+        if GetUnicastIpAddressTable(AF_INET, &mut addr_table) != 0 || addr_table.is_null() {
+            return None;
+        }
+        let addr_rows = std::slice::from_raw_parts(
+            (*addr_table).Table.as_ptr() as *const MIB_UNICASTIPADDRESS_ROW,
+            (*addr_table).NumEntries as usize,
+        );
+        let mut best: Option<(u8, Ipv4Addr)> = None;
+        for row in addr_rows {
+            let Some(&nic_tier) = iface_tier.get(&row.InterfaceIndex) else {
+                continue;
+            };
+            let ip = Ipv4Addr::from(row.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes());
+            if !is_usable_lan_ipv4(ip) {
+                continue;
+            }
+            let pref_penalty: u8 = if row.DadState == IpDadStatePreferred { 0 } else { 4 };
+            let priv_penalty: u8 = if ip.is_private() { 0 } else { 2 };
+            let score = nic_tier + priv_penalty + pref_penalty;
+            if best.is_none_or(|(best_score, _)| score < best_score) {
+                best = Some((score, ip));
+            }
+        }
+        FreeMibTable(addr_table as *const _);
+        best.map(|(_, ip)| ip.to_string())
+    }
+}
+
+/// Detects the machine's primary non-TUN LAN IPv4 address (e.g. `192.168.1.42`) for displaying
+/// actionable LAN-sharing endpoints instead of `0.0.0.0`.
+/// Prefers OS-native physical interface enumeration (`getifaddrs` on macOS, `GetIfTable2` +
+/// `GetUnicastIpAddressTable` on Windows) so an active TUN default route (`198.18.0.0/15`) never
+/// masks the real LAN IP, falling back to an unconnected RFC1918 UDP route probe.
+pub fn primary_lan_ipv4() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if let Some(ip) = crate::macos::primary_lan_ipv4() {
+        return Some(ip);
+    }
+    #[cfg(windows)]
+    if let Some(ip) = primary_lan_ipv4_from_adapters() {
+        return Some(ip);
+    }
+    use std::net::{IpAddr, UdpSocket};
+    for target in ["192.168.255.254:53", "10.255.255.254:53", "172.31.255.254:53"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(target).is_ok()
+            && let Ok(local) = sock.local_addr()
+            && let IpAddr::V4(ip) = local.ip()
+            && is_usable_lan_ipv4(ip)
+        {
+            return Some(ip.to_string());
+        }
+    }
+    None
 }
 
 #[cfg(windows)]

@@ -276,7 +276,7 @@ mod win_runner {
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, CreateProcessW, GetCurrentProcessId, GetExitCodeProcess, OpenEventW,
         OpenMutexW, OpenProcess, QueryFullProcessImageNameW, SetEvent, TerminateProcess,
-        WaitForSingleObject, INFINITE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+        WaitForSingleObject, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_TERMINATE, STARTUPINFOW,
     };
     use windows_sys::Win32::UI::Shell::{
@@ -517,10 +517,19 @@ mod win_runner {
             .get("--pid")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        let held_proc = if pid != 0 {
-            unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }
+        let (held_proc, can_sync) = if pid != 0 {
+            let full = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if !full.is_null() {
+                (full, true)
+            } else {
+                // Medium-IL watcher observing a High-IL Inno Setup installer cannot request
+                // SYNCHRONIZE, but PROCESS_QUERY_LIMITED_INFORMATION is permitted across MIC
+                // boundaries for GetExitCodeProcess polling.
+                let limited = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+                (limited, false)
+            }
         } else {
-            std::ptr::null_mut()
+            (std::ptr::null_mut(), false)
         };
 
         if let Some(ready_name) = opts.get("--ready").filter(|s| !s.is_empty()) {
@@ -555,7 +564,7 @@ mod win_runner {
             }
         } else if mode == "--watch-setup" {
             match opts.get("--start").map(PathBuf::from) {
-                Some(exe) => run_watch_setup(held_proc, &exe, instance_mutex, log_ref),
+                Some(exe) => run_watch_setup(held_proc, can_sync, &exe, instance_mutex, log_ref),
                 None => {
                     append_log(log_ref, "missing --start");
                     1
@@ -666,12 +675,29 @@ mod win_runner {
 
     fn run_watch_setup(
         setup_proc: HANDLE,
+        can_sync: bool,
         exe: &Path,
         instance_mutex: &str,
         log_file: Option<&Path>,
     ) -> i32 {
+        const STILL_ACTIVE_CODE: u32 = 259;
+        const WAIT_FAILED_CODE: u32 = 0xFFFF_FFFF;
         if !setup_proc.is_null() {
-            unsafe { WaitForSingleObject(setup_proc, INFINITE) };
+            let waited_via_sync = can_sync
+                && unsafe { WaitForSingleObject(setup_proc, 600_000) } != WAIT_FAILED_CODE;
+            if !waited_via_sync {
+                // Cross-MIC fallback: poll GetExitCodeProcess until setup.exe exits (up to 10 min).
+                let max_polls = 2_400u32;
+                for _ in 0..max_polls {
+                    let mut code = 0u32;
+                    if unsafe { GetExitCodeProcess(setup_proc, &mut code) } == 0
+                        || code != STILL_ACTIVE_CODE
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
             let mut code = 0u32;
             unsafe { GetExitCodeProcess(setup_proc, &mut code) };
             append_log(log_file, &format!("setup ended (code={code})"));
