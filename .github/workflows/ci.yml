@@ -35,6 +35,8 @@ jobs:
           codesign --verify --deep --strict target/apps/Orbsi.app
 
       - name: Verify manifests, compile all targets, run workspace tests & clippy
+        env:
+          ORBSI_REQUIRE_LIVE_CORE: "1"
         run: ./scripts/verify.sh
 
   windows-x64:
@@ -51,6 +53,26 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+
+      - name: Verify version & core manifest consistency
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -c @"
+          import json, pathlib, re
+          root = pathlib.Path('.')
+          ws_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', (root / 'Cargo.toml').read_text('utf-8')).group(1)
+          nsh = json.loads((root / 'crates/orbsi-ui/nsh.json').read_text('utf-8'))
+          assert nsh.get('version') == ws_ver, f'nsh.json ({nsh.get("version")}) != Cargo.toml ({ws_ver})'
+          win_sha = json.loads((root / 'core/core-manifest.json').read_text('utf-8'))['sha256'].lower()
+          cb = (root / 'crates/orbsi-core/src/core_binary.rs').read_text('utf-8')
+          assert re.search(r'WINDOWS_MIHOMO_SHA256:\s*&str\s*=\s*"([0-9a-fA-F]{64})"', cb).group(1).lower() == win_sha
+          mac_sha = re.search(r'MACOS_MIHOMO_SHA256:\s*&str\s*=\s*"([0-9a-fA-F]{64})"', cb).group(1).lower()
+          assert mac_sha in (root / 'scripts/run-macos.sh').read_text('utf-8').lower()
+          assert re.fullmatch(r'[0-9a-f]{64}', (root / 'core/android-arm64.sha256').read_text('utf-8').strip().lower())
+          print(f'manifest check OK: v{ws_ver}')
+          "@
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Download and verify Mihomo core for routing integration tests
         shell: pwsh
@@ -73,6 +95,8 @@ jobs:
 
       - name: Check, test, and clippy workspace
         shell: pwsh
+        env:
+          ORBSI_REQUIRE_LIVE_CORE: "1"
         run: |
           $ErrorActionPreference = 'Stop'
           cargo check --locked --workspace --all-targets
@@ -83,3 +107,37 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  android-arm64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (aarch64-linux-android target)
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Type-check orbsi-core and orbsi-ui for Android ARM64
+        run: |
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_ROOT" ]; then
+            NDK_ROOT=$(ls -1d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/ndk/* | sort -V | tail -n 1)
+          fi
+          NDK_BIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android28-clang"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          cargo check --locked -p orbsi-core -p orbsi-ui --lib --target aarch64-linux-android
+
+      - name: Compile Android VPN Java bridge against Android SDK
+        run: |
+          ANDROID_JAR=$(ls -1 "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/platforms/android-*/android.jar | sort -V | tail -n 1)
+          echo "Using $ANDROID_JAR"
+          mkdir -p /tmp/orbsi-android-classes
+          javac -encoding UTF-8 --release 8 -cp "$ANDROID_JAR" -d /tmp/orbsi-android-classes \
+            crates/orbsi-ui/android/src/dev/lingcore/orbsi/*.java

@@ -51,8 +51,11 @@ impl Chrome {
 #[cfg(not(target_os = "macos"))]
 fn reveal(open: Signal<bool>, open_secs: f32, close_secs: f32) -> Signal<f32> {
     let fraction = signal(0f32);
+    let anim_gen = signal(0u64);
     effect(move || {
         let showing = open.get();
+        let epoch = anim_gen.get_untracked().wrapping_add(1);
+        anim_gen.set(epoch);
         let old = fraction.get_untracked();
         if old == if showing { 1. } else { 0. } {
             return;
@@ -65,6 +68,9 @@ fn reveal(open: Signal<bool>, open_secs: f32, close_secs: f32) -> Signal<f32> {
         spawn(async move {
             let clock = Instant::now();
             loop {
+                if anim_gen.get_untracked() != epoch {
+                    break;
+                }
                 let dt = clock.elapsed().as_secs_f32() + 0.016;
                 let t = if showing {
                     (start + dt / open_secs).min(1.)
@@ -834,16 +840,23 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
             return None;
         }
         let ui_btn = Ui::get();
-        let (label, fg) = if checking {
-            ("正在核验日常 / AI 出口 IP…".to_string(), p.accent)
+        let ui_ai = Ui::get();
+        let (label, fg, show_switch_ai) = if checking {
+            ("正在核验日常 / AI 出口 IP…".to_string(), p.accent, false)
         } else if let Some(ref res) = result {
             let daily_part = match &res.daily {
-                Ok(t) => format!("日常 {} ({})", t.country, t.ip),
+                Ok(t) => format!("日常 {} ({} · {}ms)", t.country, t.ip, t.latency_ms),
                 Err(_) => "日常 不可达".to_string(),
             };
             let (ai_part, ai_warn) = match &res.ai {
-                Ok(t) if t.ai_restricted => (format!("AI {} 地区受限", t.country), true),
-                Ok(t) => (format!("AI {} · Claude ✓", t.country), false),
+                Ok(t) if t.ai_restricted => (
+                    format!("AI {} ({} · {}ms) 地区受限", t.country, t.ip, t.latency_ms),
+                    true,
+                ),
+                Ok(t) => (
+                    format!("AI {} ({} · {}ms) · 可用 ✓", t.country, t.ip, t.latency_ms),
+                    false,
+                ),
                 Err(_) => ("AI 不可达".to_string(), true),
             };
             let color = if ai_warn || res.daily.is_err() {
@@ -851,40 +864,73 @@ fn hero(s: Style, globe_ref: Option<nsh_core::element::ElementRef>, side: bool) 
             } else {
                 p.success
             };
-            (format!("{daily_part} · {ai_part}"), color)
+            (format!("{daily_part} · {ai_part}"), color, ai_warn)
         } else {
-            ("点击核验日常 / AI 出口 IP 与 Claude 可达性".to_string(), p.text_muted)
+            (
+                "点击核验日常 / AI 出口 IP 与 AI 地区可达性".to_string(),
+                p.text_muted,
+                false,
+            )
         };
+        let tip = label.clone();
+        let has_res = result.is_some();
+        let probe_btn = button()
+            .accessibility_label("核验出口 IP 与 AI 可达性")
+            .disabled(checking)
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .flex_row()
+            .items_center()
+            .gap(s.p(4.))
+            .py(s.p(1.5))
+            .px(s.p(4.))
+            .rounded(s.p(4.))
+            .hover(move |v| v.bg(p.surface_hover))
+            .when(has_res, move |v| {
+                v.tooltip(
+                    s.text(tip, 11., p.text_primary, false)
+                        .bg(p.surface_card)
+                        .px(s.p(6.))
+                        .py(s.p(2.)),
+                )
+            })
+            .on_press(move || ui_btn.send(Message::VerifyOutlets))
+            .child(s.image(
+                if has_res {
+                    I::ShieldCheckFill
+                } else {
+                    I::ShieldCheckDuotone
+                },
+                11.,
+                fg,
+            ))
+            .child(
+                s.text(label, 10.5, fg, has_res)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .number_of_lines(1),
+            );
         Some(
-            button()
-                .accessibility_label("核验出口 IP 与 AI 可达性")
-                .disabled(checking)
+            s.row(4.)
                 .w_full()
                 .min_w(px(0.))
-                .overflow_hidden()
-                .flex_row()
-                .items_center()
-                .gap(s.p(4.))
-                .py(s.p(1.5))
-                .px(s.p(4.))
-                .rounded(s.p(4.))
-                .hover(move |v| v.bg(p.surface_hover))
-                .on_press(move || ui_btn.send(Message::VerifyOutlets))
-                .child(s.image(
-                    if result.is_some() {
-                        I::ShieldCheckFill
-                    } else {
-                        I::ShieldCheckDuotone
-                    },
-                    11.,
-                    fg,
-                ))
-                .child(
-                    s.text(label, 10.5, fg, result.is_some())
-                        .flex_1()
-                        .min_w(px(0.))
-                        .number_of_lines(1),
-                ),
+                .child(probe_btn)
+                .child(show_switch_ai.then(|| {
+                    button()
+                        .accessibility_label("切换 AI 节点")
+                        .flex_none()
+                        .px(s.p(6.))
+                        .py(s.p(1.5))
+                        .rounded(s.p(4.))
+                        .bg(p.geo_active_bg)
+                        .hover(move |v| v.bg(p.surface_hover))
+                        .on_press(move || {
+                            ui_ai.send(Message::Navigate(ActivePane::Nodes));
+                            ui_ai.send(Message::ToggleAiPicker);
+                        })
+                        .child(s.text("切换 AI", 10., p.geo_active_text, true))
+                })),
         )
     });
     let telemetry = {
@@ -1700,7 +1746,7 @@ pub fn phone_screen() -> AnyElement {
         {
             back.send(Message::EscapePressed);
             true
-        } else if matches!(cur, ActivePane::Diagnostics | ActivePane::AppProxy) {
+        } else if cur == ActivePane::AppProxy {
             back.send(Message::Navigate(ActivePane::Settings));
             true
         } else if cur != ActivePane::Nodes {
@@ -1714,8 +1760,10 @@ pub fn phone_screen() -> AnyElement {
         let size = nsh_core::element::window();
         let inset = safe_area();
         let width = (size.width - inset.left - inset.right).0;
-        let height = (size.height - inset.top - inset.bottom).0;
-        let side = width >= 480. && width > height && height < 440.;
+        // Exclude bottom IME/keyboard inset when evaluating orientation so popping up the Android
+        // soft keyboard never flips `side` and destroys active inputs mid-typing.
+        let full_height = (size.height - inset.top).0;
+        let side = width >= 540. && width > full_height * 1.1;
         let scale = if side {
             width / (PHONE_DESIGN_WIDTH + PHONE_STATUS_WIDTH)
         } else {

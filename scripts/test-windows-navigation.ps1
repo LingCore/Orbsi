@@ -73,6 +73,7 @@ try {
     $app = Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) -PassThru
     if ($LargeList) {
         [void](Control '规则')
+        [void](Control 'QA-2499')
         if ('QA-2499' -notin (Visible-TestRows)) { throw 'The selected row is outside the initial viewport' }
         $row = (Control 'QA-2498').Current.BoundingRectangle
         [void][OrbsiPointer]::SetForegroundWindow($app.MainWindowHandle)
@@ -97,7 +98,7 @@ try {
         Click '设置'
         [void](Control '覆写 DNS')
         Click '订阅'
-        [void](Control '导入链接')
+        [void](Control '配置导入与管理')
     }
     Click '连接'
     [void](Control '连接与分流')

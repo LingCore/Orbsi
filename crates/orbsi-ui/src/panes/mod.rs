@@ -99,11 +99,11 @@ fn banner(s: Style, nodes: bool) -> AnyElement {
     let read = move |a: &crate::app::OrbsiApp| {
         a.banner_msg
             .clone()
-            .map(|(kind, txt)| (kind, txt, true, false))
+            .map(|(kind, txt)| (kind, txt, true, false, a.banner_action))
             .or_else(|| {
                 if nodes {
                     a.active_node_probe_banner()
-                        .map(|txt| (BannerKind::Error, txt, false, true))
+                        .map(|txt| (BannerKind::Error, txt, false, true, None))
                 } else {
                     None
                 }
@@ -115,7 +115,7 @@ fn banner(s: Style, nodes: bool) -> AnyElement {
         Ui::get().observe(read)
     };
     dynamic(move || {
-        msg.get().map(|(kind, txt, dismiss, is_probe_err)| {
+        msg.get().map(|(kind, txt, dismiss, is_probe_err, extra_action)| {
             let p = s.pal;
             let (fg, bg, icon) = match kind {
                 BannerKind::Error => (p.danger, p.danger_soft, I::WarningCircleFill),
@@ -130,6 +130,9 @@ fn banner(s: Style, nodes: bool) -> AnyElement {
                 .rounded(s.p(6.))
                 .child(s.image(icon, 14., fg))
                 .child(s.text(txt, 12., fg, false).flex_1())
+                .child(extra_action.map(|action| {
+                    chip(s, action.label_zh(), None, action.into_message(), true, true)
+                }))
                 .child(is_probe_err.then(|| {
                     chip(
                         s,
@@ -224,12 +227,18 @@ fn toggle(
     let state = Ui::get().observe(move |a| read(&a.settings));
     let p = s.pal;
     let progress = signal(if state.get_untracked() { 1f32 } else { 0. });
+    let anim_gen = signal(0u64);
     effect(move || {
         let to = if state.get() { 1f32 } else { 0. };
+        let epoch = anim_gen.get_untracked().wrapping_add(1);
+        anim_gen.set(epoch);
         if progress.get_untracked() != to {
             spawn(async move {
                 loop {
                     timer(std::time::Duration::from_millis(16)).await;
+                    if anim_gen.get_untracked() != epoch {
+                        break;
+                    }
                     let x = progress.get_untracked();
                     if (to - x).abs() < 0.005 {
                         progress.set(to);

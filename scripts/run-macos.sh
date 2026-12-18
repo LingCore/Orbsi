@@ -3,6 +3,13 @@ set -eu
 cd "$(dirname "$0")/.."
 app="$PWD/target/apps/Orbsi.app"
 core="$app/Contents/Resources/core/mihomo"
+archive=""
+icon_tmp=""
+cleanup() {
+    [ -n "$archive" ] && rm -f "$archive" "$core.next"
+    [ -n "$icon_tmp" ] && rm -rf "$icon_tmp"
+}
+trap cleanup EXIT
 mkdir -p "$app/Contents/MacOS" "$(dirname "$core")"
 digest=a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34
 verify() { printf '%s  %s\n' "$digest" "$1" | shasum -a 256 -c - >/dev/null; }
@@ -12,7 +19,6 @@ if ! test -f "$core" || ! verify "$core"; then
         install -m 0755 "$ORBSI_MIHOMO_MACOS" "$core"
     else
         archive=$(mktemp)
-        trap 'rm -f "$archive" "$core.next"' EXIT
         curl --fail --location --retry 3 'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-darwin-arm64-v1.19.34.gz' -o "$archive"
         gzip -dc "$archive" > "$core.next"
         verify "$core.next"
@@ -36,7 +42,6 @@ helper="$app/Contents/Resources/core/orbsi-helper"
 install -m 0755 "$target_dir/orbsi-helper" "$helper"
 strip -x "$helper"
 icon_tmp=$(mktemp -d)
-trap 'rm -rf "$icon_tmp"' EXIT
 iconset="$icon_tmp/Orbsi.iconset"
 mkdir "$iconset"
 for size in 16 32 128 256; do

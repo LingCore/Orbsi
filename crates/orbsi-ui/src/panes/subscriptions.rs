@@ -3,7 +3,10 @@ use crate::{
     app::Message,
     controls::{Style, scroll_body, spacer},
     desktop::Ui,
-    format::{subscription_expiry, subscription_quota, truncate_visual},
+    format::{
+        relative_time_zh, subscription_expiry, subscription_quota, subscription_quota_ratio,
+        truncate_visual,
+    },
     icons::PhosphorIcon as I,
 };
 use nsh_base::button;
@@ -30,6 +33,7 @@ pub fn subscriptions(s: Style) -> AnyElement {
     let ui = Ui::get();
     let p = s.pal;
     let draft = ui.observe(|a| a.url_draft.clone());
+    let pending_dl = ui.observe(|a| a.pending_deep_link.clone());
     let ua_open = ui.observe(|a| a.import_ua_open);
     let ua_draft = ui.observe(|a| a.import_ua_draft.clone());
     let global_ua = ui.observe(|a| a.settings.subscription_user_agent.clone());
@@ -42,6 +46,19 @@ pub fn subscriptions(s: Style) -> AnyElement {
         )
     });
     let editing_id = ui.observe(|a| a.editing_profile_id.clone());
+    let editing_meta = ui.observe(|a| {
+        let id = a.editing_profile_id.as_deref()?;
+        let prof = a.profiles.iter().find(|p| p.id == id)?;
+        match &prof.source {
+            ProfileSource::Url { url, user_agent } => Some((
+                prof.name.clone(),
+                true,
+                url.clone(),
+                user_agent.clone().unwrap_or_default(),
+            )),
+            ProfileSource::LocalFile { .. } => Some((prof.name.clone(), false, String::new(), String::new())),
+        }
+    });
     let confirm_delete = ui.observe(|a| a.confirm_delete_profile_id.clone());
     let edit_name = ui.observe(|a| a.edit_profile_name.clone());
     let edit_url = ui.observe(|a| a.edit_profile_url.clone());
@@ -201,11 +218,183 @@ pub fn subscriptions(s: Style) -> AnyElement {
                 !busy.get(),
             )
         }));
+    // Hoist the profile editor inputs OUTSIDE `saved`'s `dynamic(...)` so background subscription
+    // refreshes or busy ticks never destroy active `input()` elements mid-typing.
+    let edit_panel = when(
+        move || editing_id.with(|id| id.is_some()),
+        move || {
+            let url_fields = when(
+                move || editing_meta.with(|m| m.as_ref().is_some_and(|t| t.1)),
+                move || {
+                    view()
+                        .gap(s.p(5.))
+                        .child(
+                            view()
+                                .gap(s.p(2.))
+                                .child(s.text("订阅链接 (URL)", 11., p.text_muted, false))
+                                .child(s.field(
+                                    "https://…（修改后保存将立即更新该订阅）",
+                                    edit_url,
+                                    Message::EditProfileUrlChanged,
+                                    Some(Message::SaveEditProfile),
+                                )),
+                        )
+                        .child(
+                            view()
+                                .gap(s.p(2.))
+                                .child(s.text("自动更新间隔", 11., p.text_muted, false))
+                                .child(dynamic(move || {
+                                    let cur = edit_auto.get();
+                                    let mut row = s.row(4.).flex_wrap();
+                                    for (label, value) in AUTO_UPDATE_PRESETS {
+                                        row = row.child(chip(
+                                            s,
+                                            label,
+                                            None,
+                                            Message::SetEditProfileAutoHours(value),
+                                            cur == value,
+                                            true,
+                                        ));
+                                    }
+                                    row
+                                })),
+                        )
+                        .child(
+                            view()
+                                .gap(s.p(3.))
+                                .child(
+                                    view()
+                                        .gap(s.p(2.))
+                                        .child(s.text(
+                                            "单条订阅 User-Agent（留空沿用全局默认）",
+                                            11.,
+                                            p.text_muted,
+                                            false,
+                                        ))
+                                        .child(s.field(
+                                            "留空使用全局默认 UA…",
+                                            edit_ua,
+                                            Message::EditProfileUaChanged,
+                                            Some(Message::SaveEditProfile),
+                                        )),
+                                )
+                                .child(dynamic(move || {
+                                    let cur = edit_ua.get();
+                                    let cur_trimmed = cur.trim();
+                                    let mut row = s.row(4.).flex_wrap();
+                                    for (label, value) in UA_PRESETS {
+                                        let preset_active = match value {
+                                            None => cur_trimmed.is_empty(),
+                                            Some(v) => cur_trimmed == v,
+                                        };
+                                        row = row.child(chip(
+                                            s,
+                                            label,
+                                            None,
+                                            Message::ApplyEditProfileUaPreset(value),
+                                            preset_active,
+                                            true,
+                                        ));
+                                    }
+                                    row
+                                })),
+                        )
+                },
+            );
+            let editor_ref = element_ref();
+            let revealed = std::cell::Cell::new(false);
+            let ref_for_layout = editor_ref;
+            s.card()
+                .px(s.p(12.))
+                .py(s.p(10.))
+                .gap(s.p(6.))
+                .border_color(p.accent)
+                .child(
+                    s.row(6.)
+                        .child(s.image(I::SlidersHorizontalDuotone, 14., p.accent))
+                        .child(
+                            s.dyn_text(
+                                move || {
+                                    editing_meta.with(|m| {
+                                        m.as_ref().map_or_else(
+                                            || "编辑配置".to_string(),
+                                            |(name, _, _, _)| {
+                                                format!("编辑配置 · {}", truncate_visual(name, 22))
+                                            },
+                                        )
+                                    })
+                                },
+                                12.5,
+                                p.text_primary,
+                                true,
+                            )
+                            .flex_1()
+                            .number_of_lines(1),
+                        ),
+                )
+                .child(
+                    view()
+                        .gap(s.p(2.))
+                        .child(s.text("订阅名称", 11., p.text_muted, false))
+                        .child(s.field(
+                            "输入自定义名称…",
+                            edit_name,
+                            Message::EditProfileNameChanged,
+                            Some(Message::SaveEditProfile),
+                        )),
+                )
+                .child(url_fields)
+                .child(
+                    s.row(6.)
+                        .child(spacer())
+                        .child(s.action(
+                            "取消",
+                            None,
+                            Message::CancelEditProfile,
+                            26.,
+                            10.,
+                            false,
+                            true,
+                        ))
+                        .child(dynamic(move || {
+                            let (is_url, saved_url, saved_ua) = editing_meta.with(|m| {
+                                m.as_ref().map_or((false, String::new(), String::new()), |t| {
+                                    (t.1, t.2.clone(), t.3.clone())
+                                })
+                            });
+                            let will_refresh = is_url
+                                && (edit_url.get().trim() != saved_url.as_str()
+                                    || edit_ua.get().trim() != saved_ua.as_str());
+                            s.action(
+                                if will_refresh { "保存并更新" } else { "保存更改" },
+                                None,
+                                Message::SaveEditProfile,
+                                26.,
+                                12.,
+                                true,
+                                !busy.get(),
+                            )
+                        })),
+                )
+                .element_ref(&editor_ref)
+                .on_layout(move |b: &nsh_core::Bounds<Points>| {
+                    if b.size.height.0 > 0. && !revealed.replace(true) {
+                        request_animation_frame(move |_| {
+                            ref_for_layout.reveal(
+                                RevealOptions::default()
+                                    .vertical(nsh_core::ScrollAlignment::Nearest),
+                            );
+                        });
+                    }
+                })
+        },
+    );
     let saved = dynamic(move || {
         let (items, active, ai_active) = profiles.get();
         if items.is_empty() {
             return view();
         }
+        let now_secs = orbsi_core::config::now_epoch_secs();
         let mut col = view().gap(s.p(8.)).child(s.text(
             format!("已保存配置 ({})", items.len()),
             12.,
@@ -217,11 +406,10 @@ pub fn subscriptions(s: Style) -> AnyElement {
             let is_ai = ai_active.as_ref() == Some(&prof.id);
             let is_editing = editing_id.get().as_deref() == Some(prof.id.as_str());
             let confirming_delete = confirm_delete.get().as_deref() == Some(prof.id.as_str());
-            let is_url = matches!(prof.source, ProfileSource::Url { .. });
-            let (kind, orig_url, custom_ua, refresh) = match prof.source {
-                ProfileSource::Url { url, user_agent } => (
+            let (kind, is_url, custom_ua, refresh) = match prof.source {
+                ProfileSource::Url { user_agent, .. } => (
                     "订阅",
-                    Some(url),
+                    true,
                     user_agent,
                     Some(chip(
                         s,
@@ -232,7 +420,7 @@ pub fn subscriptions(s: Style) -> AnyElement {
                         !busy.get(),
                     )),
                 ),
-                ProfileSource::LocalFile { .. } => ("本地", None, None, None),
+                ProfileSource::LocalFile { .. } => ("本地", false, None, None),
             };
             let name = prof.name.clone();
             let role_badge = match (selected, is_ai) {
@@ -241,12 +429,22 @@ pub fn subscriptions(s: Style) -> AnyElement {
                 (false, true) => Some(("AI 专线", p.geo_active_text, p.geo_active_bg)),
                 (false, false) => None,
             };
+            let updated_label = if is_url {
+                relative_time_zh(prof.updated_at_secs, now_secs)
+                    .map(|rel| format!(" · {rel}"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let auto_label = match prof.auto_update_hours {
                 Some(0) => " · 自动更新关".to_string(),
                 Some(h) => format!(" · 每 {h}h 更新"),
                 None => String::new(),
             };
-            let meta_line = format!("{kind} · {} 个节点{auto_label}", prof.node_count);
+            let meta_line = format!(
+                "{kind} · {} 个节点{updated_label}{auto_label}",
+                prof.node_count
+            );
             let prof_id_for_ai = prof.id.clone();
             let activate = button()
                 .w_full()
@@ -355,138 +553,7 @@ pub fn subscriptions(s: Style) -> AnyElement {
                 .border_color(if selected || is_editing || is_ai { p.accent } else { p.border })
                 .child(activate)
                 .child(action_bar);
-            if is_editing {
-                let field_group = |label: &'static str, field: AnyElement| {
-                    view()
-                        .gap(s.p(2.))
-                        .child(s.text(label, 11., p.text_muted, false))
-                        .child(field)
-                };
-                let mut editor = view()
-                    .pt(s.p(4.))
-                    .gap(s.p(4.))
-                    .border_t(s.p(1.))
-                    .border_t_color(p.border_subtle)
-                    .child(field_group(
-                        "订阅名称",
-                        s.field(
-                            "输入自定义名称…",
-                            edit_name,
-                            Message::EditProfileNameChanged,
-                            Some(Message::SaveEditProfile),
-                        ),
-                    ));
-                if is_url {
-                    editor = editor
-                        .child(field_group(
-                            "订阅链接 (URL)",
-                            s.field(
-                                "https://…（修改后保存将立即更新该订阅）",
-                                edit_url,
-                                Message::EditProfileUrlChanged,
-                                Some(Message::SaveEditProfile),
-                            ),
-                        ))
-                        .child(
-                            view()
-                                .gap(s.p(2.))
-                                .child(s.text("自动更新间隔", 11., p.text_muted, false))
-                                .child(dynamic(move || {
-                                    let cur = edit_auto.get();
-                                    let mut row = s.row(4.).flex_wrap();
-                                    for (label, value) in AUTO_UPDATE_PRESETS {
-                                        row = row.child(chip(
-                                            s,
-                                            label,
-                                            None,
-                                            Message::SetEditProfileAutoHours(value),
-                                            cur == value,
-                                            true,
-                                        ));
-                                    }
-                                    row
-                                })),
-                        )
-                        .child(
-                            view()
-                                .gap(s.p(3.))
-                                .child(field_group(
-                                    "单条订阅 User-Agent（留空沿用全局默认）",
-                                    s.field(
-                                        "留空使用全局默认 UA…",
-                                        edit_ua,
-                                        Message::EditProfileUaChanged,
-                                        Some(Message::SaveEditProfile),
-                                    ),
-                                ))
-                                .child(dynamic(move || {
-                                    let cur = edit_ua.get();
-                                    let cur_trimmed = cur.trim();
-                                    let mut row = s.row(4.).flex_wrap();
-                                    for (label, value) in UA_PRESETS {
-                                        let preset_active = match value {
-                                            None => cur_trimmed.is_empty(),
-                                            Some(v) => cur_trimmed == v,
-                                        };
-                                        row = row.child(chip(
-                                            s,
-                                            label,
-                                            None,
-                                            Message::ApplyEditProfileUaPreset(value),
-                                            preset_active,
-                                            true,
-                                        ));
-                                    }
-                                    row
-                                })),
-                        );
-                }
-                let saved_url = orig_url.clone().unwrap_or_default();
-                let saved_ua = custom_ua.clone().unwrap_or_default();
-                editor = editor.child(
-                    s.row(6.)
-                        .child(spacer())
-                        .child(s.action(
-                            "取消",
-                            None,
-                            Message::CancelEditProfile,
-                            26.,
-                            10.,
-                            false,
-                            true,
-                        ))
-                        .child(dynamic(move || {
-                            let will_refresh = is_url
-                                && (edit_url.get().trim() != saved_url.as_str()
-                                    || edit_ua.get().trim() != saved_ua.as_str());
-                            s.action(
-                                if will_refresh { "保存并更新" } else { "保存更改" },
-                                None,
-                                Message::SaveEditProfile,
-                                26.,
-                                12.,
-                                true,
-                                true,
-                            )
-                        })),
-                );
-                let editor_ref = element_ref();
-                let revealed = std::cell::Cell::new(false);
-                let ref_for_layout = editor_ref;
-                let editor = editor
-                    .element_ref(&editor_ref)
-                    .on_layout(move |b: &nsh_core::Bounds<Points>| {
-                        if b.size.height.0 > 0. && !revealed.replace(true) {
-                            request_animation_frame(move |_| {
-                                ref_for_layout.reveal(
-                                    RevealOptions::default()
-                                        .vertical(nsh_core::ScrollAlignment::Nearest),
-                                );
-                            });
-                        }
-                    });
-                card = card.child(editor);
-            } else if let Some(ua) = custom_ua {
+            if let Some(ua) = custom_ua {
                 card = card.child(
                     s.row(4.)
                         .px(s.p(4.))
@@ -500,7 +567,8 @@ pub fn subscriptions(s: Style) -> AnyElement {
             }
             if let Some(info) = &prof.subscription {
                 let quota = subscription_quota(info);
-                let expiry = subscription_expiry(info.expire, orbsi_core::config::now_epoch_secs());
+                let ratio = subscription_quota_ratio(info);
+                let expiry = subscription_expiry(info.expire, now_secs);
                 if quota.is_some() || expiry.is_some() {
                     let mut details = s.row(6.).flex_wrap().justify_between().px(s.p(4.)).pb(s.p(2.));
                     if let Some(quota) = quota {
@@ -511,6 +579,26 @@ pub fn subscriptions(s: Style) -> AnyElement {
                         details = details.child(s.text(label, 12., color, false));
                     }
                     card = card.child(details);
+                    if let Some(used_ratio) = ratio {
+                        let bar_col = if used_ratio >= 0.90 {
+                            p.danger
+                        } else if used_ratio >= 0.75 {
+                            p.warning
+                        } else {
+                            p.accent
+                        };
+                        card = card.child(
+                            view().px(s.p(4.)).pb(s.p(2.)).child(
+                                view().h(s.p(3.5)).bg(p.pill_bg).rounded(s.p(2.)).child(
+                                    view()
+                                        .w(nsh_core::geometry::Percentage(used_ratio))
+                                        .h_full()
+                                        .rounded(s.p(2.))
+                                        .bg(bar_col),
+                                ),
+                            ),
+                        );
+                    }
                 }
             }
             if confirming_delete && !is_editing {
@@ -534,6 +622,71 @@ pub fn subscriptions(s: Style) -> AnyElement {
         }
         col
     });
+    let deep_link_confirm = dynamic(move || {
+        let Some(dl) = pending_dl.get() else {
+            return view();
+        };
+        let is_insecure_http = dl.scheme == "http";
+        let title = if let Some(name) = dl.name.as_deref().filter(|n| !n.trim().is_empty()) {
+            format!("外部链接请求导入订阅「{}」", truncate_visual(name, 26))
+        } else {
+            "外部链接请求导入订阅".to_string()
+        };
+        let target_summary = if is_insecure_http {
+            format!("目标主机：{}（明文 HTTP，请谨慎核对）", dl.host)
+        } else {
+            format!("目标主机：{}（{}）", dl.host, dl.scheme.to_ascii_uppercase())
+        };
+        s.card()
+            .px(s.p(12.))
+            .py(s.p(10.))
+            .gap(s.p(7.))
+            .border_color(if is_insecure_http { p.danger } else { p.warning })
+            .child(
+                s.row(6.)
+                    .child(s.image(
+                        I::WarningCircleFill,
+                        16.,
+                        if is_insecure_http { p.danger } else { p.warning },
+                    ))
+                    .child(s.text(title, 13., p.text_primary, true).flex_1()),
+            )
+            .child(s.text(
+                target_summary,
+                12.,
+                if is_insecure_http { p.danger } else { p.text_secondary },
+                true,
+            ))
+            .child(s.text(dl.url, 11.5, p.text_muted, false))
+            .child(s.text(
+                "仅在确认链接来自受信任的服务商时继续；点击「确认导入」前不会发起任何网络请求或替换当前订阅。",
+                11.5,
+                p.text_muted,
+                false,
+            ))
+            .child(
+                s.row(8.)
+                    .justify_end()
+                    .child(s.action(
+                        "取消",
+                        None,
+                        Message::CancelDeepLinkImport,
+                        28.,
+                        12.,
+                        false,
+                        true,
+                    ))
+                    .child(s.action(
+                        "确认导入",
+                        None,
+                        Message::ConfirmDeepLinkImport,
+                        28.,
+                        14.,
+                        true,
+                        !busy.get(),
+                    )),
+            )
+    });
     view()
         .flex_1()
         .min_h(px(0.))
@@ -545,8 +698,10 @@ pub fn subscriptions(s: Style) -> AnyElement {
                 .px(s.p(14.))
                 .py(s.p(10.))
                 .gap(s.p(10.))
+                .child(deep_link_confirm)
                 .child(url)
                 .child(local)
+                .child(edit_panel)
                 .child(saved),
         ))
         .into_element()

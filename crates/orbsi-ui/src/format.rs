@@ -89,6 +89,34 @@ pub fn subscription_expiry(expires: Option<u64>, now: u64) -> Option<(String, bo
     Some((format!("{} {label}", date.format("%Y-%m-%d")), expired))
 }
 
+/// Returns the fraction of subscription quota used (`0.0..=1.0`) when both `total` and usage exist.
+pub fn subscription_quota_ratio(info: &orbsi_core::config::SubscriptionInfo) -> Option<f32> {
+    let total = info.total.filter(|&t| t > 0)?;
+    let used = info
+        .upload
+        .zip(info.download)
+        .map(|(u, d)| u.saturating_add(d))?;
+    Some(((used as f64 / total as f64).clamp(0.0, 1.0)) as f32)
+}
+
+/// Formats a past Unix epoch timestamp into a concise Chinese relative update label.
+pub fn relative_time_zh(updated_at_secs: u64, now_secs: u64) -> Option<String> {
+    if updated_at_secs == 0 {
+        return None;
+    }
+    let delta = now_secs.saturating_sub(updated_at_secs);
+    let text = if delta < 60 {
+        "刚刚更新".to_string()
+    } else if delta < 3600 {
+        format!("{} 分钟前更新", delta / 60)
+    } else if delta < 86_400 {
+        format!("{} 小时前更新", delta / 3600)
+    } else {
+        format!("{} 天前更新", delta / 86_400)
+    };
+    Some(text)
+}
+
 /// Visual-width truncation calibrated for proportional `Microsoft YaHei UI` (in tenths of a
 /// lowercase ASCII width so wide uppercase letters like `W`/`M`/`S` never overflow narrow slots).
 /// `max_units` keeps the familiar half-CJK scale (e.g. `20` ≈ 10 CJK, ~15 uppercase, ~20 lowercase).
@@ -203,5 +231,25 @@ mod tests {
         let clipped = truncate_visual("超长中文节点名称测试一下会不会越界", 16);
         assert!(clipped.ends_with('…'));
         assert!(clipped.chars().map(char_visual_tenths).sum::<usize>() <= 160);
+    }
+
+    #[test]
+    fn quota_ratio_and_relative_update_time_format_cleanly() {
+        let mut info = orbsi_core::config::SubscriptionInfo::default();
+        assert_eq!(subscription_quota_ratio(&info), None);
+        info.total = Some(1000);
+        assert_eq!(subscription_quota_ratio(&info), None);
+        info.upload = Some(250);
+        info.download = Some(500);
+        assert!((subscription_quota_ratio(&info).unwrap() - 0.75).abs() < 0.001);
+        info.download = Some(900);
+        assert_eq!(subscription_quota_ratio(&info), Some(1.0));
+
+        let now = 1_000_000;
+        assert_eq!(relative_time_zh(0, now), None);
+        assert_eq!(relative_time_zh(now - 30, now).as_deref(), Some("刚刚更新"));
+        assert_eq!(relative_time_zh(now - 1_000, now).as_deref(), Some("16 分钟前更新"));
+        assert_eq!(relative_time_zh(now - 7_200, now).as_deref(), Some("2 小时前更新"));
+        assert_eq!(relative_time_zh(now - 172_800, now).as_deref(), Some("2 天前更新"));
     }
 }

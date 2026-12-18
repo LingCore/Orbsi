@@ -47,6 +47,14 @@ echo "==> [3/4] Running cargo test --locked --workspace"
 if [[ "$(uname -s)" == "Darwin" ]]; then
     # Ensure macos_helper integration test exercises the latest helper binary.
     cargo build --locked -p orbsi-helper
+    if [[ -f "target/apps/Orbsi.app/Contents/Resources/core/mihomo" ]]; then
+        export ORBSI_REQUIRE_LIVE_CORE="${ORBSI_REQUIRE_LIVE_CORE:-1}"
+    fi
+elif [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* || "$(uname -s)" == CYGWIN* ]]; then
+    cargo build --locked -p orbsi-helper
+    if [[ -f "core/mihomo.exe" ]]; then
+        export ORBSI_REQUIRE_LIVE_CORE="${ORBSI_REQUIRE_LIVE_CORE:-1}"
+    fi
 fi
 cargo test --locked --workspace
 

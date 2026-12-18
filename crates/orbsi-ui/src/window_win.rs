@@ -270,6 +270,7 @@ impl Drop for SingleInstanceGuard {
 
 pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\OrbsiSingleInstanceMutex";
 pub const QUIT_EVENT_NAME: &str = "Local\\OrbsiQuitEvent";
+pub const DEEP_LINK_EVENT_NAME: &str = "Local\\OrbsiDeepLinkEvent";
 
 /// Signals any running `orbsi.exe` instance to stop TUN cleanly and exit (`--quit`),
 /// then waits up to 12 s for its single-instance mutex to release. Used by Inno Setup
@@ -347,6 +348,84 @@ pub fn wait_for_quit_event_blocking() -> bool {
     }
 }
 
+/// Writes a validated `orbsi://` or `clash://` URI into the user's private runtime directory
+/// and signals `Local\OrbsiDeepLinkEvent` so an already-running instance shows its explicit
+/// confirmation card without spawning a duplicate window.
+fn forward_deep_link_from_args() {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+    use windows::core::PCWSTR;
+
+    let Some(uri) = std::env::args()
+        .skip(1)
+        .find(|arg| arg.len() <= 8192 && orbsi_core::config::parse_deep_link_subscription_url(arg).is_some())
+    else {
+        return;
+    };
+    let Ok(paths) = orbsi_core::config::AppPaths::default_app() else {
+        return;
+    };
+    let target = paths.runtime_dir.join("pending-deeplink.txt");
+    let tmp = paths
+        .runtime_dir
+        .join(format!("pending-deeplink-{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, uri.as_bytes()).is_err() {
+        return;
+    }
+    let _ = std::fs::remove_file(&target);
+    if std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    let ev_w: Vec<u16> = DEEP_LINK_EVENT_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        if let Ok(ev) = CreateEventW(None, false, false, PCWSTR(ev_w.as_ptr())) {
+            let _ = SetEvent(ev);
+            let _ = CloseHandle(ev);
+        }
+    }
+}
+
+/// Blocks on `Local\OrbsiDeepLinkEvent` with 0% CPU and forwards incoming `orbsi://`/`clash://`
+/// URIs from secondary Windows launches into the running UI's confirmation flow.
+pub fn spawn_deep_link_listener(tx: tokio::sync::mpsc::UnboundedSender<crate::app::Message>) {
+    std::thread::spawn(move || {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::PCWSTR;
+
+        let Ok(paths) = orbsi_core::config::AppPaths::default_app() else {
+            return;
+        };
+        let target = paths.runtime_dir.join("pending-deeplink.txt");
+        let ev_w: Vec<u16> = DEEP_LINK_EVENT_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let Ok(ev) = CreateEventW(None, false, false, PCWSTR(ev_w.as_ptr())) else {
+                return;
+            };
+            while WaitForSingleObject(ev, INFINITE) == WAIT_OBJECT_0 {
+                if let Ok(bytes) = std::fs::read(&target) {
+                    let _ = std::fs::remove_file(&target);
+                    if bytes.len() <= 8192
+                        && let Ok(uri) = String::from_utf8(bytes)
+                        && orbsi_core::config::parse_deep_link_subscription_url(&uri).is_some()
+                        && tx.send(crate::app::Message::OpenDeepLink(uri)).is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(ev);
+        }
+    });
+}
+
 pub fn acquire_single_instance(
     main_title: &str,
     mini_title: &str,
@@ -370,6 +449,7 @@ pub fn acquire_single_instance(
                 let _ = windows::Win32::Foundation::CloseHandle(handle);
                 return None;
             }
+            forward_deep_link_from_args();
             // If the mini bar is currently open, sending WM_CLOSE expands the main window cleanly
             // (matching Tokline: a second launch while mini is active expands instead of showing hidden main).
             let mini_w: Vec<u16> = mini_title

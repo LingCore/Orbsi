@@ -1,8 +1,8 @@
-use super::{banner, chip, header, sub_header};
+use super::{banner, chip, header};
 #[cfg(not(target_os = "android"))]
 use super::export_button;
 use crate::{
-    app::{ActivePane, DiagFilter, Message},
+    app::{DiagFilter, Message},
     controls::{Style, scroll_body},
     desktop::Ui,
     format::{format_bytes, truncate_visual},
@@ -10,7 +10,7 @@ use crate::{
 };
 use nsh_base::button;
 use nsh_core::prelude::*;
-use orbsi_core::config::{UserRuleAction, UserRuleKind, extract_target_host};
+use orbsi_core::config::{ProxyMode, UserRuleAction, UserRuleKind, extract_target_host};
 
 pub fn diagnostics(s: Style) -> AnyElement {
     let ui = Ui::get();
@@ -33,9 +33,13 @@ pub fn diagnostics(s: Style) -> AnyElement {
             a.user_rule_kind,
             a.user_rule_action,
             a.has_dedicated_ai_outlet(),
+            a.displayed_mode(),
         )
     });
     let rule_draft = ui.observe(|a| a.user_rule_draft.clone());
+    let tester_open_sig = ui.observe(|a| a.rule_tester_open);
+    let tester_query = ui.observe(|a| a.rule_test_query.clone());
+    let tester_result = ui.observe(|a| a.rule_test_result.clone());
     let query = ui.observe(|a| a.diag_query.clone());
     let rows = computed(move || {
         let (all, _, _, filter, _, _) = state.get();
@@ -45,6 +49,7 @@ pub fn diagnostics(s: Style) -> AnyElement {
                 let c = &all[i];
                 let pass_filter = match filter {
                     DiagFilter::All => true,
+                    DiagFilter::Ai => c.is_ai,
                     DiagFilter::Proxy => !c.is_direct && !c.is_reject,
                     DiagFilter::Direct => c.is_direct,
                     DiagFilter::Reject => c.is_reject,
@@ -54,6 +59,8 @@ pub fn diagnostics(s: Style) -> AnyElement {
                 }
                 q.is_empty()
                     || c.target.to_lowercase().contains(&q)
+                    || c.sniff_host.to_lowercase().contains(&q)
+                    || c.dst_ip.to_lowercase().contains(&q)
                     || c.rule.to_lowercase().contains(&q)
                     || c.outbound.to_lowercase().contains(&q)
                     || c.process.to_lowercase().contains(&q)
@@ -65,23 +72,33 @@ pub fn diagnostics(s: Style) -> AnyElement {
     let toolbar_controls = dynamic(move || {
         let (all, loading, _, filter, connected, paused) = state.get();
         let rules_open = rules_open_sig.get();
-        let (user_rules, _, _, _) = rules_state.get();
+        let tester_open = tester_open_sig.get();
+        let (user_rules, _, _, _, _) = rules_state.get();
         let direct = all.iter().filter(|c| c.is_direct).count();
         let reject = all.iter().filter(|c| c.is_reject).count();
+        let ai_n = all.iter().filter(|c| c.is_ai).count();
         let proxy = all.len().saturating_sub(direct + reject);
         let active_n = all.iter().filter(|c| c.is_active).count();
         let stats = if connected {
             let suffix = if paused { " · 已暂停" } else { "" };
-            format!(
-                "记录 {} (活动 {active_n}) · 代理 {proxy} · 直连 {direct} · 拦截 {reject}{suffix}",
-                all.len()
-            )
+            if ai_n > 0 {
+                format!(
+                    "记录 {} (活动 {active_n}) · AI {ai_n} · 代理 {proxy} · 直连 {direct} · 拦截 {reject}{suffix}",
+                    all.len()
+                )
+            } else {
+                format!(
+                    "记录 {} (活动 {active_n}) · 代理 {proxy} · 直连 {direct} · 拦截 {reject}{suffix}",
+                    all.len()
+                )
+            }
         } else {
-            "未连接 · 连接后可点击任意连接一键设置直连 / 代理 / 拦截".to_string()
+            "未连接 · 连接后可查看实时命中，也可使用「规则测试」离线检查域名分流".to_string()
         };
         let mut filter_row = s.row(4.).flex_wrap();
         for f in [
             DiagFilter::All,
+            DiagFilter::Ai,
             DiagFilter::Proxy,
             DiagFilter::Direct,
             DiagFilter::Reject,
@@ -124,6 +141,16 @@ pub fn diagnostics(s: Style) -> AnyElement {
             .child(connected.then(|| {
                 chip(
                     s,
+                    "刷 DNS",
+                    None,
+                    Message::FlushDnsCache,
+                    false,
+                    true,
+                )
+            }))
+            .child(connected.then(|| {
+                chip(
+                    s,
                     "全部断开",
                     Some(I::TrashDuotone),
                     Message::CloseAllDiagConnections,
@@ -131,6 +158,14 @@ pub fn diagnostics(s: Style) -> AnyElement {
                     active_n > 0,
                 )
             }))
+            .child(chip(
+                s,
+                "规则测试",
+                Some(I::MagnifyingGlassDuotone),
+                Message::ToggleRuleTester,
+                tester_open,
+                true,
+            ))
             .child(chip(
                 s,
                 &rules_label,
@@ -197,11 +232,119 @@ pub fn diagnostics(s: Style) -> AnyElement {
                 )),
         );
 
+    // Hoisted offline domain route tester drawer: keeps its `input()` outside all 2s poll dynamics.
+    let rule_tester = when(
+        move || tester_open_sig.get(),
+        move || {
+            let result_view = dynamic(move || match tester_result.get() {
+                None => s
+                    .text(
+                        "输入任意域名或 URL（如 gemini.google.com / nas.ts.net），即时检查当前出口、DNS 与 QUIC 443 策略",
+                        11.,
+                        p.text_muted,
+                        false,
+                    )
+                    .into_element(),
+                Some(Err(err)) => s.text(err, 11.5, p.danger, false).into_element(),
+                Some(Ok(sim)) => {
+                    let (fg, bg) = if sim.is_reject {
+                        (p.danger, p.danger_soft)
+                    } else if sim.is_direct {
+                        (p.success, p.success_soft)
+                    } else if sim.is_ai {
+                        (p.geo_active_text, p.geo_active_bg)
+                    } else {
+                        (p.accent, p.accent_soft)
+                    };
+                    let quic_txt = if sim.quic_blocked {
+                        "QUIC 443：已拦截（自动回退 TCP/H2 防断流）"
+                    } else {
+                        "QUIC 443：放行"
+                    };
+                    view()
+                        .gap(s.p(4.))
+                        .px(s.p(8.))
+                        .py(s.p(6.))
+                        .rounded(s.p(6.))
+                        .bg(p.window_bg)
+                        .child(
+                            s.row(6.)
+                                .min_w(px(0.))
+                                .child(
+                                    view()
+                                        .px(s.p(6.))
+                                        .py(s.p(1.5))
+                                        .rounded(s.p(4.))
+                                        .flex_none()
+                                        .bg(bg)
+                                        .child(s.text(sim.outlet, 10.5, fg, true)),
+                                )
+                                .child(
+                                    s.text(sim.host, 12., p.text_primary, true)
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .number_of_lines(1),
+                                ),
+                        )
+                        .child(s.text(
+                            format!("命中：{}", sim.matched_rule),
+                            11.,
+                            p.text_secondary,
+                            false,
+                        ))
+                        .child(s.text(
+                            format!("DNS：{} · {quic_txt}", sim.dns_policy),
+                            10.5,
+                            p.text_muted,
+                            false,
+                        ))
+                        .into_element()
+                }
+            });
+            let card = s
+                .card()
+                .px(s.p(10.))
+                .py(s.p(8.))
+                .gap(s.p(6.))
+                .child(s.text(
+                    "分流与 DNS 规则测试（实时联动当前代理模式与自定义规则）",
+                    11.,
+                    p.text_secondary,
+                    true,
+                ))
+                .child(
+                    s.row(6.)
+                        .child(s.field(
+                            "输入域名测试分流（如 gemini.google.com）…",
+                            tester_query,
+                            Message::RuleTestQueryChanged,
+                            Some(Message::RunRuleTest),
+                        ))
+                        .child(s.action(
+                            "测试",
+                            None,
+                            Message::RunRuleTest,
+                            28.,
+                            12.,
+                            true,
+                            true,
+                        )),
+                )
+                .child(result_view);
+            view()
+                .px(s.p(14.))
+                .py(s.p(6.))
+                .border_b(s.hairline())
+                .border_b_color(p.border_subtle)
+                .child(card)
+        },
+    );
+
     let rules_drawer = when(
         move || rules_open_sig.get(),
         move || {
             let selectors = dynamic(move || {
-                let (_, kind, action, has_ai) = rules_state.get();
+                let (_, kind, action, has_ai, mode) = rules_state.get();
                 let kinds: &[UserRuleKind] = if cfg!(target_os = "android") {
                     &[
                         UserRuleKind::DomainSuffix,
@@ -246,10 +389,19 @@ pub fn diagnostics(s: Style) -> AnyElement {
                         true,
                     ));
                 }
-                view().gap(s.p(6.)).child(kind_row).child(action_row)
+                let mut wrap = view().gap(s.p(6.)).child(kind_row).child(action_row);
+                if mode == ProxyMode::Direct {
+                    wrap = wrap.child(s.text(
+                        "提示：当前为「直连」模式，自定义规则将在切回「规则」或「全局」模式后生效",
+                        10.5,
+                        p.warning,
+                        false,
+                    ));
+                }
+                wrap
             });
             let rule_list = dynamic(move || {
-                let (rules, _, _, _) = rules_state.get();
+                let (rules, _, _, _, _) = rules_state.get();
                 if rules.is_empty() {
                     return s
                         .text(
@@ -262,11 +414,15 @@ pub fn diagnostics(s: Style) -> AnyElement {
                 }
                 let mut list_col = view().gap(s.p(4.));
                 for (idx, r) in rules.iter().enumerate() {
-                    let (fg, bg) = match r.action {
-                        UserRuleAction::Direct => (p.success, p.success_soft),
-                        UserRuleAction::Proxy => (p.accent, p.accent_soft),
-                        UserRuleAction::Ai => (p.geo_active_text, p.geo_active_bg),
-                        UserRuleAction::Reject => (p.danger, p.danger_soft),
+                    let (fg, bg) = if !r.enabled {
+                        (p.text_muted, p.pill_bg)
+                    } else {
+                        match r.action {
+                            UserRuleAction::Direct => (p.success, p.success_soft),
+                            UserRuleAction::Proxy => (p.accent, p.accent_soft),
+                            UserRuleAction::Ai => (p.geo_active_text, p.geo_active_bg),
+                            UserRuleAction::Reject => (p.danger, p.danger_soft),
+                        }
                     };
                     list_col = list_col.child(
                         s.row(5.)
@@ -289,11 +445,24 @@ pub fn diagnostics(s: Style) -> AnyElement {
                                     .flex_none(),
                             )
                             .child(
-                                s.text(&r.value, 11.5, p.text_primary, true)
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .number_of_lines(1),
+                                s.text(
+                                    &r.value,
+                                    11.5,
+                                    if r.enabled { p.text_primary } else { p.text_muted },
+                                    r.enabled,
+                                )
+                                .flex_1()
+                                .min_w(px(0.))
+                                .number_of_lines(1),
                             )
+                            .child(chip(
+                                s,
+                                if r.enabled { "启用" } else { "已暂停" },
+                                None,
+                                Message::ToggleUserRuleEnabled(idx),
+                                r.enabled,
+                                true,
+                            ))
                             .child(
                                 button()
                                     .w(s.p(20.))
@@ -317,7 +486,7 @@ pub fn diagnostics(s: Style) -> AnyElement {
                 .py(s.p(8.))
                 .gap(s.p(6.))
                 .child(s.text(
-                    "自定义规则优先于全局规则 · 修改热生效，且不影响内置规则升级",
+                    "自定义规则优先于全局规则 · 支持临时暂停/启用，修改热生效",
                     11.,
                     p.text_muted,
                     false,
@@ -325,7 +494,7 @@ pub fn diagnostics(s: Style) -> AnyElement {
                 .child(selectors)
                 .child(s.dyn_text(
                     move || {
-                        let (_, kind, _, _) = rules_state.get();
+                        let (_, kind, _, _, _) = rules_state.get();
                         match kind {
                             UserRuleKind::DomainSuffix => "例如 example.com（匹配该域名及子域名）",
                             UserRuleKind::Domain => "例如 api.example.com（仅匹配精确域名）",
@@ -368,7 +537,7 @@ pub fn diagnostics(s: Style) -> AnyElement {
     let list_body = dynamic(move || {
         let (all, indices) = rows.get();
         let (_, loading, err, _, connected, _) = state.get();
-        let (_, _, _, has_ai) = rules_state.get();
+        let (_, _, _, has_ai, _) = rules_state.get();
         let sel = selected_id.get();
         if indices.is_empty() {
             let msg = if !connected && !cfg!(target_os = "android") {
@@ -396,6 +565,8 @@ pub fn diagnostics(s: Style) -> AnyElement {
                 (p.danger, p.danger_soft)
             } else if c.is_direct {
                 (p.success, p.success_soft)
+            } else if c.is_ai {
+                (p.geo_active_text, p.geo_active_bg)
             } else {
                 (p.accent, p.accent_soft)
             };
@@ -449,6 +620,15 @@ pub fn diagnostics(s: Style) -> AnyElement {
                                 .bg(p.pill_bg)
                                 .child(s.text(&c.network, 10., p.text_muted, false)),
                         )
+                        .child(c.is_ai.then(|| {
+                            view()
+                                .px(s.p(4.5))
+                                .py(s.p(1.))
+                                .rounded(s.p(4.))
+                                .flex_none()
+                                .bg(p.geo_active_bg)
+                                .child(s.text("AI", 9.5, p.geo_active_text, true))
+                        }))
                         .child(
                             view()
                                 .px(s.p(5.))
@@ -499,6 +679,50 @@ pub fn diagnostics(s: Style) -> AnyElement {
                 } else {
                     UserRuleKind::DomainSuffix
                 };
+                let mut detail_box = view()
+                    .px(s.p(14.))
+                    .pt(s.p(2.))
+                    .pb(s.p(4.))
+                    .gap(s.p(2.))
+                    .bg(p.row_selected_bg)
+                    .child(s.text(
+                        format!("目标：{}", c.target),
+                        10.5,
+                        p.text_secondary,
+                        false,
+                    ));
+                if !c.sniff_host.is_empty() && !c.sniff_host.eq_ignore_ascii_case(&c.host) {
+                    detail_box = detail_box.child(s.text(
+                        format!("嗅探 SNI：{}", c.sniff_host),
+                        10.5,
+                        p.text_muted,
+                        false,
+                    ));
+                }
+                if !c.dst_ip.is_empty() {
+                    detail_box = detail_box.child(s.text(
+                        format!("目标 IP：{}", c.dst_ip),
+                        10.5,
+                        p.text_muted,
+                        false,
+                    ));
+                }
+                if !c.chains.is_empty() {
+                    let chain_str = c
+                        .chains
+                        .iter()
+                        .rev()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" → ");
+                    detail_box = detail_box.child(s.text(
+                        format!("完整链路：{chain_str}"),
+                        10.5,
+                        p.text_secondary,
+                        false,
+                    ));
+                }
+                item_wrap = item_wrap.child(detail_box);
                 let mut bar = s
                     .row(4.)
                     .flex_wrap()
@@ -616,13 +840,15 @@ pub fn diagnostics(s: Style) -> AnyElement {
     // Keep the scroll container outside `list_body` and `rules_drawer`'s input so 2s connection
     // polls, typing in `rule_draft`, or expanding rows never snap the viewport or drop focus, while
     // custom rules and live connections scroll together cleanly at any window height.
-    let list = scroll_body(s, view().child(rules_drawer).child(list_body));
+    let list = scroll_body(
+        s,
+        view()
+            .child(rule_tester)
+            .child(rules_drawer)
+            .child(list_body),
+    );
 
-    let pane_header = if cfg!(target_os = "android") {
-        sub_header(s, "连接与分流", "返回设置", ActivePane::Settings)
-    } else {
-        header(s, "连接与分流")
-    };
+    let pane_header = header(s, "连接与分流");
     view()
         .flex_1()
         .min_h(px(0.))

@@ -131,6 +131,7 @@ pub fn Orbsi() -> impl IntoElement {
             match msg {
                 Message::TrafficPollTick
                 | Message::ResetPollClock
+                | Message::WindowMinimized(_)
                 | Message::Noop
                 | Message::FlushMiniStyleSave(_) => 0,
                 Message::MiniSpeedPollTick | Message::TrafficSampleReady(..) => 1,
@@ -168,12 +169,16 @@ pub fn Orbsi() -> impl IntoElement {
                     | Message::NodeApplied(..)
                     | Message::StepNode(_)
                     | Message::SelectFastestNode
+                    | Message::SelectBestAiNode
                     | Message::FailoverDone { .. }
+                    | Message::AiFailoverDone { .. }
                     | Message::SetAiProfile(_)
                     | Message::AiProfileLoaded(..)
                     | Message::SelectAiNode(_)
                     | Message::AiNodeApplied(..)
                     | Message::ToggleFavoriteNode(_)
+                    | Message::ToggleLocalProxy
+                    | Message::ApplyLocalProxyPort
                     | Message::ConfigReloaded { .. }
                     | Message::RefreshApplied(..)
                     | Message::ProfilePrepared(..)
@@ -197,7 +202,10 @@ pub fn Orbsi() -> impl IntoElement {
                 let maybe_tray = affects_tray(&msg);
                 let woke_visibility = matches!(
                     msg,
-                    Message::ShowMain | Message::ToggleVisible | Message::ToggleMini
+                    Message::ShowMain
+                        | Message::ToggleVisible
+                        | Message::ToggleMini
+                        | Message::WindowMinimized(false)
                 );
                 let prev_connected = dispatch.model.borrow().is_connected();
                 let prev_banner = if kind == 2 || kind == 4 {
@@ -208,7 +216,7 @@ pub fn Orbsi() -> impl IntoElement {
                 dispatch.model.borrow_mut().update(msg);
                 let (now_connected, surface_visible) = {
                     let m = dispatch.model.borrow();
-                    (m.is_connected(), m.visible || m.mini)
+                    (m.is_connected(), (m.visible && !m.minimized) || m.mini)
                 };
                 if maybe_tray || prev_connected != now_connected {
                     dirty_tray = true;
@@ -285,15 +293,18 @@ pub fn Orbsi() -> impl IntoElement {
     });
     let tick = ui.clone();
     let sampling = ui.observe(|a| (a.is_connected(), a.mini));
+    let was_connected = signal(false);
     effect(move || {
         let (connected, mini) = sampling.get();
+        let became_connected = connected && !was_connected.get_untracked();
+        was_connected.set(connected);
         if (connected || mini)
             && (!cfg!(target_os = "android")
                 || lifecycle() != nsh_core::platform::Lifecycle::Background)
         {
-            // Reset poll clock on resume (critical on Android so returning from background never
-            // falsely trips sleep-wake recovery and drops active VPN connections).
-            if connected {
+            // Only reset the poll clock on initial connect, NOT on Android Background -> Foreground
+            // resume so genuine Doze deep-sleep wall-clock skew can still trigger wake recovery.
+            if became_connected {
                 tick.send(Message::ResetPollClock);
             }
             set_interval(
@@ -329,6 +340,13 @@ pub fn Orbsi() -> impl IntoElement {
 #[cfg(not(target_os = "android"))]
 fn desktop_windows(ui: Ui) -> AnyElement {
     desktop::on_quit_request(ui.action(Message::ForceQuit));
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let net_tx = ui.tx.clone();
+        orbsi_core::win_net::spawn_network_change_watcher(move || {
+            let _ = net_tx.send(Message::OsNetworkChanged);
+        });
+    }
     #[cfg(not(target_os = "macos"))]
     desktop::on_reopen(ui.action(Message::ShowMain));
     #[cfg(windows)]
@@ -339,6 +357,7 @@ fn desktop_windows(ui: Ui) -> AnyElement {
                 let _ = sender.send(Message::ForceQuit);
             }
         });
+        crate::window_win::spawn_deep_link_listener(ui.tx.clone());
     }
     install_tray(&ui);
     let scale = ui.observe(|a| a.display_plan.app_scale_factor);
@@ -433,6 +452,15 @@ fn desktop_windows(ui: Ui) -> AnyElement {
                     show.hide();
                     #[cfg(windows)]
                     crate::window_win::trim_working_set();
+                }
+            });
+            let min_win = win.clone();
+            let min_ui = Ui::get();
+            let last_min = std::cell::Cell::new(false);
+            effect(move || {
+                let is_min = min_win.state().is_some_and(|st| st.minimized);
+                if is_min != last_min.replace(is_min) {
+                    min_ui.send(Message::WindowMinimized(is_min));
                 }
             });
             watch_display(&win);
@@ -540,6 +568,15 @@ fn desktop_windows(ui: Ui) -> AnyElement {
         .on_close_press(move |_| mini_close())
         .content(move || {
             let win = desktop::current_window();
+            let min_win = win.clone();
+            let min_ui = Ui::get();
+            let last_min = std::cell::Cell::new(false);
+            effect(move || {
+                let is_min = min_win.state().is_some_and(|st| st.minimized);
+                if is_min != last_min.replace(is_min) {
+                    min_ui.send(Message::WindowMinimized(is_min));
+                }
+            });
             watch_display(&win);
             #[cfg(windows)]
             {
@@ -757,15 +794,21 @@ fn install_tray(ui: &Ui) {
         let active_name = a.displayed_node().map(|n| n.name.clone());
         let active_ms = a.displayed_node_delay().ms;
         let ai_active = a.displayed_ai_node().map(|n| n.name.clone());
+        let ai_active_ms = a.displayed_ai_node_delay().ms;
         let fav_set: std::collections::HashSet<&str> = a
             .settings
             .favorite_nodes
             .iter()
             .map(String::as_str)
             .collect();
-        // Build compact tray node list: favorites first, then fastest / first real nodes (cap 20).
+        // Build compact tray node list: active node pinned first, then favorites, then fastest (cap 20).
         let mut quick_nodes: Vec<(String, Option<u32>, bool)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        if let Some(ref cur) = active_name
+            && seen.insert(cur.clone())
+        {
+            quick_nodes.push((cur.clone(), active_ms, fav_set.contains(cur.as_str())));
+        }
         for (i, n) in a.nodes.iter().enumerate() {
             if n.is_info_placeholder() {
                 continue;
@@ -788,14 +831,31 @@ fn install_tray(ui: &Ui) {
         for (i, ms) in rest.into_iter().take(20usize.saturating_sub(quick_nodes.len())) {
             quick_nodes.push((a.nodes[i].name.clone(), ms, false));
         }
-        let quick_ai: Vec<(String, Option<u32>)> = a
+        // Build AI tray submenu with parity: active AI node pinned first, then favorites + fastest (cap 18).
+        let mut quick_ai: Vec<(String, Option<u32>, bool)> = Vec::new();
+        let mut seen_ai = std::collections::HashSet::new();
+        if let Some(ref cur_ai) = ai_active
+            && seen_ai.insert(cur_ai.clone())
+        {
+            quick_ai.push((cur_ai.clone(), ai_active_ms, fav_set.contains(cur_ai.as_str())));
+        }
+        let mut ai_rest: Vec<(usize, Option<u32>, bool)> = a
             .ai_nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| !n.is_info_placeholder())
-            .take(18)
-            .map(|(i, n)| (n.name.clone(), a.ai_delays.get(i).and_then(|d| d.ms)))
+            .filter(|(_, n)| !n.is_info_placeholder() && !seen_ai.contains(&n.name))
+            .map(|(i, n)| {
+                (
+                    i,
+                    a.ai_delays.get(i).and_then(|d| d.ms),
+                    fav_set.contains(n.name.as_str()),
+                )
+            })
             .collect();
+        ai_rest.sort_by_key(|(_, ms, fav)| (!*fav, ms.is_none(), *ms));
+        for (i, ms, fav) in ai_rest.into_iter().take(18usize.saturating_sub(quick_ai.len())) {
+            quick_ai.push((a.ai_nodes[i].name.clone(), ms, fav));
+        }
         (
             a.is_connected(),
             a.is_connecting(),
@@ -805,6 +865,7 @@ fn install_tray(ui: &Ui) {
             active_ms,
             ai_active,
             a.mini,
+            a.settings.local_proxy_port.is_some(),
             quick_nodes,
             quick_ai,
         )
@@ -822,6 +883,7 @@ fn install_tray(ui: &Ui) {
             node_ms,
             ai_node,
             mini,
+            has_local_proxy,
             quick_nodes,
             quick_ai,
         ) = state.get();
@@ -845,6 +907,17 @@ fn install_tray(ui: &Ui) {
         };
         let mut items = vec![
             MenuItem::new(status_line).disabled(true),
+        ];
+        if let Some(ref ai_n) = ai_node {
+            items.push(
+                MenuItem::new(format!(
+                    "✦ AI 专线 · {}",
+                    crate::format::truncate_visual(ai_n, 22)
+                ))
+                .disabled(true),
+            );
+        }
+        items.extend([
             MenuItem::separator(),
             MenuItem::new("显示 Orbsi 窗口").on_select(ui.action(Message::ShowMain)),
             MenuItem::new(toggle)
@@ -858,7 +931,7 @@ fn install_tray(ui: &Ui) {
                 .checked(mini)
                 .on_select(ui.action(Message::ToggleMini)),
             MenuItem::separator(),
-        ];
+        ]);
         for m in [ProxyMode::Rule, ProxyMode::Global, ProxyMode::Direct] {
             items.push(
                 MenuItem::new(m.label_zh())
@@ -890,10 +963,11 @@ fn install_tray(ui: &Ui) {
         if !quick_ai.is_empty() {
             let ai_items: Vec<MenuItem> = quick_ai
                 .into_iter()
-                .map(|(name, ms)| {
+                .map(|(name, ms, fav)| {
+                    let prefix = if fav { "★ " } else { "" };
                     let suffix = ms.map(|v| format!("  ({v}ms)")).unwrap_or_default();
                     let label = format!(
-                        "{}{suffix}",
+                        "{prefix}{}{suffix}",
                         crate::format::truncate_visual(&name, 26)
                     );
                     let checked = ai_node.as_deref() == Some(name.as_str());
@@ -905,12 +979,38 @@ fn install_tray(ui: &Ui) {
                 .collect();
             items.push(MenuItem::submenu("AI 专线", ai_items));
         }
+        items.push(MenuItem::separator());
+        items.push(
+            MenuItem::new("刷新 DNS / Fake-IP 缓存")
+                .disabled(!accepted)
+                .on_select(ui.action(Message::FlushDnsCache)),
+        );
+        if has_local_proxy {
+            items.push(
+                MenuItem::new("复制终端代理命令")
+                    .disabled(!accepted)
+                    .on_select(ui.action(Message::CopyTerminalProxyCmd)),
+            );
+        }
+        items.push(
+            MenuItem::new("连接与分流诊断")
+                .disabled(!accepted)
+                .on_select(ui.action(Message::OpenPane(crate::app::ActivePane::Diagnostics))),
+        );
         items.extend([
             MenuItem::separator(),
             MenuItem::new("退出 Orbsi").on_select(ui.action(Message::ForceQuit)),
         ]);
         let tip = if connected {
-            format!("Orbsi · {} · {}", node.unwrap_or_default(), mode.label_zh())
+            match ai_node {
+                Some(ref ai_n) => format!(
+                    "Orbsi · {} · AI: {} · {}",
+                    node.unwrap_or_default(),
+                    ai_n,
+                    mode.label_zh()
+                ),
+                None => format!("Orbsi · {} · {}", node.unwrap_or_default(), mode.label_zh()),
+            }
         } else {
             format!("Orbsi · 未连接 · {}", mode.label_zh())
         };

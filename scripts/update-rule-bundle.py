@@ -24,7 +24,7 @@ def main():
     if not re.fullmatch("[0-9a-f]{40}", args.revision):
         parser.error("Supply a full commit hash")
     spec = (CORE / "src/global_rules.rs").read_text(encoding="utf-8")
-    paths = sorted(set(re.findall(re.escape(SOURCE) + r"meta/geo/((?:geoip|geosite)/[\w!-]+\.mrs)", spec)))
+    paths = sorted(set(re.findall(re.escape(SOURCE) + r"meta/geo/((?:geoip|geosite)/[\w@!-]+\.mrs)", spec)))
     if not paths:
         raise ValueError("No rule sources found")
     api = "https://api.github.com/repos/MetaCubeX/meta-rules-dat/commits/"

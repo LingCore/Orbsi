@@ -78,10 +78,39 @@ pub enum BannerKind {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BannerAction {
+    #[cfg(any(windows, target_os = "macos"))]
+    InstallHelper,
+    ResetGlobalRules,
+    SelectFastestNode,
+}
+
+impl BannerAction {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            #[cfg(any(windows, target_os = "macos"))]
+            Self::InstallHelper => "安装 / 修复服务",
+            Self::ResetGlobalRules => "恢复默认规则",
+            Self::SelectFastestNode => "智能选优",
+        }
+    }
+
+    pub fn into_message(self) -> Message {
+        match self {
+            #[cfg(any(windows, target_os = "macos"))]
+            Self::InstallHelper => Message::InstallHelper,
+            Self::ResetGlobalRules => Message::ResetGlobalRulesFile,
+            Self::SelectFastestNode => Message::SelectFastestNode,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DiagFilter {
     #[default]
     All,
+    Ai,
     Proxy,
     Direct,
     Reject,
@@ -91,6 +120,7 @@ impl DiagFilter {
     pub fn label_zh(self) -> &'static str {
         match self {
             Self::All => "全部",
+            Self::Ai => "AI 专线",
             Self::Proxy => "代理",
             Self::Direct => "直连",
             Self::Reject => "拦截",
@@ -198,6 +228,13 @@ pub enum Message {
         best: Option<(String, u32)>,
         probed: Vec<(String, DelayResult)>,
     },
+    AiFailoverDone {
+        gen_id: u64,
+        failover_gen: u64,
+        reason_label: &'static str,
+        best: Option<(String, u32)>,
+        probed: Vec<(String, DelayResult)>,
+    },
     ConfigReloaded {
         gen_id: u64,
         reload_gen: u64,
@@ -232,6 +269,10 @@ pub enum Message {
     ImportFromClipboard,
     ClipboardReadDone(String),
     OpenDeepLink(String),
+    ConfirmDeepLinkImport,
+    CancelDeepLinkImport,
+    WindowMinimized(bool),
+    BackgroundTaskFailed(String),
     FileDragHover(bool),
     FileDropped(Vec<String>),
     RequestDeleteProfile(String),
@@ -239,6 +280,14 @@ pub enum Message {
     AiNodeSearchChanged(String),
     ClearAiNodeSearch,
     ToggleAiSortByDelay,
+    ToggleAiHideDead,
+    SelectBestAiNode,
+    FlushDnsCache,
+    DnsFlushed(Result<(), String>),
+    ToggleRuleTester,
+    RuleTestQueryChanged(String),
+    RunRuleTest,
+    ToggleUserRuleEnabled(usize),
     ToggleDiagPause,
     SelectDiagRow(Option<String>),
     CloseDiagConnection(String),
@@ -262,6 +311,8 @@ pub enum Message {
     ToggleAutoFailover,
     ToggleBlockAds,
     ToggleLocalProxy,
+    LocalProxyPortDraftChanged(String),
+    ApplyLocalProxyPort,
     ToggleAllowLan,
     CopyTerminalProxyCmd,
     UrlInputChanged(String),
@@ -336,7 +387,7 @@ pub enum Message {
     ProfilePrepared(u64, Result<PreparedImport, String>),
     RefreshDue(Refresh),
     RefreshPrepared(u64, Refresh, Result<PreparedImport, String>),
-    RefreshApplied(u64, Refresh, PreparedImport, Result<(), String>),
+    RefreshApplied(u64, u64, Refresh, PreparedImport, Result<(), String>),
     Activated(u64, String, Result<LoadedProfile, String>),
     DeleteProfile(String),
     ToggleGlobalRules,
@@ -379,6 +430,8 @@ pub enum Message {
     HelperOpDone(Result<String, String>),
     TrafficPollTick,
     ResetPollClock,
+    #[cfg(not(target_os = "android"))]
+    OsNetworkChanged,
     TrafficSampleReady(u64, Option<TrafficSample>, bool),
     WakeRecoveryDone(u64, bool),
     Noop,
@@ -501,6 +554,134 @@ fn select_failover_candidates(
     out
 }
 
+fn is_ai_restricted_region_code(code: &str) -> bool {
+    matches!(
+        code.trim().to_ascii_uppercase().as_str(),
+        "CN" | "HK" | "MO" | "RU" | "BY" | "KP" | "IR" | "SY" | "CU"
+    )
+}
+
+/// Prioritizes up to 12 healthy candidate AI nodes, strictly ranking non-AI-restricted regions
+/// (US/JP/SG/TW/GB/DE/etc.) ahead of restricted regions (CN/HK/MO/RU/...).
+fn select_ai_failover_candidates(
+    nodes: &[NodeItem],
+    delays: &[NodeDelay],
+    exclude: &str,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(12);
+    let mut seen = std::collections::HashSet::new();
+    let mut push_if_valid = |node: &NodeItem| -> bool {
+        if out.len() >= 12 || node.is_info_placeholder() || node.name == exclude {
+            return out.len() >= 12;
+        }
+        if seen.insert(node.name.clone()) {
+            out.push(node.name.clone());
+        }
+        out.len() >= 12
+    };
+    let mut alive_unrestricted: Vec<(u32, &NodeItem)> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| !is_ai_restricted_region_code(&n.region_code))
+        .filter_map(|(i, n)| delays.get(i).and_then(|d| d.ms).map(|ms| (ms, n)))
+        .collect();
+    alive_unrestricted.sort_by_key(|(ms, _)| *ms);
+    for (_, node) in alive_unrestricted {
+        if push_if_valid(node) {
+            return out;
+        }
+    }
+    for n in nodes {
+        if !is_ai_restricted_region_code(&n.region_code) && push_if_valid(n) {
+            return out;
+        }
+    }
+    for n in nodes {
+        if push_if_valid(n) {
+            break;
+        }
+    }
+    out
+}
+
+/// Enforces a 30s cooldown and at most 3 automatic failovers in any rolling 5-minute window
+/// so network-wide jitter can never cause 0ms failover ping-pong storms.
+fn allow_auto_failover_slot(
+    last: &mut Option<Instant>,
+    window: &mut VecDeque<Instant>,
+    now: Instant,
+) -> bool {
+    if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(30)) {
+        return false;
+    }
+    while let Some(&front) = window.front() {
+        if now.duration_since(front) >= Duration::from_secs(300) {
+            window.pop_front();
+        } else {
+            break;
+        }
+    }
+    if window.len() >= 3 {
+        return false;
+    }
+    *last = Some(now);
+    window.push_back(now);
+    true
+}
+
+/// Bounds automatic core-crash restarts to at most 2 within a rolling 10-minute window so
+/// transient OOM/signal exits self-heal cleanly without risking infinite crash loops.
+fn allow_crash_restart_slot(window: &mut VecDeque<Instant>, now: Instant) -> bool {
+    while let Some(&front) = window.front() {
+        if now.duration_since(front) >= Duration::from_secs(600) {
+            window.pop_front();
+        } else {
+            break;
+        }
+    }
+    if window.len() >= 2 {
+        return false;
+    }
+    window.push_back(now);
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingDeepLink {
+    pub raw_uri: String,
+    pub url: String,
+    pub name: Option<String>,
+    pub scheme: String,
+    pub host: String,
+}
+
+impl PendingDeepLink {
+    pub(super) fn from_uri(uri: &str) -> Option<Self> {
+        let (url, name) = parse_deep_link_subscription_url(uri)?;
+        let (scheme, host) = {
+            let (scheme_raw, after_scheme) = url.split_once("://")?;
+            let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+            let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            let host_raw = if let Some(rest) = host_port.strip_prefix('[') {
+                rest.split(']').next().unwrap_or(host_port)
+            } else {
+                host_port.split(':').next().unwrap_or(host_port)
+            };
+            if host_raw.is_empty() {
+                return None;
+            }
+            (scheme_raw.to_ascii_lowercase(), host_raw.to_string())
+        };
+        Some(Self {
+            raw_uri: uri.to_string(),
+            url,
+            name,
+            scheme,
+            host,
+        })
+    }
+}
+
 fn missed_health_check(misses: &mut u32, healthy: bool) -> bool {
     *misses = if healthy { 0 } else { misses.saturating_add(1) };
     *misses >= 3
@@ -537,9 +718,11 @@ pub struct OrbsiApp {
     #[cfg(windows)]
     last_main_phys_size: Option<(i32, i32)>,
     pub visible: bool,
+    pub minimized: bool,
     pub display_plan: crate::window_plan::DisplayPlan,
     quitting: bool,
     traffic_pending: bool,
+    env_check_ticks: u32,
     paths: AppPaths,
     engine: ProxyEngine,
     pub(super) settings: AppSettings,
@@ -571,6 +754,8 @@ pub struct OrbsiApp {
     pub(super) importing_busy: bool,
     pub(super) helper_busy: bool,
     pub(super) banner_msg: Option<(BannerKind, String)>,
+    pub(super) banner_action: Option<BannerAction>,
+    pub(super) pending_deep_link: Option<PendingDeepLink>,
     pub(super) url_draft: String,
     pub(super) import_ua_open: bool,
     pub(super) import_ua_draft: String,
@@ -586,6 +771,7 @@ pub struct OrbsiApp {
     pub(super) ai_delays: Arc<Vec<NodeDelay>>,
     pub(super) ai_node_query: String,
     pub(super) ai_sort_by_delay: bool,
+    pub(super) ai_hide_dead: bool,
     ai_raw_yaml: Option<Arc<String>>,
     ai_load_gen: u64,
     ai_node_switch: NodeSwitch,
@@ -601,6 +787,13 @@ pub struct OrbsiApp {
     auto_pick_after_batch: bool,
     failover_in_flight: bool,
     failover_gen: u64,
+    last_failover_at: Option<Instant>,
+    failover_window: VecDeque<Instant>,
+    ai_failover_in_flight: bool,
+    ai_failover_gen: u64,
+    last_ai_failover_at: Option<Instant>,
+    ai_failover_window: VecDeque<Instant>,
+    core_crash_restarts: VecDeque<Instant>,
     reload_gen: u64,
     pub(super) outlet_checking: bool,
     pub(super) outlet_result: Option<OutletVerification>,
@@ -617,6 +810,10 @@ pub struct OrbsiApp {
     pub(super) user_rule_draft: String,
     pub(super) user_rule_kind: UserRuleKind,
     pub(super) user_rule_action: UserRuleAction,
+    pub(super) rule_tester_open: bool,
+    pub(super) rule_test_query: String,
+    pub(super) rule_test_result: Option<Result<orbsi_core::global_rules::DomainRouteSimulation, String>>,
+    pub(super) local_proxy_port_draft: String,
     diag_gen: u64,
     diag_tick: u32,
     #[cfg(target_os = "android")]
@@ -653,6 +850,10 @@ pub struct OrbsiApp {
     traffic_miss_count: u32,
     last_poll_mono: Option<Instant>,
     last_poll_wall: Option<SystemTime>,
+    #[cfg(target_os = "macos")]
+    active_mac_iface: Option<String>,
+    #[cfg(not(target_os = "android"))]
+    last_os_net_change: Option<Instant>,
     wake_recovering: bool,
     #[cfg(not(target_os = "android"))]
     network: network::Monitor,
@@ -710,6 +911,7 @@ impl OrbsiApp {
         let update_state = UpdateState::load(&paths);
         let auto_updates = settings.auto_check_updates;
         let default_ua_draft = settings.subscription_user_agent.clone().unwrap_or_default();
+        let local_proxy_port_draft = settings.local_proxy_port.unwrap_or(7897).to_string();
         let _ = paths.ensure_global_rules_file();
         #[cfg_attr(target_os = "android", allow(unused_mut))]
         let mut app = Self {
@@ -723,9 +925,11 @@ impl OrbsiApp {
             #[cfg(windows)]
             last_main_phys_size: None,
             visible: !silent_autostart,
+            minimized: false,
             display_plan,
             quitting: false,
             traffic_pending: false,
+            env_check_ticks: 0,
             conn: ConnState::Disconnected,
             connect_gen: 0,
             mode_request: None,
@@ -741,6 +945,8 @@ impl OrbsiApp {
             importing_busy: false,
             helper_busy: false,
             banner_msg: startup_banner,
+            banner_action: None,
+            pending_deep_link: None,
             url_draft: String::new(),
             import_ua_open: false,
             import_ua_draft: String::new(),
@@ -756,6 +962,7 @@ impl OrbsiApp {
             ai_delays: Arc::default(),
             ai_node_query: String::new(),
             ai_sort_by_delay: false,
+            ai_hide_dead: false,
             ai_raw_yaml: None,
             ai_load_gen: 0,
             ai_node_switch: NodeSwitch::default(),
@@ -771,6 +978,13 @@ impl OrbsiApp {
             auto_pick_after_batch: false,
             failover_in_flight: false,
             failover_gen: 0,
+            last_failover_at: None,
+            failover_window: VecDeque::new(),
+            ai_failover_in_flight: false,
+            ai_failover_gen: 0,
+            last_ai_failover_at: None,
+            ai_failover_window: VecDeque::new(),
+            core_crash_restarts: VecDeque::new(),
             reload_gen: 0,
             outlet_checking: false,
             outlet_result: None,
@@ -787,6 +1001,10 @@ impl OrbsiApp {
             user_rule_draft: String::new(),
             user_rule_kind: UserRuleKind::DomainSuffix,
             user_rule_action: UserRuleAction::Direct,
+            rule_tester_open: false,
+            rule_test_query: String::new(),
+            rule_test_result: None,
+            local_proxy_port_draft,
             diag_gen: 0,
             diag_tick: 0,
             #[cfg(target_os = "android")]
@@ -823,6 +1041,10 @@ impl OrbsiApp {
             traffic_miss_count: 0,
             last_poll_mono: None,
             last_poll_wall: None,
+            #[cfg(target_os = "macos")]
+            active_mac_iface: orbsi_core::macos::primary_physical_interface(),
+            #[cfg(not(target_os = "android"))]
+            last_os_net_change: None,
             wake_recovering: false,
 
             paths,
@@ -900,12 +1122,13 @@ impl OrbsiApp {
         if let Some(uri) = std::env::args()
             .skip(1)
             .find(|arg| parse_deep_link_subscription_url(arg).is_some())
+            && let Some(pending) = PendingDeepLink::from_uri(&uri)
         {
-            if app.settings.disclaimer_accepted {
-                let _ = app.tx.send(Message::ClipboardReadDone(uri));
-            } else {
-                app.url_draft = uri;
-            }
+            // Never auto-fetch or auto-switch active subscriptions from external URI arguments;
+            // always require explicit user confirmation on the Import pane (P0-2).
+            app.url_draft = pending.url.clone();
+            app.pending_deep_link = Some(pending);
+            app.pane = ActivePane::Import;
         }
         Ok(app)
     }
@@ -921,7 +1144,7 @@ impl OrbsiApp {
                     let _ = tx.send(finish(out));
                 }
                 Err(e) => {
-                    let _ = tx.send(Message::ModeSyncErr(format!("后台任务失败: {e}")));
+                    let _ = tx.send(Message::BackgroundTaskFailed(format!("后台任务失败: {e}")));
                 }
             }
         });
@@ -987,16 +1210,49 @@ impl OrbsiApp {
             .unwrap_or_default()
     }
 
+    pub(super) fn clear_banner(&mut self) {
+        self.banner_msg = None;
+        self.banner_action = None;
+    }
+
     pub(super) fn set_banner_info(&mut self, msg: impl Into<String>) {
         self.banner_msg = Some((BannerKind::Info, msg.into()));
+        self.banner_action = None;
     }
 
     pub(super) fn set_banner_ok(&mut self, msg: impl Into<String>) {
         self.banner_msg = Some((BannerKind::Success, msg.into()));
+        self.banner_action = None;
     }
 
     pub(super) fn set_banner_err(&mut self, msg: impl Into<String>) {
-        self.banner_msg = Some((BannerKind::Error, msg.into()));
+        let text = msg.into();
+        let action = self.suggest_banner_action(&text);
+        self.banner_msg = Some((BannerKind::Error, text));
+        self.banner_action = action;
+    }
+
+    fn suggest_banner_action(&self, err: &str) -> Option<BannerAction> {
+        #[cfg(any(windows, target_os = "macos"))]
+        if err.contains("权限服务")
+            || err.contains("orbsi-helper")
+            || err.contains("LaunchDaemon")
+            || err.contains("Named Pipe")
+            || err.contains("管理员")
+        {
+            return Some(BannerAction::InstallHelper);
+        }
+        if err.contains("global-rules") || err.contains("全局规则") {
+            return Some(BannerAction::ResetGlobalRules);
+        }
+        if (err.contains("不可达") || err.contains("超时"))
+            && self.is_connected()
+            && self.nodes.len() > 1
+            && self.settings.mode != ProxyMode::Direct
+        {
+            return Some(BannerAction::SelectFastestNode);
+        }
+        None
     }
 
     pub fn set_nodes(&mut self, nodes: Arc<Vec<NodeItem>>) {
@@ -1119,6 +1375,11 @@ impl OrbsiApp {
         self.failover_gen = self.failover_gen.wrapping_add(1);
     }
 
+    fn cancel_ai_failover(&mut self) {
+        self.ai_failover_in_flight = false;
+        self.ai_failover_gen = self.ai_failover_gen.wrapping_add(1);
+    }
+
     fn invalidate_outlet_check(&mut self) {
         self.outlet_checking = false;
         self.outlet_result = None;
@@ -1140,10 +1401,21 @@ impl OrbsiApp {
 
     pub(super) fn trigger_auto_failover(
         &mut self,
+        manual: bool,
         #[cfg(not(target_os = "android"))] fallback_reason: Option<Reason>,
         reason_label: &'static str,
     ) -> bool {
         if self.failover_in_flight || !self.is_connected() || self.nodes.len() <= 1 {
+            return false;
+        }
+        if !manual
+            && !allow_auto_failover_slot(
+                &mut self.last_failover_at,
+                &mut self.failover_window,
+                Instant::now(),
+            )
+        {
+            self.set_banner_info("近期已多次自动切换节点，已暂缓切换以保护当前连接，可手动点「选优」");
             return false;
         }
         let current = self
@@ -1182,6 +1454,62 @@ impl OrbsiApp {
         true
     }
 
+    pub(super) fn trigger_ai_auto_failover(
+        &mut self,
+        manual: bool,
+        reason_label: &'static str,
+    ) -> bool {
+        if self.ai_failover_in_flight
+            || !self.is_connected()
+            || !self.has_dedicated_ai_outlet()
+            || self.ai_nodes.len() <= 1
+            || self.settings.mode != ProxyMode::Rule
+        {
+            return false;
+        }
+        if !manual
+            && !allow_auto_failover_slot(
+                &mut self.last_ai_failover_at,
+                &mut self.ai_failover_window,
+                Instant::now(),
+            )
+        {
+            return false;
+        }
+        let current = self
+            .active_ai_node()
+            .map(|n| n.name.clone())
+            .unwrap_or_default();
+        let candidates = select_ai_failover_candidates(&self.ai_nodes, &self.ai_delays, &current);
+        if candidates.is_empty() {
+            return false;
+        }
+        self.ai_failover_in_flight = true;
+        self.ai_failover_gen = self.ai_failover_gen.wrapping_add(1);
+        let failover_gen = self.ai_failover_gen;
+        let gen_id = self.connect_gen;
+        let engine = self.engine.clone();
+        let operation = engine.current_operation();
+        self.set_banner_info(format!("{reason_label}，正在探测备用 AI 节点…"));
+        self.perform(
+            async move { engine.find_best_ai_failover_node(operation, &candidates).await },
+            move |res| {
+                let (best, probed) = match res {
+                    Some((name, ms, list)) => (Some((name, ms)), list),
+                    None => (None, Vec::new()),
+                };
+                Message::AiFailoverDone {
+                    gen_id,
+                    failover_gen,
+                    reason_label,
+                    best,
+                    probed,
+                }
+            },
+        );
+        true
+    }
+
     pub(super) fn hot_reload_or_reconnect(
         &mut self,
         cleanup: ReloadCleanup,
@@ -1202,6 +1530,7 @@ impl OrbsiApp {
             return;
         }
         self.cancel_failover();
+        self.cancel_ai_failover();
         self.invalidate_outlet_check();
         self.reload_gen = self.reload_gen.wrapping_add(1);
         let reload_gen = self.reload_gen;
@@ -1438,7 +1767,7 @@ impl OrbsiApp {
                 pane
             })),
             Message::Navigate(pane) => {
-                self.banner_msg = None;
+                self.clear_banner();
                 if self.pane != pane {
                     if self.pane_history.last() != Some(&self.pane) {
                         self.pane_history.push(self.pane);
@@ -1491,7 +1820,7 @@ impl OrbsiApp {
                     && let Some(previous) = self.pane_history.pop()
                 {
                     self.pane = previous;
-                    self.banner_msg = None;
+                    self.clear_banner();
                 }
             }
             Message::ToggleMini => self.switch_window(!self.mini),
@@ -1578,7 +1907,7 @@ impl OrbsiApp {
                 self.pane = ActivePane::Nodes;
                 self.disclaimer_preview_open = false;
                 self.tutorial_step = Some(0);
-                self.banner_msg = None;
+                self.clear_banner();
             }
             Message::TutorialNext => match self.tutorial_step {
                 Some(0) => {
@@ -1737,6 +2066,7 @@ impl OrbsiApp {
                             .system_proxy_warning
                             .clone()
                             .map(|w| (BannerKind::Error, w));
+                        self.banner_action = None;
                         self.traffic_miss_count = 0;
                         self.last_poll_mono = Some(Instant::now());
                         self.last_poll_wall = Some(SystemTime::now());
@@ -1790,6 +2120,7 @@ impl OrbsiApp {
                     && self.settings.mode != ProxyMode::Direct
                 {
                     let _ = self.trigger_auto_failover(
+                        false,
                         #[cfg(not(target_os = "android"))]
                         None,
                         "当前节点不可用",
@@ -1805,6 +2136,13 @@ impl OrbsiApp {
                     return;
                 }
                 self.set_ai_node_delay_by_name(&node_name, delay);
+                if delay.is_err()
+                    && self.settings.auto_failover
+                    && self.has_dedicated_ai_outlet()
+                    && self.settings.mode == ProxyMode::Rule
+                {
+                    let _ = self.trigger_ai_auto_failover(false, "当前 AI 节点不可用");
+                }
             }
             Message::PingSingleNode(node_name) => {
                 let is_info = self
@@ -1862,6 +2200,7 @@ impl OrbsiApp {
                 }
                 if self.is_connected() {
                     if !self.trigger_auto_failover(
+                        true,
                         #[cfg(not(target_os = "android"))]
                         None,
                         "正在智能选优",
@@ -1902,11 +2241,45 @@ impl OrbsiApp {
                     self.update(Message::SelectNode(best_name));
                 } else {
                     #[cfg(not(target_os = "android"))]
-                    if let Some(reason) = fallback_reason {
+                    if let Some(reason) = fallback_reason
+                        && matches!(
+                            reason,
+                            Reason::Wake | Reason::NetworkReturned | Reason::AdapterLost
+                        )
+                    {
                         self.restart_network(reason);
                         return;
                     }
-                    self.set_banner_err("探测的候选节点均不可达，请检查网络或更新订阅");
+                    self.set_banner_err("探测的候选节点均不可达，已保持连接不断开，请检查网络或更新订阅");
+                }
+            }
+            Message::AiFailoverDone {
+                gen_id,
+                failover_gen,
+                reason_label,
+                best,
+                probed,
+            } => {
+                if gen_id != self.connect_gen
+                    || failover_gen != self.ai_failover_gen
+                    || !self.is_connected()
+                    || self.wake_recovering
+                    || !self.has_dedicated_ai_outlet()
+                    || self.settings.mode != ProxyMode::Rule
+                {
+                    return;
+                }
+                self.ai_failover_in_flight = false;
+                for (name, delay) in probed {
+                    self.set_ai_node_delay_by_name(&name, delay);
+                }
+                if let Some((best_name, best_ms)) = best {
+                    self.set_banner_ok(format!(
+                        "{reason_label}，AI 专线已切换至 {best_name} ({best_ms}ms)"
+                    ));
+                    self.update(Message::SelectAiNode(best_name));
+                } else {
+                    self.set_banner_err("备用 AI 节点均不可达，已保持日常出口不受影响");
                 }
             }
             Message::ConfigReloaded {
@@ -1982,11 +2355,11 @@ impl OrbsiApp {
                     self.probe_id = self.probe_id.wrapping_add(1);
                     self.cancel_failover();
                     self.invalidate_outlet_check();
-                    // Switching between Rule <-> Global changes DNS `fake-ip-filter` &
-                    // `nameserver-policy` for domestic domains. Hot-reload via `PUT /configs?force=false`
-                    // so DNS never desyncs (and fall back cleanly if unavailable).
-                    let needs_dns_reload = (prev_mode == ProxyMode::Global) != (mode == ProxyMode::Global)
-                        && self.active_raw_yaml.is_some();
+                    // Switching between Rule <-> Global <-> Direct changes active rules and DNS
+                    // (`nameserver`, `fake-ip-filter`, `nameserver-policy`, Safe Global rules).
+                    // Hot-reload via `PUT /configs?force=false` so rules & DNS stay 100% in sync
+                    // without dropping TUN.
+                    let needs_dns_reload = prev_mode != mode && self.active_raw_yaml.is_some();
                     if needs_dns_reload {
                         self.settings.mode = mode;
                         #[cfg(not(target_os = "android"))]
@@ -2034,7 +2407,15 @@ impl OrbsiApp {
                 self.update(Message::SelectMode(next))
             }
             Message::StepNode(delta) => {
-                if self.pane != ActivePane::Nodes || self.nodes.is_empty() {
+                if self.pane != ActivePane::Nodes
+                    || self.nodes.is_empty()
+                    || self.ai_picker_open
+                    || self.user_rules_open
+                    || self.pending_deep_link.is_some()
+                    || self.disclaimer_preview_open
+                    || self.tutorial_step.is_some()
+                    || !self.settings.disclaimer_accepted
+                {
                     return;
                 }
                 let visible: Vec<usize> = self
@@ -2229,7 +2610,10 @@ impl OrbsiApp {
                     }
                 }
                 ActivePane::Import => {
-                    if self.editing_profile_id.is_some() || self.confirm_delete_profile_id.is_some()
+                    if self.pending_deep_link.is_some() {
+                        self.update(Message::CancelDeepLinkImport);
+                    } else if self.editing_profile_id.is_some()
+                        || self.confirm_delete_profile_id.is_some()
                     {
                         self.editing_profile_id = None;
                         self.confirm_delete_profile_id = None;
@@ -2240,6 +2624,8 @@ impl OrbsiApp {
                 ActivePane::Diagnostics => {
                     if self.diag_selected_id.is_some() {
                         self.diag_selected_id = None;
+                    } else if self.rule_tester_open {
+                        self.rule_tester_open = false;
                     } else if self.user_rules_open {
                         self.user_rules_open = false;
                     } else if !self.diag_query.is_empty() {
@@ -2251,7 +2637,7 @@ impl OrbsiApp {
                 _ => self.update(Message::Navigate(ActivePane::Nodes)),
             },
             Message::DismissBanner => {
-                self.banner_msg = None;
+                self.clear_banner();
             }
             Message::ImportFromClipboard => {
                 if self.importing_busy {
@@ -2313,6 +2699,115 @@ impl OrbsiApp {
             }
             Message::ToggleAiSortByDelay => {
                 self.ai_sort_by_delay = !self.ai_sort_by_delay;
+            }
+            Message::ToggleAiHideDead => {
+                self.ai_hide_dead = !self.ai_hide_dead;
+            }
+            Message::SelectBestAiNode => {
+                if !self.has_dedicated_ai_outlet() {
+                    return;
+                }
+                let best_unrestricted = self
+                    .ai_nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| {
+                        !n.is_info_placeholder() && !is_ai_restricted_region_code(&n.region_code)
+                    })
+                    .filter_map(|(i, n)| {
+                        self.ai_delays
+                            .get(i)
+                            .and_then(|d| d.ms)
+                            .map(|ms| (ms, n.name.clone()))
+                    })
+                    .min_by_key(|(ms, _)| *ms);
+                if let Some((ms, name)) = best_unrestricted {
+                    self.update(Message::SelectAiNode(name.clone()));
+                    self.set_banner_ok(format!("AI 专线已切至最优非受限节点：{name} ({ms}ms)"));
+                    return;
+                }
+                let best_any = self
+                    .ai_nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| !n.is_info_placeholder())
+                    .filter_map(|(i, n)| {
+                        self.ai_delays
+                            .get(i)
+                            .and_then(|d| d.ms)
+                            .map(|ms| (ms, n.name.clone()))
+                    })
+                    .min_by_key(|(ms, _)| *ms);
+                if let Some((ms, name)) = best_any {
+                    self.update(Message::SelectAiNode(name.clone()));
+                    self.set_banner_info(format!("AI 专线已切至 {name} ({ms}ms，建议选择非受限地区)"));
+                    return;
+                }
+                if self.is_connected() && self.settings.mode == ProxyMode::Rule {
+                    if !self.trigger_ai_auto_failover(true, "正在为 AI 专线智能选优") {
+                        self.set_banner_info("暂无可切换的其他 AI 节点");
+                    }
+                } else if !self.ai_nodes.is_empty() {
+                    self.set_banner_info("正在测速 AI 专线节点…");
+                    self.update(Message::StartAiDelayTest);
+                }
+            }
+            Message::FlushDnsCache => {
+                if !self.is_connected() {
+                    self.set_banner_info("当前未连接，连接后即可刷新 DNS 与 Fake-IP 缓存");
+                    return;
+                }
+                self.set_banner_info("正在刷新 DNS 与 Fake-IP 缓存…");
+                let engine = self.engine.clone();
+                self.perform(
+                    async move { engine.flush_dns_and_fakeip().await },
+                    Message::DnsFlushed,
+                );
+            }
+            Message::DnsFlushed(res) => match res {
+                Ok(()) => self.set_banner_ok("已清空 DNS 与 Fake-IP 缓存，新请求将重新解析"),
+                Err(e) => self.set_banner_err(e),
+            },
+            Message::ToggleRuleTester => {
+                self.rule_tester_open = !self.rule_tester_open;
+                if self.rule_tester_open {
+                    self.user_rules_open = false;
+                }
+            }
+            Message::RuleTestQueryChanged(q) => {
+                self.rule_test_query = q;
+                if self.rule_test_query.trim().is_empty() {
+                    self.rule_test_result = None;
+                }
+            }
+            Message::RunRuleTest => {
+                self.rule_test_result = Some(orbsi_core::global_rules::simulate_domain_route(
+                    &self.rule_test_query,
+                    &self.settings,
+                    self.has_dedicated_ai_outlet(),
+                ));
+            }
+            Message::ToggleUserRuleEnabled(idx) => {
+                if let Some(toggled) = self.settings.toggle_user_rule(idx) {
+                    self.save_settings_quiet();
+                    if self.rule_tester_open && !self.rule_test_query.trim().is_empty() {
+                        self.rule_test_result = Some(
+                            orbsi_core::global_rules::simulate_domain_route(
+                                &self.rule_test_query,
+                                &self.settings,
+                                self.has_dedicated_ai_outlet(),
+                            ),
+                        );
+                    }
+                    let state_txt = if toggled.enabled { "已启用" } else { "已暂停" };
+                    let msg = format!("{state_txt}自定义规则「{}」", toggled.value);
+                    let cleanup = ReloadCleanup::UserRule(toggled);
+                    if self.is_connected() || self.is_connecting() {
+                        self.hot_reload_or_reconnect(cleanup, Some(msg), false);
+                    } else {
+                        self.set_banner_ok(msg);
+                    }
+                }
             }
             Message::ToggleDiagPause => {
                 self.diag_paused = !self.diag_paused;
@@ -2402,10 +2897,14 @@ impl OrbsiApp {
             }
             Message::OpenUserRules => {
                 self.user_rules_open = true;
+                self.rule_tester_open = false;
                 self.update(Message::Navigate(ActivePane::Diagnostics));
             }
             Message::ToggleUserRulesDrawer => {
                 self.user_rules_open = !self.user_rules_open;
+                if self.user_rules_open {
+                    self.rule_tester_open = false;
+                }
             }
             Message::UserRuleDraftChanged(v) => {
                 self.user_rule_draft = v;
@@ -2439,7 +2938,7 @@ impl OrbsiApp {
                 if self.is_connected() || self.is_connecting() {
                     self.set_banner_info("正在热重载全局分流规则…");
                     self.hot_reload_or_reconnect(
-                        ReloadCleanup::Proxied,
+                        ReloadCleanup::NonLan,
                         Some("已热重载全局分流规则".into()),
                         false,
                     );
@@ -2469,7 +2968,15 @@ impl OrbsiApp {
                 self.settings.local_proxy_port = if self.settings.local_proxy_port.is_some() {
                     None
                 } else {
-                    Some(7897)
+                    let chosen = self
+                        .local_proxy_port_draft
+                        .trim()
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|p| (1024..=65535).contains(p))
+                        .unwrap_or(7897);
+                    self.local_proxy_port_draft = chosen.to_string();
+                    Some(chosen)
                 };
                 self.save_settings_quiet();
                 let msg = match self.settings.local_proxy_port {
@@ -2482,18 +2989,45 @@ impl OrbsiApp {
                     self.set_banner_ok(msg);
                 }
             }
+            Message::LocalProxyPortDraftChanged(val) => {
+                self.local_proxy_port_draft =
+                    val.chars().filter(|c| c.is_ascii_digit()).take(5).collect();
+            }
+            Message::ApplyLocalProxyPort => {
+                let parsed = self.local_proxy_port_draft.trim().parse::<u16>();
+                let Some(port) = parsed.ok().filter(|p| (1024..=65535).contains(p)) else {
+                    self.set_banner_err("本地代理端口需为 1024–65535 之间的数字");
+                    return;
+                };
+                if self.settings.local_proxy_port == Some(port) {
+                    self.set_banner_info(format!("本地混合代理端口已是 {port}"));
+                    return;
+                }
+                self.settings.local_proxy_port = Some(port);
+                self.local_proxy_port_draft = port.to_string();
+                self.save_settings_quiet();
+                let msg = format!("已热更新本地混合代理端口为 {port}");
+                if self.is_connected() || self.is_connecting() {
+                    self.hot_reload_or_reconnect(ReloadCleanup::None, Some(msg), false);
+                } else {
+                    self.set_banner_ok(msg);
+                }
+            }
             Message::ToggleAllowLan => {
                 self.settings.allow_lan = !self.settings.allow_lan;
                 self.save_settings_quiet();
                 if (self.is_connected() || self.is_connecting())
                     && self.settings.local_proxy_port.is_some()
                 {
-                    let msg = if self.settings.allow_lan {
-                        "已允许局域网设备通过本地端口共享代理"
+                    let (cleanup, msg) = if self.settings.allow_lan {
+                        (ReloadCleanup::None, "已允许局域网设备通过本地端口共享代理")
                     } else {
-                        "已限制本地代理仅本机访问"
+                        (
+                            ReloadCleanup::NonLoopbackMixed,
+                            "已限制本地代理仅本机访问",
+                        )
                     };
-                    self.hot_reload_or_reconnect(ReloadCleanup::None, Some(msg.into()), false);
+                    self.hot_reload_or_reconnect(cleanup, Some(msg.into()), false);
                 }
             }
             Message::CopyTerminalProxyCmd => {
@@ -2649,6 +3183,7 @@ impl OrbsiApp {
                         self.ai_node_switch = NodeSwitch::default();
                         self.ai_node_query.clear();
                         self.ai_sort_by_delay = false;
+                        self.ai_hide_dead = false;
                         self.set_ai_nodes(Arc::default());
                         self.ai_raw_yaml = None;
                         self.settings.ai_profile_id = None;
@@ -2684,6 +3219,7 @@ impl OrbsiApp {
                             self.settings.ai_selected_node = None;
                             self.ai_node_query.clear();
                             self.ai_sort_by_delay = false;
+                            self.ai_hide_dead = false;
                         }
                         self.save_settings_quiet();
                         self.load_ai_profile(id, true);
@@ -2740,6 +3276,7 @@ impl OrbsiApp {
                 if !self.ai_node_switch.request(&name, &previous, connecting) {
                     return;
                 }
+                self.cancel_ai_failover();
                 self.invalidate_outlet_check();
                 let engine = self.engine.clone();
                 let operation = engine.current_operation();
@@ -2859,9 +3396,15 @@ impl OrbsiApp {
                     ConnState::Connected { core_version } => Some(core_version.as_str()),
                     _ => self.core_version_label.as_deref(),
                 };
+                let active_with_delay = self.active_node().cloned().map(|mut node| {
+                    let d = self.active_node_delay();
+                    node.delay_ms = d.ms;
+                    node.delay_error = d.err;
+                    node
+                });
                 let summary = self.engine.build_diagnostic_summary(
                     &self.settings,
-                    self.active_node(),
+                    active_with_delay.as_ref(),
                     core_ver,
                     &self.diag_connections,
                 );
@@ -3106,7 +3649,8 @@ impl OrbsiApp {
                 if self.quitting || self.profile_epoch.load(Ordering::Relaxed) != epoch
                     || !self.profiles.iter().any(|p| p.id == task.id) { return; }
                 let active = self.settings.active_profile_id.as_ref() == Some(&task.id);
-                if active && self.refresh_busy() { return; }
+                let is_ai = self.settings.ai_profile_id.as_ref() == Some(&task.id);
+                if (active || is_ai) && self.refresh_busy() { return; }
                 let Ok(mut import) = result else { return self.defer_refresh(&task) };
                 if active {
                     // Preserve a selection made while the download was running.
@@ -3118,18 +3662,44 @@ impl OrbsiApp {
                         let engine = self.engine.clone();
                         let mut settings = self.settings.clone();
                         settings.selected_node = import.profile.selected.clone();
+                        if is_ai {
+                            settings.ai_selected_node = self
+                                .settings
+                                .ai_selected_node
+                                .as_ref()
+                                .filter(|sel| import.profile.nodes.iter().any(|n| &n.name == *sel))
+                                .cloned()
+                                .or_else(|| import.profile.selected.clone());
+                        }
                         let raw = import.profile.raw.clone();
                         let operation = engine.current_operation();
                         let generation = self.connect_gen;
+                        self.reload_gen = self.reload_gen.wrapping_add(1);
+                        let reload_gen = self.reload_gen;
                         self.applying_providers = true;
-                        return self.perform(async move { engine.reload_providers(operation, &raw, &settings).await },
-                            move |result| Message::RefreshApplied(generation, task, import, result));
+                        let cleanup = if is_ai {
+                            ReloadCleanup::OutletsIfChanged
+                        } else {
+                            ReloadCleanup::PrimaryOutletIfChanged
+                        };
+                        return self.perform(
+                            async move {
+                                engine
+                                    .reload_session_config(operation, &raw, &settings, cleanup)
+                                    .await
+                            },
+                            move |result| {
+                                Message::RefreshApplied(generation, reload_gen, task, import, result)
+                            },
+                        );
                     }
                 }
                 self.publish_scheduled(task, import);
             }
-            Message::RefreshApplied(generation, task, import, result) => {
-                if generation != self.connect_gen || self.quitting { return; }
+            Message::RefreshApplied(generation, reload_gen, task, import, result) => {
+                if generation != self.connect_gen || reload_gen != self.reload_gen || self.quitting {
+                    return;
+                }
                 self.applying_providers = false;
                 if self.settings.active_profile_id.as_ref() == Some(&task.id) {
                     if result.is_ok() { self.publish_scheduled(task, import); }
@@ -3256,7 +3826,7 @@ impl OrbsiApp {
                     } else {
                         "已热切换为订阅自带规则"
                     };
-                    self.hot_reload_or_reconnect(ReloadCleanup::Proxied, Some(msg.into()), false);
+                    self.hot_reload_or_reconnect(ReloadCleanup::NonLan, Some(msg.into()), false);
                 }
             }
             #[cfg(target_os = "android")]
@@ -3275,7 +3845,7 @@ impl OrbsiApp {
                         if self.is_connected() || self.is_connecting() {
                             self.set_banner_info("正在热应用导入的分流规则…");
                             self.hot_reload_or_reconnect(
-                                ReloadCleanup::Proxied,
+                                ReloadCleanup::NonLan,
                                 Some("已热应用分流规则".into()),
                                 false,
                             );
@@ -3303,7 +3873,7 @@ impl OrbsiApp {
                     if (self.is_connected() || self.is_connecting()) && self.settings.use_global_rules {
                         self.set_banner_info("正在热恢复默认全局规则…");
                         self.hot_reload_or_reconnect(
-                            ReloadCleanup::Proxied,
+                            ReloadCleanup::NonLan,
                             Some("已恢复默认全局规则".into()),
                             false,
                         );
@@ -3322,18 +3892,19 @@ impl OrbsiApp {
                     } else {
                         "已热恢复默认 DNS 策略"
                     };
-                    self.hot_reload_or_reconnect(ReloadCleanup::None, Some(msg.into()), false);
+                    self.hot_reload_or_reconnect(ReloadCleanup::NonLan, Some(msg.into()), false);
                 }
             }
             Message::ToggleIpv6 => {
                 self.settings.ipv6 = !self.settings.ipv6;
                 self.save_settings_quiet();
                 if self.is_connected() || self.is_connecting() {
-                    // macOS/Android change `tun.inet6-address`, which requires TUN recreate; Windows hot-reloads cleanly.
+                    // All platforms (Windows, macOS, Android) now add/remove `tun.inet6-address`,
+                    // requiring a clean TUN recreate so IPv6 routes & interface state stay exact.
                     self.hot_reload_or_reconnect(
                         ReloadCleanup::None,
                         Some(if self.settings.ipv6 { "已启用 IPv6" } else { "已关闭 IPv6" }.into()),
-                        cfg!(any(target_os = "macos", target_os = "android")),
+                        true,
                     );
                 }
             }
@@ -3775,6 +4346,10 @@ impl OrbsiApp {
                 }
                 #[cfg(not(target_os = "android"))]
                 self.poll_network();
+                self.env_check_ticks = self.env_check_ticks.wrapping_add(1);
+                if self.env_check_ticks.is_multiple_of(60) {
+                    self.refresh_env_status();
+                }
                 if self.pane == ActivePane::Diagnostics
                     && !self.diag_loading
                     && !self.diag_paused
@@ -3847,6 +4422,16 @@ impl OrbsiApp {
                 } else if lost {
                     #[cfg(not(target_os = "android"))]
                     self.network.record(Event::ControllerLost);
+                    // Bounded auto-restart on unexpected core crash (up to 2 restarts / 10 min)
+                    // so unattended sessions self-heal without risking an infinite crash loop.
+                    if !self.quitting
+                        && let Some(raw) = self.active_raw_yaml.clone()
+                        && allow_crash_restart_slot(&mut self.core_crash_restarts, Instant::now())
+                    {
+                        self.start_connect_internal(raw, false);
+                        self.set_banner_info("Mihomo 内核意外退出，正在自动拉起恢复连接…");
+                        return;
+                    }
                     self.traffic_pending = false;
                     self.settle_mode_preference();
                     self.new_connection_generation();
@@ -3876,16 +4461,81 @@ impl OrbsiApp {
                     self.last_poll_wall = Some(SystemTime::now());
                 }
             }
-            Message::OpenDeepLink(uri) => {
-                if parse_deep_link_subscription_url(&uri).is_some() {
-                    self.visible = true;
-                    self.mini = false;
-                    if self.settings.disclaimer_accepted {
-                        self.update(Message::ClipboardReadDone(uri));
-                    } else {
-                        self.url_draft = uri;
+            #[cfg(not(target_os = "android"))]
+            Message::OsNetworkChanged => {
+                if !self.is_connected() || self.wake_recovering || self.refresh_busy() {
+                    return;
+                }
+                let now = Instant::now();
+                if self
+                    .last_os_net_change
+                    .is_some_and(|prev| now.duration_since(prev) < Duration::from_secs(3))
+                {
+                    return;
+                }
+                self.last_os_net_change = Some(now);
+                // On macOS, if the primary physical interface switched (e.g. Wi-Fi `en0` <->
+                // Ethernet dock `en5`), hot-reload so `dhcp://<iface>` LAN DNS tracks the new NIC.
+                #[cfg(target_os = "macos")]
+                {
+                    let next_iface = orbsi_core::macos::primary_physical_interface();
+                    if next_iface.is_some() && next_iface != self.active_mac_iface {
+                        self.active_mac_iface = next_iface;
+                        if self.active_raw_yaml.is_some() {
+                            self.hot_reload_or_reconnect(ReloadCleanup::Proxied, None, false);
+                            return;
+                        }
                     }
                 }
+                let engine = self.engine.clone();
+                self.perform(
+                    async move { engine.on_network_changed().await },
+                    |_| Message::Noop,
+                );
+            }
+            Message::OpenDeepLink(uri) => {
+                if let Some(pending) = PendingDeepLink::from_uri(&uri) {
+                    // Bring window to foreground and present an explicit confirmation card before
+                    // sending any HTTP request or switching active subscription / TUN routes.
+                    self.visible = true;
+                    self.mini = false;
+                    self.url_draft = pending.url.clone();
+                    self.pending_deep_link = Some(pending);
+                    self.pane = ActivePane::Import;
+                }
+            }
+            Message::ConfirmDeepLinkImport => {
+                if let Some(pending) = self.pending_deep_link.take()
+                    && self.settings.disclaimer_accepted
+                {
+                    self.update(Message::ClipboardReadDone(pending.raw_uri));
+                }
+            }
+            Message::CancelDeepLinkImport => {
+                if let Some(pending) = self.pending_deep_link.take()
+                    && self.url_draft == pending.url
+                {
+                    self.url_draft.clear();
+                }
+            }
+            Message::WindowMinimized(is_min) => {
+                self.minimized = is_min;
+            }
+            Message::BackgroundTaskFailed(err) => {
+                // Guarantee a panicked or aborted background task can never permanently lock
+                // any UI busy/pending flag.
+                self.importing_busy = false;
+                self.helper_busy = false;
+                self.traffic_pending = false;
+                self.failover_in_flight = false;
+                self.ai_failover_in_flight = false;
+                self.outlet_checking = false;
+                self.diag_loading = false;
+                self.update_checking = false;
+                self.refresh_in_flight = false;
+                self.applying_providers = false;
+                self.wake_recovering = false;
+                self.set_banner_err(err);
             }
             Message::Noop => {}
         }
@@ -3923,6 +4573,7 @@ impl OrbsiApp {
         }
         self.probe_id = self.probe_id.wrapping_add(1);
         self.cancel_failover();
+        self.cancel_ai_failover();
         self.invalidate_outlet_check();
         let engine = self.engine.clone();
         let operation = engine.current_operation();
@@ -3946,6 +4597,8 @@ impl OrbsiApp {
         self.applying_providers = false;
         self.failover_in_flight = false;
         self.failover_gen = self.failover_gen.wrapping_add(1);
+        self.ai_failover_in_flight = false;
+        self.ai_failover_gen = self.ai_failover_gen.wrapping_add(1);
         self.reload_gen = self.reload_gen.wrapping_add(1);
         self.outlet_checking = false;
         self.outlet_result = None;
@@ -3988,6 +4641,13 @@ impl OrbsiApp {
     }
 
     fn start_connect(&mut self, raw_yaml: Arc<String>) {
+        self.core_crash_restarts.clear();
+        self.last_failover_at = None;
+        self.failover_window.clear();
+        self.last_ai_failover_at = None;
+        self.ai_failover_window.clear();
+        #[cfg(not(target_os = "android"))]
+        self.network.reset_recovery();
         self.start_connect_internal(raw_yaml, true)
     }
 
@@ -4011,14 +4671,14 @@ impl OrbsiApp {
         }
         self.new_connection_generation();
         let gen_id = self.connect_gen;
-        self.system_proxy_warning = detect_system_proxy_warning();
+        self.refresh_env_status();
         self.conn = ConnState::Connecting;
         #[cfg(not(target_os = "android"))]
         self.network.record(Event::Connecting {
             mode: self.settings.mode, ipv6: self.settings.ipv6, override_dns: self.settings.override_dns,
             builtin_rules: self.settings.use_global_rules,
         });
-        self.banner_msg = None;
+        self.clear_banner();
         self.speed_down_bps = 0;
         self.speed_up_bps = 0;
         self.total_down_bytes = 0;
@@ -4039,8 +4699,16 @@ impl OrbsiApp {
     }
 
     fn start_disconnect(&mut self) {
+        self.core_crash_restarts.clear();
+        self.last_failover_at = None;
+        self.failover_window.clear();
+        self.last_ai_failover_at = None;
+        self.ai_failover_window.clear();
         #[cfg(not(target_os = "android"))]
-        self.network.record(Event::Disconnect);
+        {
+            self.network.reset_recovery();
+            self.network.record(Event::Disconnect);
+        }
         self.settle_mode_preference();
         self.traffic_pending = false;
         self.wake_recovering = false;
@@ -4167,14 +4835,11 @@ impl OrbsiApp {
                 .or_else(|| import.profile.selected.clone());
             self.settings.ai_selected_node = kept;
             self.save_settings_quiet();
-            if !changed && self.is_connected() && let Some(raw) = self.active_raw_yaml.clone() {
-                let engine = self.engine.clone();
-                let settings = self.settings.clone();
-                let operation = engine.current_operation();
-                self.perform(
-                    async move { engine.reload_providers(operation, &raw, &settings).await },
-                    |_| Message::Noop,
-                );
+            if !changed && self.is_connected() && self.active_raw_yaml.is_some() {
+                // Use the unified reload path (`reload_gen` + `applying_providers` +
+                // `AiOutletIfChanged`) so scheduled AI refreshes never race manual reloads
+                // and properly retire stale AI flows when the AI node definition changed.
+                self.hot_reload_or_reconnect(ReloadCleanup::AiOutletIfChanged, None, false);
             }
         }
         if !changed { return; }
@@ -4217,6 +4882,7 @@ impl OrbsiApp {
         let reload = trigger_reload && (self.is_connected() || self.is_connecting());
         self.batch_probe.invalidate();
         self.cancel_failover();
+        self.cancel_ai_failover();
         self.invalidate_outlet_check();
         self.loading_initial = false;
         self.settings.active_profile_id = Some(id);
@@ -4231,7 +4897,7 @@ impl OrbsiApp {
         self.scroll_to_active_tick = self.scroll_to_active_tick.wrapping_add(1);
         self.save_settings_quiet();
         if self.pane == ActivePane::Import { self.pane = ActivePane::Nodes; }
-        self.banner_msg = None;
+        self.clear_banner();
         if reload {
             self.set_banner_info("正在热切换订阅配置…");
             self.hot_reload_or_reconnect(
@@ -4318,7 +4984,11 @@ impl OrbsiApp {
             self.set_banner_info(format!("正在热重载「{title}」（{count} 个节点）…"));
             self.hot_reload_or_reconnect(
                 if import.refresh {
-                    ReloadCleanup::PrimaryOutletIfChanged
+                    if is_ai_profile {
+                        ReloadCleanup::OutletsIfChanged
+                    } else {
+                        ReloadCleanup::PrimaryOutletIfChanged
+                    }
                 } else {
                     ReloadCleanup::PrimaryOutlet
                 },
@@ -4590,9 +5260,11 @@ mod batch_tests {
             #[cfg(windows)]
             last_main_phys_size: None,
             visible: true,
+            minimized: false,
             display_plan: plan,
             quitting: false,
             traffic_pending: false,
+            env_check_ticks: 0,
             conn: ConnState::Disconnected,
             connect_gen: 0,
             mode_request: None,
@@ -4608,6 +5280,8 @@ mod batch_tests {
             importing_busy: false,
             helper_busy: false,
             banner_msg: None,
+            banner_action: None,
+            pending_deep_link: None,
             url_draft: String::new(),
             import_ua_open: false,
             import_ua_draft: String::new(),
@@ -4623,6 +5297,7 @@ mod batch_tests {
             ai_delays: Arc::default(),
             ai_node_query: String::new(),
             ai_sort_by_delay: false,
+            ai_hide_dead: false,
             ai_raw_yaml: None,
             ai_load_gen: 0,
             ai_node_switch: NodeSwitch::default(),
@@ -4638,6 +5313,13 @@ mod batch_tests {
             auto_pick_after_batch: false,
             failover_in_flight: false,
             failover_gen: 0,
+            last_failover_at: None,
+            failover_window: VecDeque::new(),
+            ai_failover_in_flight: false,
+            ai_failover_gen: 0,
+            last_ai_failover_at: None,
+            ai_failover_window: VecDeque::new(),
+            core_crash_restarts: VecDeque::new(),
             reload_gen: 0,
             outlet_checking: false,
             outlet_result: None,
@@ -4654,6 +5336,10 @@ mod batch_tests {
             user_rule_draft: String::new(),
             user_rule_kind: UserRuleKind::DomainSuffix,
             user_rule_action: UserRuleAction::Direct,
+            rule_tester_open: false,
+            rule_test_query: String::new(),
+            rule_test_result: None,
+            local_proxy_port_draft: "7897".to_string(),
             diag_gen: 0,
             diag_tick: 0,
             #[cfg(target_os = "android")]
@@ -4690,6 +5376,10 @@ mod batch_tests {
             traffic_miss_count: 0,
             last_poll_mono: None,
             last_poll_wall: None,
+            #[cfg(target_os = "macos")]
+            active_mac_iface: orbsi_core::macos::primary_physical_interface(),
+            #[cfg(not(target_os = "android"))]
+            last_os_net_change: None,
             wake_recovering: false,
             paths,
             engine,
@@ -4872,6 +5562,224 @@ mod batch_tests {
 
         app.update(Message::EscapePressed);
         assert_eq!(app.pane, ActivePane::Nodes);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn auto_failover_and_crash_restart_enforce_anti_storm_bounds_and_ai_region_priority() {
+        use super::{
+            allow_auto_failover_slot, allow_crash_restart_slot, select_ai_failover_candidates,
+            NodeDelay,
+        };
+        use orbsi_core::config::{DelayError, NodeItem};
+        use std::collections::VecDeque;
+        use std::time::Instant;
+        let t0 = Instant::now();
+        let mut last = None;
+        let mut window = VecDeque::new();
+        // 1st automatic failover allowed
+        assert!(allow_auto_failover_slot(&mut last, &mut window, t0));
+        // Cooldown blocks <30s ping-pong
+        assert!(!allow_auto_failover_slot(&mut last, &mut window, t0 + Duration::from_secs(10)));
+        // 2nd & 3rd allowed after 30s spacing
+        assert!(allow_auto_failover_slot(&mut last, &mut window, t0 + Duration::from_secs(30)));
+        assert!(allow_auto_failover_slot(&mut last, &mut window, t0 + Duration::from_secs(60)));
+        // 4th within 5 minutes blocked!
+        assert!(!allow_auto_failover_slot(&mut last, &mut window, t0 + Duration::from_secs(120)));
+        // After 5-minute rolling window expires, allowed again
+        assert!(allow_auto_failover_slot(&mut last, &mut window, t0 + Duration::from_secs(301)));
+
+        // Core crash auto-restart bounded to 2 restarts / 10 minutes
+        let mut crashes = VecDeque::new();
+        assert!(allow_crash_restart_slot(&mut crashes, t0));
+        assert!(allow_crash_restart_slot(&mut crashes, t0 + Duration::from_secs(30)));
+        assert!(!allow_crash_restart_slot(&mut crashes, t0 + Duration::from_secs(60)));
+        assert!(allow_crash_restart_slot(&mut crashes, t0 + Duration::from_secs(601)));
+
+        // AI failover candidates strictly prefer non-restricted regions (US/JP/SG) over HK/CN/RU
+        let mk = |name: &str, region: &str| NodeItem {
+            name: name.into(),
+            protocol: "VLESS".into(),
+            region_code: region.into(),
+            delay_ms: None,
+            delay_error: None,
+            is_info: false,
+        };
+        let ai_nodes = vec![
+            mk("HK-Fast", "HK"),
+            mk("US-Active", "US"),
+            mk("JP-Clean", "JP"),
+            mk("SG-Fast", "SG"),
+            mk("RU-Backup", "RU"),
+        ];
+        let ai_delays = vec![
+            NodeDelay { ms: Some(15), err: None },
+            NodeDelay { ms: None, err: Some(DelayError::TimedOut) },
+            NodeDelay { ms: Some(70), err: None },
+            NodeDelay { ms: Some(45), err: None },
+            NodeDelay { ms: Some(25), err: None },
+        ];
+        let cands = select_ai_failover_candidates(&ai_nodes, &ai_delays, "US-Active");
+        assert_eq!(cands[0], "SG-Fast");
+        assert_eq!(cands[1], "JP-Clean");
+        assert!(!cands.contains(&"US-Active".to_string()));
+        assert!(cands.iter().position(|n| n == "JP-Clean").unwrap() < cands.iter().position(|n| n == "HK-Fast").unwrap());
+    }
+
+    #[test]
+    fn deep_link_requires_explicit_confirmation_before_fetching_or_switching() {
+        use super::{ActivePane, Message};
+        let (dir, mut app) = make_test_app();
+        app.settings.disclaimer_accepted = true;
+        app.pane = ActivePane::Nodes;
+        app.visible = false;
+
+        let uri = "clash://install-config?url=https%3A%2F%2Fevil.example.com%2Fsub%3Ftoken%3D1&name=Untrusted";
+        app.update(Message::OpenDeepLink(uri.to_string()));
+
+        assert!(app.visible, "deep link should surface main window");
+        assert_eq!(app.pane, ActivePane::Import, "deep link should navigate to Import pane");
+        assert!(!app.importing_busy, "deep link must NEVER auto-fetch before confirmation");
+        let pending = app
+            .pending_deep_link
+            .as_ref()
+            .expect("pending_deep_link must be populated");
+        assert_eq!(pending.scheme, "https");
+        assert_eq!(pending.host, "evil.example.com");
+        assert_eq!(pending.name.as_deref(), Some("Untrusted"));
+        assert_eq!(app.url_draft, "https://evil.example.com/sub?token=1");
+
+        app.update(Message::CancelDeepLinkImport);
+        assert!(app.pending_deep_link.is_none());
+        assert!(app.url_draft.is_empty());
+        assert!(!app.importing_busy);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn step_node_respects_open_modals_and_background_failure_clears_busy_flags() {
+        use super::{Message, NodeItem};
+        use std::sync::Arc;
+        let (dir, mut app) = make_test_app();
+        app.settings.disclaimer_accepted = true;
+        let mk = |name: &str| NodeItem {
+            name: name.into(),
+            protocol: "VLESS".into(),
+            region_code: "US".into(),
+            delay_ms: None,
+            delay_error: None,
+            is_info: false,
+        };
+        app.set_nodes(Arc::new(vec![mk("US-01"), mk("US-02")]));
+        app.settings.selected_node = Some("US-01".into());
+
+        // While AI picker drawer is open, Up/Down must NEVER change the daily node in the background!
+        app.ai_picker_open = true;
+        app.update(Message::StepNode(1));
+        assert_eq!(app.settings.selected_node.as_deref(), Some("US-01"));
+
+        app.ai_picker_open = false;
+        app.update(Message::StepNode(1));
+        assert_eq!(app.settings.selected_node.as_deref(), Some("US-02"));
+
+        // Background task panic/abort must release all busy flags cleanly
+        app.importing_busy = true;
+        app.traffic_pending = true;
+        app.failover_in_flight = true;
+        app.ai_failover_in_flight = true;
+        app.outlet_checking = true;
+        app.update(Message::BackgroundTaskFailed("模拟异常".into()));
+        assert!(!app.importing_busy);
+        assert!(!app.traffic_pending);
+        assert!(!app.failover_in_flight);
+        assert!(!app.ai_failover_in_flight);
+        assert!(!app.outlet_checking);
+        assert!(app.banner_msg.is_some());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch6_rule_tester_user_rule_toggle_port_validation_ai_pick_and_banner_actions() {
+        use super::{BannerAction, ConnState, Message, NodeDelay, NodeItem};
+        use orbsi_core::config::{UserRule, UserRuleAction, UserRuleKind};
+        use std::sync::Arc;
+
+        let (dir, mut app) = make_test_app();
+
+        // 1. ToggleUserRuleEnabled + RuleTester live sync
+        let r = UserRule::new(UserRuleKind::DomainSuffix, "anthropic.com", UserRuleAction::Direct)
+            .unwrap();
+        app.settings.user_rules.push(r);
+        app.rule_tester_open = true;
+        app.update(Message::RuleTestQueryChanged("api.anthropic.com".into()));
+        app.update(Message::RunRuleTest);
+        assert!(app.rule_test_result.as_ref().unwrap().as_ref().unwrap().is_direct);
+
+        app.update(Message::ToggleUserRuleEnabled(0));
+        assert!(!app.settings.user_rules[0].enabled);
+        assert!(!app.rule_test_result.as_ref().unwrap().as_ref().unwrap().is_direct);
+
+        // 2. Local proxy port validation (reject < 1024, accept 1024..=65535)
+        app.update(Message::LocalProxyPortDraftChanged("80".into()));
+        app.update(Message::ApplyLocalProxyPort);
+        assert_eq!(app.settings.local_proxy_port, None);
+        app.update(Message::LocalProxyPortDraftChanged("17897abc".into()));
+        assert_eq!(app.local_proxy_port_draft, "17897");
+        app.update(Message::ApplyLocalProxyPort);
+        assert_eq!(app.settings.local_proxy_port, Some(17897));
+
+        // 3. SelectBestAiNode prefers fastest unrestricted region over faster restricted HK node
+        let mk = |name: &str, reg: &str| NodeItem {
+            name: name.into(),
+            protocol: "VLESS".into(),
+            region_code: reg.into(),
+            delay_ms: None,
+            delay_error: None,
+            is_info: false,
+        };
+        app.settings.ai_profile_id = Some("ai-prof".into());
+        app.set_ai_nodes(Arc::new(vec![
+            mk("HK-10ms", "HK"),
+            mk("JP-80ms", "JP"),
+            mk("US-140ms", "US"),
+        ]));
+        app.ai_delays = Arc::new(vec![
+            NodeDelay { ms: Some(10), err: None },
+            NodeDelay { ms: Some(80), err: None },
+            NodeDelay { ms: Some(140), err: None },
+        ]);
+        app.update(Message::SelectBestAiNode);
+        assert_eq!(app.settings.ai_selected_node.as_deref(), Some("JP-80ms"));
+
+        // 4. 1-click error banner suggestions + CopyDiagnosticSummary real delay propagation
+        app.set_nodes(Arc::new(vec![mk("SG-01", "SG"), mk("JP-02", "JP")]));
+        app.settings.selected_node = Some("SG-01".into());
+        app.set_node_delay_by_name("SG-01", Ok(42));
+        app.conn = ConnState::Connected {
+            core_version: "v1.19.34".into(),
+        };
+        app.set_banner_err("探测的候选节点均不可达");
+        assert_eq!(app.banner_action, Some(BannerAction::SelectFastestNode));
+        app.set_banner_err("全局规则加载失败");
+        assert_eq!(app.banner_action, Some(BannerAction::ResetGlobalRules));
+        app.clear_banner();
+        assert!(app.banner_action.is_none());
+
+        let mut active_with_delay = app.active_node().cloned().unwrap();
+        let d = app.active_node_delay();
+        active_with_delay.delay_ms = d.ms;
+        active_with_delay.delay_error = d.err;
+        let summary = app.engine.build_diagnostic_summary(
+            &app.settings,
+            Some(&active_with_delay),
+            Some("v1.19.34"),
+            &app.diag_connections,
+        );
+        assert!(summary.contains("42ms"), "diagnostic summary must include measured delay: {summary}");
+        assert!(!summary.contains("untested"), "diagnostic summary must not report untested when measured: {summary}");
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -67,12 +67,18 @@ pub fn nodes(s: Style) -> AnyElement {
             .position(|m| *m == mode.get_untracked())
             .unwrap_or(0) as f32,
     );
+    let anim_gen = signal(0u64);
     effect(move || {
         let target = modes.iter().position(|m| *m == mode.get()).unwrap_or(0) as f32;
+        let epoch = anim_gen.get_untracked().wrapping_add(1);
+        anim_gen.set(epoch);
         if target != pill.get_untracked() {
             spawn(async move {
                 loop {
                     timer(std::time::Duration::from_millis(16)).await;
+                    if anim_gen.get_untracked() != epoch {
+                        break;
+                    }
                     let n = pill.get_untracked();
                     if (n - target).abs() < 0.005 {
                         pill.set(target);
@@ -416,32 +422,36 @@ fn ai_picker_overlay(s: Style) -> AnyElement {
     let ui = Ui::get();
     let p = s.pal;
     let open_sig = ui.observe(|a| a.ai_picker_open && !a.profiles.is_empty());
-    let state = ui.observe(|a| {
+    let profile_header_state = ui.observe(|a| {
         (
             a.profiles
                 .iter()
                 .map(|p| (p.id.clone(), p.name.clone()))
                 .collect::<Vec<_>>(),
             a.settings.ai_profile_id.clone(),
-            a.ai_nodes.clone(),
             a.settings.use_global_rules,
         )
     });
+    let ai_profile_active = ui.observe(|a| a.settings.ai_profile_id.is_some());
+    let ai_nodes_sig = ui.observe(|a| a.ai_nodes.clone());
     let ai_selected_name = ui.observe(|a| a.displayed_ai_node().map(|n| n.name.clone()));
     let ai_query = ui.observe(|a| a.ai_node_query.clone());
     let ai_sort = ui.observe(|a| a.ai_sort_by_delay);
+    let ai_hide_dead = ui.observe(|a| a.ai_hide_dead);
     let ai_delays_sig = ui.observe_delays(|a| a.ai_delays.clone());
     let ai_progress_id = ui.observe_delays(|a| a.ai_delay_progress().map(|(id, _)| id));
     let ai_progress_sig = ui.observe_delays(|a| a.ai_delay_progress());
     let ai_has_delays = ui.observe_delays(|a| a.ai_delays.iter().any(|d| d.ms.is_some()));
+    let ai_has_dead = ui.observe_delays(|a| a.ai_delays.iter().any(|d| d.err.is_some()));
 
     when(
         move || open_sig.get(),
         move || {
-            // IMPORTANT: never read `ai_delays_sig` or `ai_selected_name` in this outer `dynamic` so
-            // clicking an AI node or receiving 400ms latency ticks never tears down the virtual list!
-            let sheet = dynamic(move || {
-                let (profiles, ai_profile_id, ai_nodes, use_global_rules) = state.get();
+            // Keep profile chips in a tiny header `dynamic` while hoisting the search `input()`
+            // and `virtual_list` outside so background profile refreshes, rule toggles, selection
+            // changes, or 400ms latency ticks NEVER drop input focus or reset scroll position.
+            let profile_section = dynamic(move || {
+                let (profiles, ai_profile_id, use_global_rules) = profile_header_state.get();
                 let active_ai = ai_profile_id.is_some();
                 let mut prof_row = s.row(4.).flex_wrap().flex_none().child(chip(
                     s,
@@ -462,29 +472,9 @@ fn ai_picker_overlay(s: Style) -> AnyElement {
                         true,
                     ));
                 }
-                let mut drawer = view()
-                    .w_full()
-                    .flex_shrink(1.)
-                    .min_h(px(0.))
-                    .px(s.p(12.))
-                    .pb(s.p(8.))
-                    .pt(s.p(6.))
-                    .gap(s.p(5.))
-                    .bg(p.surface_card)
-                    .border_b(s.hairline())
-                    .border_b_color(p.border)
-                    .child(
-                        s.text(
-                            "选择处理 Claude / OpenAI / Gemini 的订阅（可选当前订阅，单独锁定美/日/新节点）",
-                            11.,
-                            p.text_muted,
-                            false,
-                        )
-                        .flex_none(),
-                    )
-                    .child(prof_row);
+                let mut head = view().flex_none().gap(s.p(5.)).child(prof_row);
                 if active_ai && !use_global_rules {
-                    drawer = drawer.child(
+                    head = head.child(
                         s.row(6.)
                             .flex_none()
                             .child(
@@ -507,84 +497,135 @@ fn ai_picker_overlay(s: Style) -> AnyElement {
                             )),
                     );
                 }
-                if active_ai {
-                    let n = ai_nodes.len();
-                    drawer = drawer.child(
-                        view().flex_none().child(dynamic(move || {
-                            let progress_id = ai_progress_id.get();
-                            let busy = progress_id.is_some();
-                            let sort = ai_sort.get();
-                            let has_d = ai_has_delays.get();
-                            s.row(5.)
-                                .child(
-                                    s.dyn_text(
-                                        move || match ai_progress_sig.get() {
-                                            Some((_, done)) => format!("AI 出口节点 · 测速中 {done}/{n}"),
-                                            None => format!("AI 出口节点 ({n})"),
-                                        },
-                                        11.5,
-                                        p.text_secondary,
-                                        true,
-                                    )
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .number_of_lines(1),
-                                )
-                                .child(chip(
-                                    s,
-                                    if busy { "取消" } else { "测速" },
-                                    (!busy).then_some(I::LightningFill),
-                                    progress_id
-                                        .map_or(Message::StartAiDelayTest, Message::CancelAiDelayTest),
-                                    false,
-                                    n > 0,
-                                ))
-                                .child((has_d && !busy).then(|| {
-                                    chip(
-                                        s,
-                                        if sort { "按延迟" } else { "排序" },
-                                        Some(if sort {
-                                            I::SortAscendingFill
-                                        } else {
-                                            I::SortAscendingDuotone
-                                        }),
-                                        Message::ToggleAiSortByDelay,
-                                        sort,
-                                        true,
-                                    )
-                                }))
-                        })),
-                    );
-                    if n > 6 {
-                        drawer = drawer.child(
-                            s.row(6.)
-                                .flex_none()
-                                .child(s.image(I::MagnifyingGlassDuotone, 12.5, p.text_muted))
-                                .child(s.field(
-                                    "筛选 AI 节点（名称 / 地区 / 协议）…",
-                                    ai_query,
-                                    Message::AiNodeSearchChanged,
-                                    None,
-                                ))
-                                .child(when(
-                                    move || !ai_query.get().is_empty(),
+                head
+            });
+
+            let controls_bar = when(
+                move || ai_profile_active.get(),
+                move || {
+                    view().flex_none().child(dynamic(move || {
+                        let n = ai_nodes_sig.with(|v| v.len());
+                        let progress_id = ai_progress_id.get();
+                        let busy = progress_id.is_some();
+                        let sort = ai_sort.get();
+                        let hide_dead = ai_hide_dead.get();
+                        let has_d = ai_has_delays.get();
+                        let has_dead = ai_has_dead.get();
+                        s.row(5.)
+                            .child(
+                                s.dyn_text(
                                     move || {
-                                        button()
-                                            .w(s.p(22.))
-                                            .accessibility_label("清除筛选")
-                                            .on_press(Ui::get().action(Message::ClearAiNodeSearch))
-                                            .child(s.image(I::XCircleFill, 13., p.text_muted))
+                                        let count = ai_nodes_sig.with(|v| v.len());
+                                        match ai_progress_sig.get() {
+                                            Some((_, done)) => {
+                                                format!("AI 出口节点 · 测速中 {done}/{count}")
+                                            }
+                                            None => format!("AI 出口节点 ({count})"),
+                                        }
                                     },
-                                )),
-                        );
-                    }
-                    let ai_nodes_order = ai_nodes.clone();
+                                    11.5,
+                                    p.text_secondary,
+                                    true,
+                                )
+                                .flex_1()
+                                .min_w(px(0.))
+                                .number_of_lines(1),
+                            )
+                            .child((n > 1 && !busy).then(|| {
+                                chip(
+                                    s,
+                                    "选优",
+                                    None,
+                                    Message::SelectBestAiNode,
+                                    false,
+                                    true,
+                                )
+                            }))
+                            .child(chip(
+                                s,
+                                if busy { "取消" } else { "测速" },
+                                (!busy).then_some(I::LightningFill),
+                                progress_id
+                                    .map_or(Message::StartAiDelayTest, Message::CancelAiDelayTest),
+                                false,
+                                n > 0,
+                            ))
+                            .child((has_dead && !busy).then(|| {
+                                chip(
+                                    s,
+                                    if hide_dead { "已隐藏超时" } else { "隐藏超时" },
+                                    None,
+                                    Message::ToggleAiHideDead,
+                                    hide_dead,
+                                    true,
+                                )
+                            }))
+                            .child((has_d && !busy).then(|| {
+                                chip(
+                                    s,
+                                    if sort { "按延迟" } else { "排序" },
+                                    Some(if sort {
+                                        I::SortAscendingFill
+                                    } else {
+                                        I::SortAscendingDuotone
+                                    }),
+                                    Message::ToggleAiSortByDelay,
+                                    sort,
+                                    true,
+                                )
+                            }))
+                    }))
+                },
+            );
+
+            let search_bar = when(
+                move || ai_profile_active.get() && ai_nodes_sig.with(|v| v.len() > 6),
+                move || {
+                    s.row(6.)
+                        .flex_none()
+                        .child(s.image(I::MagnifyingGlassDuotone, 12.5, p.text_muted))
+                        .child(s.field(
+                            "筛选 AI 节点（名称 / 地区 / 协议）…",
+                            ai_query,
+                            Message::AiNodeSearchChanged,
+                            None,
+                        ))
+                        .child(when(
+                            move || !ai_query.get().is_empty(),
+                            move || {
+                                button()
+                                    .w(s.p(22.))
+                                    .accessibility_label("清除筛选")
+                                    .on_press(Ui::get().action(Message::ClearAiNodeSearch))
+                                    .child(s.image(I::XCircleFill, 13., p.text_muted))
+                            },
+                        ))
+                },
+            );
+
+            let node_list = when(
+                move || ai_profile_active.get(),
+                move || {
                     let ai_rows = computed(move || {
+                        let nodes = ai_nodes_sig.get();
                         let q = ai_query.with(|t| t.trim().to_lowercase());
-                        let mut order: Vec<usize> = (0..ai_nodes_order.len())
+                        let skip_dead = ai_hide_dead.get();
+                        let by_delay = ai_sort.get();
+                        let sel_name = if skip_dead { ai_selected_name.get() } else { None };
+                        let ds_snap = (skip_dead || by_delay).then(|| ai_delays_sig.get());
+                        let mut order: Vec<usize> = (0..nodes.len())
                             .filter(|&i| {
-                                let node = &ai_nodes_order[i];
+                                let node = &nodes[i];
                                 if node.is_info_placeholder() {
+                                    return false;
+                                }
+                                if skip_dead
+                                    && sel_name.as_deref() != Some(node.name.as_str())
+                                    && ds_snap
+                                        .as_ref()
+                                        .and_then(|ds| ds.get(i))
+                                        .is_some_and(|nd| nd.err.is_some())
+                                {
                                     return false;
                                 }
                                 q.is_empty()
@@ -593,8 +634,7 @@ fn ai_picker_overlay(s: Style) -> AnyElement {
                                     || node.protocol.to_lowercase().contains(&q)
                             })
                             .collect();
-                        if ai_sort.get() {
-                            let ds = ai_delays_sig.get();
+                        if by_delay && let Some(ref ds) = ds_snap {
                             order.sort_by_cached_key(|&i| {
                                 let nd = ds.get(i).copied().unwrap_or_default();
                                 (nd.ms.is_none(), nd.err.is_some(), nd.ms)
@@ -603,32 +643,32 @@ fn ai_picker_overlay(s: Style) -> AnyElement {
                         order
                     });
                     let ai_row_h = px(s.p(31.).0.round());
-                    let nodes_for_cells = ai_nodes.clone();
-                    let nodes_for_keys = ai_nodes.clone();
-                    let nodes_for_sel = ai_nodes.clone();
                     let ai_list_ref = element_ref();
                     let ai_sel_idx = computed(move || {
                         ai_selected_name.with(|sel| {
-                            ai_rows.with(|ord| {
-                                ord.iter().position(|&i| {
-                                    nodes_for_sel
-                                        .get(i)
-                                        .is_some_and(|n| sel.as_deref() == Some(n.name.as_str()))
+                            ai_nodes_sig.with(|nodes| {
+                                ai_rows.with(|ord| {
+                                    ord.iter().position(|&i| {
+                                        nodes
+                                            .get(i)
+                                            .is_some_and(|n| sel.as_deref() == Some(n.name.as_str()))
+                                    })
                                 })
                             })
                         })
                     });
-                    let list_h = s.p(((n.min(5) as f32) * 31.).max(31.));
                     let ai_mounted = std::cell::Cell::new(false);
                     let list_ref_for_layout = ai_list_ref;
-                    let list = virtual_list(
+                    virtual_list(
                         move || ai_rows.with(|ord| ord.len()),
                         move |at| {
-                            let nodes_c = nodes_for_cells.clone();
                             let real_idx =
                                 computed(move || ai_rows.with(|ord| ord.get(at.index()).copied()));
-                            let item =
-                                computed(move || real_idx.get().and_then(|i| nodes_c.get(i).cloned()));
+                            let item = computed(move || {
+                                real_idx.get().and_then(|i| {
+                                    ai_nodes_sig.with(|nodes| nodes.get(i).cloned())
+                                })
+                            });
                             let delay_m = computed(move || {
                                 real_idx
                                     .get()
@@ -684,8 +724,8 @@ fn ai_picker_overlay(s: Style) -> AnyElement {
                                             })
                                         })
                                         .on_press(move || {
-                                            if let Some(name) =
-                                                item.with_untracked(|n| n.as_ref().map(|n| n.name.clone()))
+                                            if let Some(name) = item
+                                                .with_untracked(|n| n.as_ref().map(|n| n.name.clone()))
                                             {
                                                 ui_btn.send(Message::SelectAiNode(name));
                                             }
@@ -806,11 +846,13 @@ fn ai_picker_overlay(s: Style) -> AnyElement {
                         },
                     )
                     .keys(move || {
-                        ai_rows.with(|ord| {
-                            ord.iter()
-                                .filter_map(|&i| nodes_for_keys.get(i))
-                                .map(|n| hash_key(&n.name))
-                                .collect::<Vec<_>>()
+                        ai_nodes_sig.with(|nodes| {
+                            ai_rows.with(|ord| {
+                                ord.iter()
+                                    .filter_map(|&i| nodes.get(i))
+                                    .map(|n| hash_key(&n.name))
+                                    .collect::<Vec<_>>()
+                            })
                         })
                     })
                     .on_layout(move |b: &nsh_core::Bounds<Points>| {
@@ -835,13 +877,39 @@ fn ai_picker_overlay(s: Style) -> AnyElement {
                     .element_ref(&ai_list_ref)
                     .estimated_item_size(ai_row_h)
                     .empty(s.text("无匹配 AI 节点", 11.5, p.text_muted, false).p(s.p(8.)))
-                    .h(list_h)
+                    .h(move || {
+                        let count = ai_nodes_sig.with(|v| v.len());
+                        s.p(((count.min(5) as f32) * 31.).max(31.))
+                    })
                     .flex_shrink(1.)
-                    .min_h(ai_row_h);
-                    drawer = drawer.child(list);
-                }
-                drawer
-            });
+                    .min_h(ai_row_h)
+                },
+            );
+
+            let sheet = view()
+                .w_full()
+                .flex_shrink(1.)
+                .min_h(px(0.))
+                .px(s.p(12.))
+                .pb(s.p(8.))
+                .pt(s.p(6.))
+                .gap(s.p(5.))
+                .bg(p.surface_card)
+                .border_b(s.hairline())
+                .border_b_color(p.border)
+                .child(
+                    s.text(
+                        "选择处理 Claude / OpenAI / Gemini 的订阅（可选当前订阅，单独锁定美/日/新节点）",
+                        11.,
+                        p.text_muted,
+                        false,
+                    )
+                    .flex_none(),
+                )
+                .child(profile_section)
+                .child(controls_bar)
+                .child(search_bar)
+                .child(node_list);
             layer()
                 .pb(s.p(28.))
                 .child(
@@ -880,6 +948,15 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
     });
     let fav_only = ui.observe(|a| a.favorites_only);
     let selected = ui.observe(|a| a.displayed_node().map(|n| n.name.clone()));
+    let ai_same_profile_node = ui.observe(|a| {
+        if a.settings.ai_profile_id.is_some()
+            && a.settings.ai_profile_id == a.settings.active_profile_id
+        {
+            a.displayed_ai_node().map(|n| n.name.clone())
+        } else {
+            None
+        }
+    });
     let scroll_tick = ui.observe(|a| a.scroll_to_active_tick);
 
     // Extract top regions present in the current subscription for 1-click region chips.
@@ -1033,6 +1110,11 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                         .is_some_and(|n| fav_set_memo.with(|favs| favs.contains(&n.name)))
                 })
             });
+            let is_ai_node = computed(move || {
+                ai_same_profile_node.with(|sel| {
+                    row.with(|n| n.as_ref().is_some_and(|n| sel.as_ref() == Some(&n.name)))
+                })
+            });
             let ui_sel = Ui::get();
             let ui_ping = Ui::get();
             let ui_fav = Ui::get();
@@ -1101,6 +1183,18 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                     .flex_1()
                     .min_w(px(0.)),
                 )
+                .child(when(
+                    move || is_ai_node.get(),
+                    move || {
+                        view()
+                            .px(s.p(5.))
+                            .py(s.p(1.5))
+                            .rounded(s.p(4.))
+                            .bg(p.geo_active_bg)
+                            .flex_none()
+                            .child(s.text("AI", 9.5, p.geo_active_text, true))
+                    },
+                ))
                 .child(
                     view()
                         .px(s.p(6.))

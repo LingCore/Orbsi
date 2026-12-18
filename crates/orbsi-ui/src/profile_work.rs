@@ -91,7 +91,25 @@ pub fn prepare(
             (fetched.content.as_str(), LocalFiles::None)
         }
         ImportInput::File(path) => {
-            local = std::fs::read_to_string(path).map_err(|e| format!("读取本地文件失败: {e}"))?;
+            use std::io::Read;
+            const MAX_LOCAL_YAML_BYTES: u64 =
+                orbsi_core::parser::MAX_SUBSCRIPTION_YAML_BYTES as u64;
+            let meta = std::fs::metadata(path)
+                .map_err(|e| format!("读取本地文件元数据失败: {e}"))?;
+            if meta.len() > MAX_LOCAL_YAML_BYTES {
+                return Err("本地配置文件超过 16 MiB 安全上限".to_string());
+            }
+            let file =
+                std::fs::File::open(path).map_err(|e| format!("读取本地文件失败: {e}"))?;
+            let mut bytes = Vec::with_capacity((meta.len() as usize).min(256 * 1024));
+            file.take(MAX_LOCAL_YAML_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("读取本地文件失败: {e}"))?;
+            if bytes.len() as u64 > MAX_LOCAL_YAML_BYTES {
+                return Err("本地配置文件超过 16 MiB 安全上限".to_string());
+            }
+            local = String::from_utf8(bytes)
+                .map_err(|_| "本地配置文件包含无效 UTF-8 编码".to_string())?;
             let files = path.parent().map(LocalFiles::Directory).unwrap_or_default();
             (local.as_str(), files)
         }

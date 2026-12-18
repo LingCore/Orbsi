@@ -23,6 +23,10 @@ pub fn settings(s: Style) -> AnyElement {
     let user_rules_count = ui.observe(|a| a.settings.user_rules.len());
     #[cfg(not(target_os = "android"))]
     let local_proxy_state = ui.observe(|a| (a.settings.local_proxy_port, a.settings.allow_lan));
+    #[cfg(not(target_os = "android"))]
+    let local_proxy_enabled = ui.observe(|a| a.settings.local_proxy_port.is_some());
+    #[cfg(not(target_os = "android"))]
+    let local_proxy_port_draft = ui.observe(|a| a.local_proxy_port_draft.clone());
     let default_ua_draft = ui.observe(|a| a.default_ua_draft.clone());
     let saved_default_ua = ui.observe(|a| a.settings.subscription_user_agent.clone());
     #[cfg(not(target_os = "android"))]
@@ -116,75 +120,108 @@ pub fn settings(s: Style) -> AnyElement {
         },
     );
     #[cfg(not(target_os = "android"))]
-    let local_proxy_card = dynamic(move || {
-        let (port_opt, allow_lan) = local_proxy_state.get();
-        let enabled = port_opt.is_some();
-        let port = port_opt.unwrap_or(7897);
-        let addr = if allow_lan {
-            format!("0.0.0.0:{port}")
-        } else {
-            format!("127.0.0.1:{port}")
-        };
-        let mut card = s
-            .card()
-            .px(s.p(12.))
-            .py(s.p(9.))
-            .gap(s.p(7.))
-            .child(
-                s.row(8.)
-                    .child(setting_title(
-                        s,
-                        I::PlugsConnectedDuotone,
-                        "本地混合代理端口",
-                        if enabled {
-                            "已开启 HTTP / SOCKS5 混合端口，供终端、Git 或 Docker 指定代理"
-                        } else {
-                            "默认关（纯 TUN 不开端口）· 按需为终端工具开启 127.0.0.1:7897"
-                        },
-                    ))
-                    .child(chip(
-                        s,
-                        if enabled { "已开启" } else { "开启" },
-                        None,
-                        Message::ToggleLocalProxy,
-                        enabled,
-                        true,
-                    )),
-            );
-        if enabled {
-            card = card.child(
-                s.row(5.)
-                    .flex_wrap()
+    let local_proxy_card = s
+        .card()
+        .px(s.p(12.))
+        .py(s.p(9.))
+        .gap(s.p(7.))
+        .child(dynamic(move || {
+            let (port_opt, _) = local_proxy_state.get();
+            let enabled = port_opt.is_some();
+            s.row(8.)
+                .child(setting_title(
+                    s,
+                    I::PlugsConnectedDuotone,
+                    "本地混合代理端口",
+                    if enabled {
+                        "已开启 HTTP / SOCKS5 混合端口，供终端、Git 或局域网设备使用"
+                    } else {
+                        "默认关（纯 TUN 不开端口）· 按需为终端工具开启本地混合端口"
+                    },
+                ))
+                .child(chip(
+                    s,
+                    if enabled { "已开启" } else { "开启" },
+                    None,
+                    Message::ToggleLocalProxy,
+                    enabled,
+                    true,
+                ))
+        }))
+        .child(when(
+            move || local_proxy_enabled.get(),
+            move || {
+                // Keep the custom port input OUTSIDE `dynamic` so toggling `allow_lan` or
+                // background events never drop cursor focus mid-typing.
+                let info_row = dynamic(move || {
+                    let (port_opt, allow_lan) = local_proxy_state.get();
+                    let port = port_opt.unwrap_or(7897);
+                    let addr = if allow_lan {
+                        orbsi_core::win_net::primary_lan_ipv4()
+                            .map(|ip| format!("{ip}:{port}"))
+                            .unwrap_or_else(|| format!("0.0.0.0:{port}"))
+                    } else {
+                        format!("127.0.0.1:{port}")
+                    };
+                    s.row(5.)
+                        .flex_wrap()
+                        .child(
+                            view()
+                                .h(s.p(23.))
+                                .px(s.p(7.))
+                                .rounded(s.p(5.))
+                                .bg(p.accent_soft)
+                                .items_center()
+                                .justify_center()
+                                .child(s.text(addr, 11., p.accent, true)),
+                        )
+                        .child(chip(
+                            s,
+                            "复制终端命令",
+                            None,
+                            Message::CopyTerminalProxyCmd,
+                            false,
+                            true,
+                        ))
+                        .child(chip(
+                            s,
+                            "允许局域网共享",
+                            None,
+                            Message::ToggleAllowLan,
+                            allow_lan,
+                            true,
+                        ))
+                });
+                let port_row = s
+                    .row(6.)
+                    .child(s.text("监听端口", 11.5, p.text_muted, false).flex_none())
                     .child(
-                        view()
-                            .h(s.p(23.))
-                            .px(s.p(7.))
-                            .rounded(s.p(5.))
-                            .bg(p.accent_soft)
-                            .items_center()
-                            .justify_center()
-                            .child(s.text(addr, 11., p.accent, true)),
+                        view().w(s.p(92.)).child(s.field(
+                            "7897",
+                            local_proxy_port_draft,
+                            Message::LocalProxyPortDraftChanged,
+                            Some(Message::ApplyLocalProxyPort),
+                        )),
                     )
-                    .child(chip(
-                        s,
-                        "复制终端命令",
-                        None,
-                        Message::CopyTerminalProxyCmd,
-                        false,
-                        true,
-                    ))
-                    .child(chip(
-                        s,
-                        "允许局域网共享",
-                        None,
-                        Message::ToggleAllowLan,
-                        allow_lan,
-                        true,
-                    )),
-            );
-        }
-        card
-    });
+                    .child(dynamic(move || {
+                        let (port_opt, _) = local_proxy_state.get();
+                        let cur = local_proxy_port_draft.get();
+                        let parsed = cur.trim().parse::<u16>().ok();
+                        let valid = parsed.is_some_and(|v| (1024..=65535).contains(&v));
+                        let changed = valid && parsed != port_opt;
+                        s.action(
+                            "应用",
+                            None,
+                            Message::ApplyLocalProxyPort,
+                            28.,
+                            10.,
+                            changed,
+                            valid,
+                        )
+                    }));
+                view().gap(s.p(6.)).child(info_row).child(port_row)
+            },
+        ));
     let segment = move |label: &str, icon: Option<I>, msg: Message, active: bool| {
         let ink = if active {
             p.seg_active_text
@@ -492,7 +529,11 @@ pub fn settings(s: Style) -> AnyElement {
         .child(toggle(
             s,
             "覆写 DNS",
-            "默认关 · 开启加密 DoH（自动保护局域网 / 内网与 Tailscale 解析）",
+            if cfg!(target_os = "android") {
+                "默认关 · 开启加密 DoH 防解析污染"
+            } else {
+                "默认关 · 开启加密 DoH（自动保护局域网 / 内网与 Tailscale 解析）"
+            },
             (I::ShieldCheckDuotone, I::ShieldCheckFill),
             |a| a.override_dns,
             Message::ToggleOverrideDns,
