@@ -964,11 +964,25 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Holds an exclusive `flock` on `<runtime_dir>/instance.lock` for the lifetime of the app.
+/// Explicitly unlocks via `LOCK_UN` on drop so an in-flight `fork()`/`posix_spawn()` from a
+/// sibling thread cannot momentarily keep the kernel lock alive past drop.
+pub struct InstanceLockGuard(fs::File);
+
+impl Drop for InstanceLockGuard {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 /// Acquires an exclusive, non-inheritable (`O_CLOEXEC`), symlink-safe (`O_NOFOLLOW`) advisory
 /// lock scoped to `runtime_dir` so launching a second `Orbsi.app` copy (e.g. from Downloads or
 /// AppTranslocation) never boots a duplicate tray/UI or tears down an active TUN session, while
 /// isolated `ORBSI_DATA_DIR` instances each own an independent lock.
-pub fn acquire_data_dir_instance_lock(runtime_dir: &Path) -> Option<fs::File> {
+pub fn acquire_data_dir_instance_lock(runtime_dir: &Path) -> Option<InstanceLockGuard> {
     use std::io::{Seek, SeekFrom, Write};
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
@@ -990,7 +1004,7 @@ pub fn acquire_data_dir_instance_lock(runtime_dir: &Path) -> Option<fs::File> {
     let _ = file.set_len(0);
     let _ = file.seek(SeekFrom::Start(0));
     let _ = writeln!(file, "{}", std::process::id());
-    Some(file)
+    Some(InstanceLockGuard(file))
 }
 
 /// Brings an already-running `dev.lingcore.orbsi` bundle forward when a duplicate copy is opened.
