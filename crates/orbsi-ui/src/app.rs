@@ -17,11 +17,10 @@ use orbsi_core::core_binary::locate_and_verify_core;
 #[cfg(any(windows, target_os = "macos"))]
 use orbsi_core::core_binary::locate_helper_exe;
 use orbsi_core::mihomo::{
-    ConnectionTrace, FetchedSubscription, OutletVerification, ProxyEngine, TrafficSample,
+    ConnectionTrace, FetchedSubscription, OutletVerification, ProxyEngine, ReloadCleanup,
+    TrafficSample,
 };
-use orbsi_core::parser::{
-    is_info_placeholder_node, looks_like_inline_subscription_text,
-};
+use orbsi_core::parser::looks_like_inline_subscription_text;
 use orbsi_core::updater::{
     CheckOutcome, InstallKind, ReleaseAsset, ReleaseInfo, UpdateState, check_for_update,
     detect_install_kind, download_and_verify_asset, launch_prepared_update, package_target_path,
@@ -244,6 +243,8 @@ pub enum Message {
     SelectDiagRow(Option<String>),
     CloseDiagConnection(String),
     DiagConnectionClosed(Result<(), String>),
+    CloseAllDiagConnections,
+    AllDiagConnectionsClosed(Result<(), String>),
     CopyDiagHost(String),
     QuickRouteRule {
         kind: UserRuleKind,
@@ -456,42 +457,44 @@ fn select_failover_candidates(
         .find(|n| n.name == exclude)
         .map(|n| n.region_code.as_str());
 
-    let mut push_if_valid = |name: &str| -> bool {
-        if out.len() < 12 && !is_info_placeholder_node(name) && seen.insert(name.to_string()) {
-            out.push(name.to_string());
+    let mut push_if_valid = |node: &NodeItem| -> bool {
+        if out.len() < 12 && !node.is_info_placeholder() && seen.insert(node.name.clone()) {
+            out.push(node.name.clone());
         }
         out.len() >= 12
     };
 
     // 1. Previously measured alive nodes sorted by lowest latency
-    let mut alive: Vec<(u32, &str)> = nodes
+    let mut alive: Vec<(u32, &NodeItem)> = nodes
         .iter()
         .enumerate()
-        .filter_map(|(i, n)| delays.get(i).and_then(|d| d.ms).map(|ms| (ms, n.name.as_str())))
+        .filter_map(|(i, n)| delays.get(i).and_then(|d| d.ms).map(|ms| (ms, n)))
         .collect();
     alive.sort_by_key(|(ms, _)| *ms);
-    for (_, name) in alive {
-        if push_if_valid(name) {
+    for (_, node) in alive {
+        if push_if_valid(node) {
             break;
         }
     }
     // 2. Favorite nodes
     for fav in favorites {
-        if nodes.iter().any(|n| &n.name == fav) && push_if_valid(fav) {
+        if let Some(node) = nodes.iter().find(|n| &n.name == fav)
+            && push_if_valid(node)
+        {
             break;
         }
     }
     // 3. Same-region peers
     if let Some(reg) = active_region {
         for n in nodes {
-            if n.region_code == reg && push_if_valid(&n.name) {
+            if n.region_code == reg && push_if_valid(n) {
                 break;
             }
         }
     }
     // 4. Diverse fallback across remaining real nodes
     for n in nodes {
-        if push_if_valid(&n.name) {
+        if push_if_valid(n) {
             break;
         }
     }
@@ -957,11 +960,7 @@ impl OrbsiApp {
     pub fn active_node_index(&self) -> Option<usize> {
         let sel = self.settings.selected_node.as_deref();
         sel.and_then(|name| self.nodes.iter().position(|n| n.name == name))
-            .or_else(|| {
-                self.nodes
-                    .iter()
-                    .position(|n| !is_info_placeholder_node(&n.name))
-            })
+            .or_else(|| self.nodes.iter().position(|n| !n.is_info_placeholder()))
             .or_else(|| (!self.nodes.is_empty()).then_some(0))
     }
 
@@ -1091,14 +1090,14 @@ impl OrbsiApp {
             .collect();
         if self.sort_by_delay {
             order.sort_by_cached_key(|&i| {
-                let info = is_info_placeholder_node(&self.nodes[i].name);
+                let info = self.nodes[i].is_info_placeholder();
                 let pinned = !info && fav_set.contains(self.nodes[i].name.as_str());
                 let nd = self.node_delays.get(i).copied().unwrap_or_default();
                 (info, !pinned, nd.ms.is_none(), nd.err.is_some(), nd.ms)
             });
         } else if !fav_set.is_empty() {
             let (mut pinned, rest): (Vec<_>, Vec<_>) = order.into_iter().partition(|&i| {
-                !is_info_placeholder_node(&self.nodes[i].name)
+                !self.nodes[i].is_info_placeholder()
                     && fav_set.contains(self.nodes[i].name.as_str())
             });
             pinned.extend(rest);
@@ -1111,7 +1110,7 @@ impl OrbsiApp {
     pub(super) fn real_node_count(&self) -> usize {
         self.nodes
             .iter()
-            .filter(|n| !is_info_placeholder_node(&n.name))
+            .filter(|n| !n.is_info_placeholder())
             .count()
     }
 
@@ -1185,7 +1184,7 @@ impl OrbsiApp {
 
     pub(super) fn hot_reload_or_reconnect(
         &mut self,
-        close_host: Option<String>,
+        cleanup: ReloadCleanup,
         ok_banner: Option<String>,
         force_restart: bool,
     ) {
@@ -1226,7 +1225,7 @@ impl OrbsiApp {
         self.perform(
             async move {
                 engine
-                    .reload_session_config(operation, &raw, &settings, close_host.as_deref())
+                    .reload_session_config(operation, &raw, &settings, cleanup)
                     .await
             },
             move |result| Message::ConfigReloaded {
@@ -1294,11 +1293,7 @@ impl OrbsiApp {
         self.settings.ai_profile_id.as_ref()?;
         let sel = self.settings.ai_selected_node.as_deref();
         sel.and_then(|name| self.ai_nodes.iter().position(|n| n.name == name))
-            .or_else(|| {
-                self.ai_nodes
-                    .iter()
-                    .position(|n| !is_info_placeholder_node(&n.name))
-            })
+            .or_else(|| self.ai_nodes.iter().position(|n| !n.is_info_placeholder()))
             .or_else(|| (!self.ai_nodes.is_empty()).then_some(0))
     }
 
@@ -1812,7 +1807,12 @@ impl OrbsiApp {
                 self.set_ai_node_delay_by_name(&node_name, delay);
             }
             Message::PingSingleNode(node_name) => {
-                if !self.is_connected() || is_info_placeholder_node(&node_name) {
+                let is_info = self
+                    .nodes
+                    .iter()
+                    .find(|n| n.name == node_name)
+                    .is_some_and(NodeItem::is_info_placeholder);
+                if !self.is_connected() || is_info {
                     return;
                 }
                 let gen_id = self.connect_gen;
@@ -1844,7 +1844,7 @@ impl OrbsiApp {
                 let visible = self.visible_node_indices();
                 let pool: Vec<usize> = visible
                     .into_iter()
-                    .filter(|&i| !is_info_placeholder_node(&self.nodes[i].name))
+                    .filter(|&i| !self.nodes[i].is_info_placeholder())
                     .collect();
                 let best_known = pool
                     .iter()
@@ -1992,7 +1992,7 @@ impl OrbsiApp {
                         #[cfg(not(target_os = "android"))]
                         self.network.record(Event::Mode { mode });
                         self.save_settings_quiet();
-                        self.hot_reload_or_reconnect(None, None, false);
+                        self.hot_reload_or_reconnect(ReloadCleanup::Mode(mode), None, false);
                         return;
                     }
                     self.mode_request = Some(mode);
@@ -2040,7 +2040,7 @@ impl OrbsiApp {
                 let visible: Vec<usize> = self
                     .visible_node_indices()
                     .into_iter()
-                    .filter(|&i| !is_info_placeholder_node(&self.nodes[i].name))
+                    .filter(|&i| !self.nodes[i].is_info_placeholder())
                     .collect();
                 if visible.is_empty() {
                     return;
@@ -2090,7 +2090,7 @@ impl OrbsiApp {
                 let filtered: Vec<usize> = self
                     .visible_node_indices()
                     .into_iter()
-                    .filter(|&i| !is_info_placeholder_node(&self.nodes[i].name))
+                    .filter(|&i| !self.nodes[i].is_info_placeholder())
                     .collect();
                 let target_indices: Vec<usize> = if filtered.is_empty() {
                     (0..self.nodes.len()).collect()
@@ -2161,7 +2161,7 @@ impl OrbsiApp {
                         .nodes
                         .iter()
                         .enumerate()
-                        .filter(|(_, n)| !is_info_placeholder_node(&n.name))
+                        .filter(|(_, n)| !n.is_info_placeholder())
                         .filter_map(|(i, n)| {
                             self.node_delays
                                 .get(i)
@@ -2338,6 +2338,21 @@ impl OrbsiApp {
                 }
                 Err(e) => self.set_banner_err(e),
             },
+            Message::CloseAllDiagConnections => {
+                let engine = self.engine.clone();
+                self.perform(
+                    async move { engine.close_all_connections().await },
+                    Message::AllDiagConnectionsClosed,
+                );
+            }
+            Message::AllDiagConnectionsClosed(res) => match res {
+                Ok(()) => {
+                    self.diag_selected_id = None;
+                    self.set_banner_ok("已断开全部活动连接（TUN 未中断）");
+                    self.refresh_diagnostics();
+                }
+                Err(e) => self.set_banner_err(e),
+            },
             Message::CopyDiagHost(host) => {
                 drop(nsh_core::element::set_clipboard(host.clone()));
                 self.set_banner_ok(format!("已复制：{host}"));
@@ -2359,17 +2374,13 @@ impl OrbsiApp {
                             rule.value,
                             rule.action.label_zh()
                         );
-                        let close_host = matches!(
-                            rule.kind,
-                            UserRuleKind::DomainSuffix | UserRuleKind::Domain
-                        )
-                        .then(|| rule.value.clone());
+                        let cleanup = ReloadCleanup::UserRule(rule.clone());
                         self.settings.upsert_user_rule(rule);
                         self.save_settings_quiet();
                         self.diag_selected_id = None;
                         if self.is_connected() || self.is_connecting() {
                             self.set_banner_info("正在热应用自定义分流规则…");
-                            self.hot_reload_or_reconnect(close_host, Some(summary), false);
+                            self.hot_reload_or_reconnect(cleanup, Some(summary), false);
                         } else {
                             self.set_banner_ok(summary);
                         }
@@ -2380,14 +2391,10 @@ impl OrbsiApp {
             Message::RemoveUserRule(idx) => {
                 if let Some(removed) = self.settings.remove_user_rule(idx) {
                     self.save_settings_quiet();
-                    let close_host = matches!(
-                        removed.kind,
-                        UserRuleKind::DomainSuffix | UserRuleKind::Domain
-                    )
-                    .then_some(removed.value.clone());
                     let msg = format!("已移除自定义规则「{}」", removed.value);
+                    let cleanup = ReloadCleanup::UserRule(removed);
                     if self.is_connected() || self.is_connecting() {
-                        self.hot_reload_or_reconnect(close_host, Some(msg), false);
+                        self.hot_reload_or_reconnect(cleanup, Some(msg), false);
                     } else {
                         self.set_banner_ok(msg);
                     }
@@ -2431,7 +2438,11 @@ impl OrbsiApp {
             Message::ReloadGlobalRules => {
                 if self.is_connected() || self.is_connecting() {
                     self.set_banner_info("正在热重载全局分流规则…");
-                    self.hot_reload_or_reconnect(None, Some("已热重载全局分流规则".into()), false);
+                    self.hot_reload_or_reconnect(
+                        ReloadCleanup::Proxied,
+                        Some("已热重载全局分流规则".into()),
+                        false,
+                    );
                 } else {
                     self.set_banner_ok("全局分流规则将在下次连接时生效");
                 }
@@ -2449,7 +2460,7 @@ impl OrbsiApp {
                     "已关闭内置去广告规则"
                 };
                 if (self.is_connected() || self.is_connecting()) && self.settings.use_global_rules {
-                    self.hot_reload_or_reconnect(None, Some(msg.into()), false);
+                    self.hot_reload_or_reconnect(ReloadCleanup::None, Some(msg.into()), false);
                 } else {
                     self.set_banner_ok(msg);
                 }
@@ -2466,7 +2477,7 @@ impl OrbsiApp {
                     None => "已关闭本地混合代理端口（仅纯 TUN）".to_string(),
                 };
                 if self.is_connected() || self.is_connecting() {
-                    self.hot_reload_or_reconnect(None, Some(msg), false);
+                    self.hot_reload_or_reconnect(ReloadCleanup::None, Some(msg), false);
                 } else {
                     self.set_banner_ok(msg);
                 }
@@ -2482,7 +2493,7 @@ impl OrbsiApp {
                     } else {
                         "已限制本地代理仅本机访问"
                     };
-                    self.hot_reload_or_reconnect(None, Some(msg.into()), false);
+                    self.hot_reload_or_reconnect(ReloadCleanup::None, Some(msg.into()), false);
                 }
             }
             Message::CopyTerminalProxyCmd => {
@@ -2650,7 +2661,11 @@ impl OrbsiApp {
                             let msg = "已关闭独立 AI 专线，AI 流量将跟随日常主节点";
                             if self.is_connected() || self.is_connecting() {
                                 self.set_banner_info("正在热切换 AI 出口…");
-                                self.hot_reload_or_reconnect(None, Some(msg.into()), false);
+                                self.hot_reload_or_reconnect(
+                                    ReloadCleanup::AiOutlet,
+                                    Some(msg.into()),
+                                    false,
+                                );
                             } else {
                                 self.set_banner_ok(msg);
                             }
@@ -2692,7 +2707,7 @@ impl OrbsiApp {
                             if self.is_connected() || self.is_connecting() {
                                 self.set_banner_info(format!("正在热加载 AI 专线（{prof_name} · {node_name}）…"));
                                 self.hot_reload_or_reconnect(
-                                    None,
+                                    ReloadCleanup::AiOutlet,
                                     Some(format!("已启用 AI 专线：{prof_name} · {node_name}")),
                                     false,
                                 );
@@ -2705,11 +2720,11 @@ impl OrbsiApp {
                 }
             }
             Message::SelectAiNode(name) => {
-                if !self.ai_nodes.iter().any(|n| n.name == name) {
+                let Some(target) = self.ai_nodes.iter().find(|n| n.name == name) else {
                     return;
-                }
-                if is_info_placeholder_node(&name)
-                    && self.ai_nodes.iter().any(|n| !is_info_placeholder_node(&n.name))
+                };
+                if target.is_info_placeholder()
+                    && self.ai_nodes.iter().any(|n| !n.is_info_placeholder())
                 {
                     return;
                 }
@@ -3225,7 +3240,7 @@ impl OrbsiApp {
                             else if self.is_connected() || self.is_connecting() { self.start_disconnect(); }
                         }
                     } else if reload_for_ai_delete {
-                        self.hot_reload_or_reconnect(None, None, false);
+                        self.hot_reload_or_reconnect(ReloadCleanup::AiOutlet, None, false);
                     }
                 }
                 Err(e) => self.set_banner_err(e),
@@ -3241,7 +3256,7 @@ impl OrbsiApp {
                     } else {
                         "已热切换为订阅自带规则"
                     };
-                    self.hot_reload_or_reconnect(None, Some(msg.into()), false);
+                    self.hot_reload_or_reconnect(ReloadCleanup::Proxied, Some(msg.into()), false);
                 }
             }
             #[cfg(target_os = "android")]
@@ -3259,7 +3274,11 @@ impl OrbsiApp {
                     Ok(()) => {
                         if self.is_connected() || self.is_connecting() {
                             self.set_banner_info("正在热应用导入的分流规则…");
-                            self.hot_reload_or_reconnect(None, Some("已热应用分流规则".into()), false);
+                            self.hot_reload_or_reconnect(
+                                ReloadCleanup::Proxied,
+                                Some("已热应用分流规则".into()),
+                                false,
+                            );
                         } else {
                             self.set_banner_ok("已导入分流规则");
                         }
@@ -3283,7 +3302,11 @@ impl OrbsiApp {
                 Ok(()) => {
                     if (self.is_connected() || self.is_connecting()) && self.settings.use_global_rules {
                         self.set_banner_info("正在热恢复默认全局规则…");
-                        self.hot_reload_or_reconnect(None, Some("已恢复默认全局规则".into()), false);
+                        self.hot_reload_or_reconnect(
+                            ReloadCleanup::Proxied,
+                            Some("已恢复默认全局规则".into()),
+                            false,
+                        );
                     } else {
                         self.set_banner_ok("已恢复默认全局规则");
                     }
@@ -3299,7 +3322,7 @@ impl OrbsiApp {
                     } else {
                         "已热恢复默认 DNS 策略"
                     };
-                    self.hot_reload_or_reconnect(None, Some(msg.into()), false);
+                    self.hot_reload_or_reconnect(ReloadCleanup::None, Some(msg.into()), false);
                 }
             }
             Message::ToggleIpv6 => {
@@ -3308,7 +3331,7 @@ impl OrbsiApp {
                 if self.is_connected() || self.is_connecting() {
                     // macOS/Android change `tun.inet6-address`, which requires TUN recreate; Windows hot-reloads cleanly.
                     self.hot_reload_or_reconnect(
-                        None,
+                        ReloadCleanup::None,
                         Some(if self.settings.ipv6 { "已启用 IPv6" } else { "已关闭 IPv6" }.into()),
                         cfg!(any(target_os = "macos", target_os = "android")),
                     );
@@ -3868,11 +3891,11 @@ impl OrbsiApp {
         }
     }
     fn select_node_inner(&mut self, name: String, reveal_in_list: bool) {
-        if !self.nodes.iter().any(|n| n.name == name) {
+        let Some(target) = self.nodes.iter().find(|n| n.name == name) else {
             return;
-        }
-        if is_info_placeholder_node(&name)
-            && self.nodes.iter().any(|n| !is_info_placeholder_node(&n.name))
+        };
+        if target.is_info_placeholder()
+            && self.nodes.iter().any(|n| !n.is_info_placeholder())
         {
             return;
         }
@@ -4211,7 +4234,11 @@ impl OrbsiApp {
         self.banner_msg = None;
         if reload {
             self.set_banner_info("正在热切换订阅配置…");
-            self.hot_reload_or_reconnect(None, Some("已热切换订阅配置（未中断 TUN）".into()), false);
+            self.hot_reload_or_reconnect(
+                ReloadCleanup::PrimaryOutlet,
+                Some("已热切换订阅配置（未中断 TUN）".into()),
+                false,
+            );
         }
     }
 
@@ -4268,7 +4295,7 @@ impl OrbsiApp {
                         "正在热更新 AI 专线「{title}」（{count} 个节点）…"
                     ));
                     self.hot_reload_or_reconnect(
-                        None,
+                        ReloadCleanup::AiOutletIfChanged,
                         Some(format!("已热更新 AI 专线「{title}」（{count} 个节点）")),
                         false,
                     );
@@ -4290,7 +4317,11 @@ impl OrbsiApp {
         if reload {
             self.set_banner_info(format!("正在热重载「{title}」（{count} 个节点）…"));
             self.hot_reload_or_reconnect(
-                None,
+                if import.refresh {
+                    ReloadCleanup::PrimaryOutletIfChanged
+                } else {
+                    ReloadCleanup::PrimaryOutlet
+                },
                 Some(if import.unavailable > 0 {
                     format!("已载入 {count} 个节点，{} 个来源暂不可用", import.unavailable)
                 } else {
@@ -4316,7 +4347,7 @@ impl OrbsiApp {
             .nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| !is_info_placeholder_node(&n.name))
+            .filter(|(_, n)| !n.is_info_placeholder())
             .map(|(i, _)| self.node_delays.get(i).copied().unwrap_or_default())
             .collect();
         let total = real_delays.len();
@@ -4488,6 +4519,7 @@ mod batch_tests {
             region_code: reg.into(),
             delay_ms: None,
             delay_error: None,
+            is_info: false,
         };
         let nodes = vec![
             mk("剩余流量：120 GB", "GLOBAL"),
@@ -4690,6 +4722,7 @@ mod batch_tests {
             region_code: reg.into(),
             delay_ms: None,
             delay_error: None,
+            is_info: false,
         };
         app.set_nodes(Arc::new(vec![
             mk("HK-01", "HK"),
@@ -4726,6 +4759,7 @@ mod batch_tests {
             region_code: "US".into(),
             delay_ms: None,
             delay_error: None,
+            is_info: false,
         };
         app.set_nodes(Arc::new(vec![mk("US-A"), mk("US-B")]));
         app.set_ai_nodes(Arc::new(vec![mk("AI-1"), mk("AI-2")]));
@@ -4768,6 +4802,7 @@ mod batch_tests {
             region_code: reg.into(),
             delay_ms: None,
             delay_error: None,
+            is_info: false,
         };
         app.set_nodes(Arc::new(vec![
             mk("剩余流量：171 GB", "GLOBAL"),

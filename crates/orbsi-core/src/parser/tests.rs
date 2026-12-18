@@ -343,8 +343,10 @@ rules:
     assert!(is_info_placeholder_node("剩余流量：998.78 GB"));
     assert!(is_info_placeholder_node("套餐到期：2026-12-31"));
     assert!(is_info_placeholder_node("最新官网：example.com"));
+    assert!(is_info_placeholder_node("！！！强烈推荐使用官方 Ninja 客户端（除路由器与iOS）！！！"));
     assert!(!is_info_placeholder_node("香港 01"));
     assert!(!is_info_placeholder_node("US Traffic 01"));
+    assert!(!is_info_placeholder_node("HK 推荐使用"));
     // "998.78 GB" must NOT be misclassified as UK ("gb" = Great Britain)
     assert_eq!(infer_region_code("剩余流量：998.78 GB"), "GLOBAL");
     assert_eq!(infer_region_code("500 GB 专线"), "GLOBAL");
@@ -1409,5 +1411,73 @@ proxies:
     assert!(
         !corp_dns.contains(&"dhcp://system"),
         "override_dns (DoH) must not race plaintext dhcp://system: {corp_dns:?}"
+    );
+}
+
+#[test]
+fn dummy_endpoint_and_announcement_banners_are_skipped_as_info_placeholders() {
+    let sub = r#"
+proxies:
+  - { name: "！！！强烈推荐使用官方 Ninja 客户端（除路由器与iOS）！！！", type: ss, server: 8.8.8.8, port: 8, cipher: aes-128-gcm, password: x }
+  - { name: "Unusual Banner Copy", type: ss, server: 8.8.8.8, port: 8, cipher: aes-128-gcm, password: x }
+  - { name: "Zero Port Banner", type: trojan, server: notice.example.com, port: 0, password: x }
+  - { name: "CF Low Dummy Port", type: ss, server: 1.1.1.1, port: 8, cipher: aes-128-gcm, password: x }
+  - { name: "SG Cloudflare CDN", type: vmess, server: 1.1.1.1, port: 443, uuid: 11111111-1111-1111-1111-111111111111, alterId: 0, cipher: auto }
+  - { name: "Local Relay", type: socks5, server: 127.0.0.1, port: 1080 }
+  - { name: "TW Cafe Latte", type: ss, server: tw.example.com, port: 443, cipher: chacha20-ietf-poly1305, password: pw }
+proxy-groups:
+  - name: "CoffeeCloud"
+    type: select
+    proxies:
+      - "！！！强烈推荐使用官方 Ninja 客户端（除路由器与iOS）！！！"
+      - "Unusual Banner Copy"
+      - "Zero Port Banner"
+      - "CF Low Dummy Port"
+      - "SG Cloudflare CDN"
+      - "Local Relay"
+      - "TW Cafe Latte"
+rules:
+  - MATCH,CoffeeCloud
+"#;
+
+    // Fast path (`subscription_nodes`) and full path (`parse_subscription_content`) must agree.
+    for nodes in [subscription_nodes(sub).unwrap(), parse_subscription_content(sub).unwrap().nodes] {
+        assert_eq!(nodes.len(), 7);
+        assert!(nodes[0].is_info_placeholder(), "banner + 8.8.8.8:8 must be placeholder");
+        assert!(nodes[1].is_info_placeholder(), "8.8.8.8:8 dummy endpoint must be placeholder");
+        assert!(nodes[2].is_info_placeholder(), "port 0 must be placeholder");
+        assert!(nodes[3].is_info_placeholder(), "1.1.1.1:8 dummy port must be placeholder");
+        assert!(!nodes[4].is_info_placeholder(), "1.1.1.1:443 Cloudflare CDN node must remain real");
+        assert!(!nodes[5].is_info_placeholder(), "127.0.0.1:1080 local relay must remain real");
+        assert!(!nodes[6].is_info_placeholder(), "TW Cafe Latte must remain real");
+        assert_eq!(pick_default_node(&nodes).as_deref(), Some("SG Cloudflare CDN"));
+    }
+
+    // Even if a stale setting points at the 8.8.8.8:8 banner, runtime config promotes a real node first.
+    let built = build_runtime_config(
+        sub,
+        &RuntimeConfigOptions {
+            controller_addr: "127.0.0.1:0".into(),
+            controller_secret: "s".into(),
+            mode: ProxyMode::Rule,
+            override_dns: false,
+            ipv6: false,
+            tun_enable: true,
+            selected_node: Some("！！！强烈推荐使用官方 Ninja 客户端（除路由器与iOS）！！！".into()),
+            global_rules_yaml: None,
+            ai_outlet: None,
+        },
+    )
+    .unwrap();
+    let doc: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
+    let groups = doc["proxy-groups"].as_sequence().unwrap();
+    let coffee = groups
+        .iter()
+        .find(|g| g["name"].as_str() == Some("CoffeeCloud"))
+        .unwrap();
+    assert_eq!(
+        coffee["proxies"][0].as_str(),
+        Some("SG Cloudflare CDN"),
+        "CoffeeCloud must boot onto a real proxy node, never 8.8.8.8:8 banner"
     );
 }

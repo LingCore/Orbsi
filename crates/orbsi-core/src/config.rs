@@ -634,12 +634,20 @@ pub struct NodeItem {
     pub delay_ms: Option<u32>,
     #[serde(default)]
     pub delay_error: Option<DelayError>,
+    /// True when this entry is a subscription status/banner placeholder (detected from
+    /// announcement markers or a dummy non-proxy endpoint like `8.8.8.8:8`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_info: bool,
 }
 
 impl NodeItem {
     pub fn set_delay(&mut self, result: DelayResult) {
         self.delay_ms = result.ok();
         self.delay_error = result.err();
+    }
+
+    pub fn is_info_placeholder(&self) -> bool {
+        self.is_info || crate::parser::is_info_placeholder_node(&self.name)
     }
 }
 

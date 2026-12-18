@@ -3,7 +3,7 @@ use crate::mihomo::{
     ANDROID_STATE_CONNECTED, ANDROID_STATE_CONNECTING, ANDROID_STATE_DISCONNECTED,
     ANDROID_STATE_UNAVAILABLE, ProxyEngine,
 };
-use crate::parser::{is_info_placeholder_node, pick_default_node, subscription_nodes};
+use crate::parser::{pick_default_node, subscription_nodes};
 use jni::{
     JNIEnv, JavaVM,
     objects::{GlobalRef, JClass, JObject, JString, JValue},
@@ -331,7 +331,11 @@ fn load_ready_profile(paths: &AppPaths) -> Option<(AppSettings, String)> {
     let selected = settings
         .selected_node
         .clone()
-        .filter(|name| !is_info_placeholder_node(name) && nodes.iter().any(|n| n.name == *name))
+        .filter(|name| {
+            nodes
+                .iter()
+                .any(|n| n.name == *name && !n.is_info_placeholder())
+        })
         .or_else(|| pick_default_node(&nodes));
     settings.active_profile_id = Some(id);
     settings.selected_node = selected;

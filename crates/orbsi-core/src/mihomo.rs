@@ -1,8 +1,8 @@
 use futures_util::{stream, StreamExt};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,7 +16,7 @@ use tokio::task::AbortHandle;
 use crate::diagnostics::{Health, Snapshot, sample_log};
 use crate::config::{
     AppPaths, AppSettings, DEFAULT_SUBSCRIPTION_USER_AGENT, DelayError, DelayResult, NodeItem,
-    ProxyMode, SubscriptionInfo, normalize_user_agent,
+    ProxyMode, SubscriptionInfo, UserRule, UserRuleAction, UserRuleKind, normalize_user_agent,
 };
 use crate::core_binary::locate_and_verify_core;
 #[cfg(any(windows, target_os = "macos"))]
@@ -49,6 +49,37 @@ pub struct TrafficSample {
     pub down_bytes_per_sec: u64,
 }
 
+/// Declares which pre-existing connections should be retired when hot-reloading
+/// Mihomo via `PUT /configs?force=true`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ReloadCleanup {
+    /// Listener/port/DNS-only reload: leave active flows intact (still evicts any
+    /// zombie flow whose outbound group no longer exists in the newly loaded config).
+    #[default]
+    None,
+    /// Active main subscription switched: retire all non-DIRECT flows outside an
+    /// unchanged dedicated AI outlet.
+    PrimaryOutlet,
+    /// Active main subscription refreshed in place: retire daily flows only when the
+    /// primary group, active daily node, or its proxy definition actually changed.
+    PrimaryOutletIfChanged,
+    /// Dedicated AI outlet enabled, disabled, switched, or deleted: retire old AI
+    /// group flows AND (when enabling from shared daily mode) AI-routed flows riding
+    /// on the daily group, without interrupting daily browsing or DIRECT traffic.
+    AiOutlet,
+    /// Dedicated AI subscription refreshed in place: retire AI flows only when the
+    /// AI group, active AI node, or its proxy definition actually changed.
+    AiOutletIfChanged,
+    /// Routing policy changed (global rules toggled/reloaded/reset): retire all
+    /// proxied flows so updated rules apply immediately while keeping DIRECT safe.
+    Proxied,
+    /// Proxy mode switch applied via hot-reload (e.g. Global <-> Rule/Direct DNS alignment):
+    /// applies the same outlet cleanup semantics as `set_mode`.
+    Mode(ProxyMode),
+    /// Single custom rule added or removed (`Domain`, `DomainSuffix`, `ProcessName`, or `IpCidr`).
+    UserRule(UserRule),
+}
+
 #[derive(Debug, Clone)]
 pub struct ActiveSession {
     pub controller_addr: String,
@@ -56,6 +87,9 @@ pub struct ActiveSession {
     pub primary_group: String,
     pub ai_group: Option<String>,
     pub ai_node_map: HashMap<String, String>,
+    pub active_primary_node: Option<String>,
+    pub active_ai_node: Option<String>,
+    pub proxy_fingerprints: HashMap<String, String>,
     pub core_version: String,
     pub using_helper: bool,
     pub helper_port: Option<u16>,
@@ -116,6 +150,8 @@ struct MihomoConnMetadata {
     network: String,
     #[serde(default)]
     host: String,
+    #[serde(rename = "sniffHost", default)]
+    sniff_host: String,
     #[serde(rename = "destinationIP", default)]
     destination_ip: String,
     #[serde(rename = "destinationPort", default)]
@@ -683,12 +719,16 @@ impl ProxyEngine {
             return Err(format!("系统隧道未就绪。{}", format_mihomo_log_summary(&launch_log_path)));
         }
 
+        let effective_node = pick_effective_node(&built.nodes, settings.selected_node.as_deref());
         let session = ActiveSession {
             controller_addr: controller_addr.clone(),
             controller_secret: controller_secret.clone(),
             primary_group: built.primary_group.clone(),
             ai_group: built.ai_group.clone(),
             ai_node_map: built.ai_node_map.clone(),
+            active_primary_node: effective_node.clone(),
+            active_ai_node: built.ai_initial_node.clone(),
+            proxy_fingerprints: built.proxy_fingerprints.clone(),
             core_version,
             using_helper,
             helper_port,
@@ -737,13 +777,7 @@ impl ProxyEngine {
 
         // Align BOTH `primary_group` and built-in `GLOBAL` onto the active node WITHOUT killing
         // brand-new in-flight connections or cold `.mrs` rule-provider downloads.
-        let fallback_node = pick_default_node(&built.nodes);
-        let effective_node = settings
-            .selected_node
-            .as_deref()
-            .filter(|sel| built.nodes.iter().any(|n| n.name == *sel))
-            .or(fallback_node.as_deref());
-        if let Some(node) = effective_node {
+        if let Some(node) = effective_node.as_deref() {
             let _ = self.sync_initial_node(&session, node).await;
         }
         // Flush Windows resolver cache immediately after Wintun is UP so pre-TUN DNS entries don't linger
@@ -757,7 +791,7 @@ impl ProxyEngine {
         self.publish_android_state(
             ANDROID_STATE_CONNECTED,
             Some(session.core_version.clone()),
-            effective_node.map(str::to_string),
+            effective_node,
         );
         Ok(session)
     }
@@ -940,19 +974,24 @@ impl ProxyEngine {
     pub async fn reload_providers(
         &self, operation: u64, raw: &str, settings: &AppSettings,
     ) -> Result<(), String> {
-        self.reload_session_config(operation, raw, settings, None).await
+        self.reload_session_config(operation, raw, settings, ReloadCleanup::PrimaryOutletIfChanged)
+            .await
     }
 
     /// Zero-drop hot-reload (`PUT /configs?force=true`) for profile changes, rule edits,
     /// DNS/port toggles, AI profile changes, and Rule<->Global DNS alignment.
     /// Mihomo diffs `tunConf.Equal(LastTunConf)` and listener `RawAddress()`, keeping unchanged
     /// TUN descriptors and listeners intact while applying `mixed-port` and `allow-lan` updates.
+    ///
+    /// Snapshots stale connections BEFORE the reload (scoped by `cleanup` plus an automatic
+    /// zombie-group safety net for groups removed from the new config) and retires them with a
+    /// bounded await before returning so browsers and outlet probes never linger on old outlets.
     pub async fn reload_session_config(
         &self,
         operation: u64,
         raw: &str,
         settings: &AppSettings,
-        close_host: Option<&str>,
+        cleanup: ReloadCleanup,
     ) -> Result<(), String> {
         let _guard = self.lifecycle.lock().await;
         let mut session = self.active_session().await.ok_or("连接已结束")?;
@@ -981,11 +1020,57 @@ impl ProxyEngine {
         if !session.home_dir.as_os_str().is_empty() {
             built.prepare_home(&session.home_dir)?;
         }
-        let prior_host = if let Some(host) = close_host {
-            connection_snapshot(&self.http, &session, Cleanup::Host(host)).await
-        } else {
-            Vec::new()
+        let effective_node = pick_effective_node(&built.nodes, settings.selected_node.as_deref());
+        let primary_unchanged = session.primary_group == built.primary_group
+            && session.active_primary_node == effective_node
+            && effective_node.as_deref().is_some_and(|node| {
+                session.proxy_fingerprints.contains_key(node)
+                    && session.proxy_fingerprints.get(node) == built.proxy_fingerprints.get(node)
+            });
+        let ai_unchanged = session.ai_group.is_some()
+            && session.ai_group == built.ai_group
+            && session.active_ai_node == built.ai_initial_node
+            && built.ai_initial_node.as_deref().is_some_and(|node| {
+                session.proxy_fingerprints.contains_key(node)
+                    && session.proxy_fingerprints.get(node) == built.proxy_fingerprints.get(node)
+            });
+        let plan_mode = match &cleanup {
+            ReloadCleanup::None => ReloadPlanMode::None,
+            ReloadCleanup::PrimaryOutlet => ReloadPlanMode::PrimaryOutlet,
+            ReloadCleanup::PrimaryOutletIfChanged => {
+                if primary_unchanged {
+                    ReloadPlanMode::None
+                } else {
+                    ReloadPlanMode::PrimaryOutlet
+                }
+            }
+            ReloadCleanup::AiOutlet => ReloadPlanMode::AiOutlet {
+                enabling_from_shared: session.ai_group.is_none() && built.ai_group.is_some(),
+            },
+            ReloadCleanup::AiOutletIfChanged => {
+                if ai_unchanged {
+                    ReloadPlanMode::None
+                } else {
+                    ReloadPlanMode::AiOutlet {
+                        enabling_from_shared: session.ai_group.is_none()
+                            && built.ai_group.is_some(),
+                    }
+                }
+            }
+            ReloadCleanup::Proxied => ReloadPlanMode::Proxied,
+            ReloadCleanup::Mode(mode) => ReloadPlanMode::Mode(*mode),
+            ReloadCleanup::UserRule(rule) => ReloadPlanMode::UserRule(rule),
         };
+        let plan = ReloadCleanupPlan {
+            mode: plan_mode,
+            valid_groups: &built.proxy_group_names,
+            preserve_ai_group: ai_unchanged
+                .then_some(session.ai_group.as_deref())
+                .flatten(),
+            ai_domains: &built.ai_domains,
+            user_rules: &settings.user_rules,
+        };
+        let prior = connection_snapshot(&self.http, &session, Cleanup::Reload(plan)).await;
         let url = format!("http://{}/configs?force=true", session.controller_addr);
         if !self.operation_is_current(operation) {
             return Err("连接已更换".into());
@@ -1008,13 +1093,10 @@ impl ProxyEngine {
         session.primary_group = built.primary_group;
         session.ai_group = built.ai_group;
         session.ai_node_map = built.ai_node_map;
-        let fallback_node = pick_default_node(&built.nodes);
-        let effective_node = settings
-            .selected_node
-            .as_deref()
-            .filter(|sel| built.nodes.iter().any(|n| n.name == *sel))
-            .or(fallback_node.as_deref());
-        if let Some(node) = effective_node {
+        session.active_primary_node = effective_node.clone();
+        session.active_ai_node = built.ai_initial_node.clone();
+        session.proxy_fingerprints = built.proxy_fingerprints;
+        if let Some(node) = effective_node.as_deref() {
             self.sync_initial_node(&session, node).await?;
         }
         if let Some(ai_node) = built.ai_initial_node.as_deref() {
@@ -1024,24 +1106,51 @@ impl ProxyEngine {
             active.primary_group = session.primary_group.clone();
             active.ai_group = session.ai_group.clone();
             active.ai_node_map = session.ai_node_map.clone();
+            active.active_primary_node = session.active_primary_node.clone();
+            active.active_ai_node = session.active_ai_node.clone();
+            active.proxy_fingerprints = session.proxy_fingerprints.clone();
         }
         #[cfg(target_os = "android")]
         self.publish_android_state(
             ANDROID_STATE_CONNECTED,
             Some(session.core_version.clone()),
-            effective_node.map(str::to_string),
+            effective_node,
         );
         let _ = self.flush_core_dns(&session).await;
         flush_windows_dns_cache();
-        if !prior_host.is_empty() {
-            let http = self.http.clone();
-            let addr = session.controller_addr.clone();
-            let secret = session.controller_secret.clone();
-            tokio::spawn(async move {
-                close_connections(&http, &addr, &secret, prior_host).await;
-            });
+        if !prior.is_empty() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1200),
+                close_connections(
+                    &self.http,
+                    &session.controller_addr,
+                    &session.controller_secret,
+                    prior,
+                ),
+            )
+            .await;
         }
         Ok(())
+    }
+
+    /// Closes ALL active connections via `DELETE /connections` without tearing down TUN.
+    pub async fn close_all_connections(&self) -> Result<(), String> {
+        let sess = self.active_session().await.ok_or("当前未连接")?;
+        let url = format!("http://{}/connections", sess.controller_addr);
+        let resp = self
+            .http
+            .delete(&url)
+            .bearer_auth(&sess.controller_secret)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .map_err(|e| format!("断开全部连接失败: {e}"))?;
+        if resp.status().is_success() {
+            let _ = self.flush_core_dns(&sess).await;
+            Ok(())
+        } else {
+            Err(format!("内核拒绝断开全部连接 (HTTP {})", resp.status()))
+        }
     }
 
     /// Closes a single active connection by ID via `DELETE /connections/{id}`.
@@ -1186,10 +1295,16 @@ impl ProxyEngine {
         }
         flush_windows_dns_cache();
         if !prior.is_empty() {
-            let http = self.http.clone();
-            tokio::spawn(async move {
-                close_connections(&http, &sess.controller_addr, &sess.controller_secret, prior).await;
-            });
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1200),
+                close_connections(
+                    &self.http,
+                    &sess.controller_addr,
+                    &sess.controller_secret,
+                    prior,
+                ),
+            )
+            .await;
         }
         Ok(())
     }
@@ -1295,10 +1410,22 @@ impl ProxyEngine {
                 return Err("切换 AI 节点失败，已恢复原 AI 节点".into());
             }
         }
-        let http = self.http.clone();
-        tokio::spawn(async move {
-            close_connections(&http, &sess.controller_addr, &sess.controller_secret, prior).await;
-        });
+        if let Some(active) = self.inner.lock().await.session.as_mut() {
+            active.active_ai_node = Some(runtime_next.to_string());
+        }
+        if !prior.is_empty() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1200),
+                close_connections(
+                    &self.http,
+                    &sess.controller_addr,
+                    &sess.controller_secret,
+                    prior,
+                ),
+            )
+            .await;
+        }
+        let _ = self.flush_core_dns(&sess).await;
         Ok(())
     }
 
@@ -1340,18 +1467,32 @@ impl ProxyEngine {
             }
             return Err("全局节点切换失败，已恢复原节点".into());
         }
+        if let Some(active) = self.inner.lock().await.session.as_mut() {
+            active.active_primary_node = Some(node_name.to_string());
+        }
         #[cfg(target_os = "android")]
         self.publish_android_state(
             ANDROID_STATE_CONNECTED,
             Some(sess.core_version.clone()),
             Some(node_name.to_string()),
         );
+        if !prior.is_empty() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1200),
+                close_connections(
+                    &self.http,
+                    &sess.controller_addr,
+                    &sess.controller_secret,
+                    prior,
+                ),
+            )
+            .await;
+        }
+        let _ = self.flush_core_dns(&sess).await;
         let http = self.http.clone();
         tokio::spawn(async move {
-            let addr = &sess.controller_addr;
-            let secret = &sess.controller_secret;
-            close_connections(&http, addr, secret, prior).await;
-            refresh_empty_rule_providers(&http, addr, secret).await;
+            refresh_empty_rule_providers(&http, &sess.controller_addr, &sess.controller_secret)
+                .await;
         });
         Ok(())
     }
@@ -2117,7 +2258,7 @@ fn parse_connection_traces(mut items: Vec<MihomoConnItem>, limit: usize) -> Vec<
         .into_iter()
         .take(cap)
         .map(|item| {
-            let host = item.metadata.host.trim();
+            let host = conn_effective_host(&item.metadata);
             let ip = item.metadata.destination_ip.trim();
             let port = item.metadata.destination_port.trim();
             let base = if !host.is_empty() {
@@ -2395,11 +2536,49 @@ fn format_diagnostic_summary_inner(
     lines.join("\n")
 }
 
+enum ReloadPlanMode<'a> {
+    None,
+    PrimaryOutlet,
+    AiOutlet { enabling_from_shared: bool },
+    Proxied,
+    Mode(ProxyMode),
+    UserRule(&'a UserRule),
+}
+
+struct ReloadCleanupPlan<'a> {
+    mode: ReloadPlanMode<'a>,
+    valid_groups: &'a HashSet<String>,
+    preserve_ai_group: Option<&'a str>,
+    ai_domains: &'a [String],
+    user_rules: &'a [UserRule],
+}
+
 enum Cleanup<'a> {
     Proxied,
     Selector { node: &'a str, groups: &'a [&'a str] },
     Mode(ProxyMode),
-    Host(&'a str),
+    Reload(ReloadCleanupPlan<'a>),
+}
+
+fn pick_effective_node(nodes: &[NodeItem], selected: Option<&str>) -> Option<String> {
+    let has_real = nodes.iter().any(|n| !n.is_info_placeholder());
+    selected
+        .filter(|sel| {
+            nodes
+                .iter()
+                .any(|n| n.name == *sel && (!has_real || !n.is_info_placeholder()))
+        })
+        .map(str::to_string)
+        .or_else(|| pick_default_node(nodes))
+}
+
+fn conn_effective_host(meta: &MihomoConnMetadata) -> &str {
+    let host = meta.host.trim();
+    if !host.is_empty() {
+        host
+    } else {
+        meta.sniff_host.trim()
+    }
 }
 
 fn host_matches_domain_or_suffix(conn_host: &str, rule_host: &str) -> bool {
@@ -2409,6 +2588,140 @@ fn host_matches_domain_or_suffix(conn_host: &str, rule_host: &str) -> bool {
         return false;
     }
     ch == rh || ch.ends_with(&format!(".{rh}"))
+}
+
+fn mihomo_domain_entry_matches(conn_host: &str, entry: &str) -> bool {
+    let trimmed = entry.trim();
+    if let Some(suffix) = trimmed.strip_prefix("+.").or_else(|| trimmed.strip_prefix('.')) {
+        host_matches_domain_or_suffix(conn_host, suffix)
+    } else {
+        let ch = conn_host.trim().trim_end_matches('.');
+        let eh = trimmed.trim_end_matches('.');
+        !ch.is_empty() && !eh.is_empty() && ch.eq_ignore_ascii_case(eh)
+    }
+}
+
+fn ip_in_cidr(ip: IpAddr, cidr: &str) -> bool {
+    let trimmed = cidr.trim();
+    let (addr_str, prefix_opt) = match trimmed.split_once('/') {
+        Some((a, p)) => (a.trim(), Some(p.trim())),
+        None => (trimmed, None),
+    };
+    let Ok(net) = addr_str.parse::<IpAddr>() else {
+        return false;
+    };
+    match (ip, net) {
+        (IpAddr::V4(ip4), IpAddr::V4(net4)) => {
+            let prefix: u32 = match prefix_opt {
+                Some(p) => match p.parse::<u32>() {
+                    Ok(v) if v <= 32 => v,
+                    _ => return false,
+                },
+                None => 32,
+            };
+            let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+            (u32::from(ip4) & mask) == (u32::from(net4) & mask)
+        }
+        (IpAddr::V6(ip6), IpAddr::V6(net6)) => {
+            let prefix: u32 = match prefix_opt {
+                Some(p) => match p.parse::<u32>() {
+                    Ok(v) if v <= 128 => v,
+                    _ => return false,
+                },
+                None => 128,
+            };
+            let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
+            (u128::from(ip6) & mask) == (u128::from(net6) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn connection_matches_user_rule(conn: &MihomoConnItem, rule: &UserRule) -> bool {
+    let host = conn_effective_host(&conn.metadata);
+    match rule.kind {
+        UserRuleKind::DomainSuffix => {
+            host_matches_domain_or_suffix(host, &rule.value)
+                || conn.metadata.destination_ip.eq_ignore_ascii_case(&rule.value)
+        }
+        UserRuleKind::Domain => {
+            let ch = host.trim_end_matches('.');
+            let rh = rule.value.trim().trim_end_matches('.');
+            !ch.is_empty() && !rh.is_empty() && ch.eq_ignore_ascii_case(rh)
+        }
+        UserRuleKind::ProcessName => {
+            let label = clean_process_label(&conn.metadata.process, &conn.metadata.process_path);
+            let target = rule.value.trim();
+            if label.is_empty() || target.is_empty() {
+                false
+            } else if cfg!(windows) {
+                label.eq_ignore_ascii_case(target)
+            } else {
+                label == target
+            }
+        }
+        UserRuleKind::IpCidr => {
+            conn.metadata
+                .destination_ip
+                .trim()
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip_in_cidr(ip, &rule.value))
+        }
+    }
+}
+
+fn is_builtin_ai_process(proc_name: &str) -> bool {
+    matches!(
+        proc_name.trim(),
+        "ChatGPT"
+            | "ChatGPT Helper"
+            | "ChatGPT.exe"
+            | "codex"
+            | "codex.exe"
+            | "Claude"
+            | "Claude Helper"
+            | "Claude.exe"
+            | "claude"
+            | "claude.exe"
+    )
+}
+
+fn is_ai_routed_connection(
+    conn: &MihomoConnItem,
+    ai_domains: &[String],
+    user_rules: &[UserRule],
+) -> bool {
+    let payload = conn.rule_payload.trim();
+    if payload.eq_ignore_ascii_case("openai")
+        || payload.eq_ignore_ascii_case("anthropic")
+        || payload.to_ascii_lowercase().starts_with("orbsi_ai_")
+        || payload.to_ascii_lowercase().contains("webpubsub.azure.com")
+    {
+        return true;
+    }
+    let proc_label = clean_process_label(&conn.metadata.process, &conn.metadata.process_path);
+    if is_builtin_ai_process(&proc_label) {
+        return true;
+    }
+    let host = conn_effective_host(&conn.metadata);
+    if !host.is_empty()
+        && ai_domains
+            .iter()
+            .any(|entry| mihomo_domain_entry_matches(host, entry))
+    {
+        return true;
+    }
+    user_rules
+        .iter()
+        .filter(|r| r.action == UserRuleAction::Ai)
+        .any(|r| connection_matches_user_rule(conn, r))
+}
+
+fn is_builtin_outlet(outlet: &str) -> bool {
+    outlet.eq_ignore_ascii_case("DIRECT")
+        || outlet.eq_ignore_ascii_case("REJECT")
+        || outlet.eq_ignore_ascii_case("REJECT-DROP")
+        || outlet.eq_ignore_ascii_case("GLOBAL")
 }
 
 fn clean_process_label(process: &str, process_path: &str) -> String {
@@ -2475,29 +2788,73 @@ async fn fetch_cf_trace(client: &reqwest::Client, url: &str) -> Result<OutletTra
 
 fn stale_ids(conns: Vec<MihomoConnItem>, sess: &ActiveSession, scope: Cleanup<'_>) -> Vec<String> {
     conns.into_iter().filter_map(|conn| {
-        let chain = conn.chains?;
+        let chain = conn.chains.as_deref()?;
         let outlet = chain.last()?.as_str();
         let direct = chain.iter().any(|n| n.eq_ignore_ascii_case("DIRECT"));
         // Browsers may pool connections to the verification origin across
         // tabs. Retire these only when changing their outlet, never all of a
         // CDN or an unrelated transfer. The TUN cannot identify a parent tab.
-        let verification = || conn.metadata.host.trim_end_matches('.')
+        let verification = || conn_effective_host(&conn.metadata)
+            .trim_end_matches('.')
             .eq_ignore_ascii_case(crate::global_rules::CHALLENGE_HOST);
-        let close = match scope {
+        let close = match &scope {
             Cleanup::Proxied | Cleanup::Mode(ProxyMode::Direct) => !direct,
             // Two selectors can share a node. Require both the old node and
             // the affected selector, including when nested in a custom group.
             Cleanup::Selector { node, groups } => {
-                !direct && chain.iter().any(|n| n == node)
+                !direct
+                    && chain.iter().any(|n| n == node)
                     && chain.iter().any(|n| groups.contains(&n.as_str()))
             }
             Cleanup::Mode(ProxyMode::Global) => verification()
                 && (outlet == "DIRECT" || sess.ai_group.as_deref() == Some(outlet)),
             Cleanup::Mode(ProxyMode::Rule) => verification()
                 && (outlet == "DIRECT" || (sess.ai_group.is_some() && outlet == "GLOBAL")),
-            Cleanup::Host(target_host) => {
-                host_matches_domain_or_suffix(&conn.metadata.host, target_host)
-                    || conn.metadata.destination_ip.eq_ignore_ascii_case(target_host)
+            Cleanup::Reload(plan) => {
+                let zombie_group = !direct
+                    && !is_builtin_outlet(outlet)
+                    && !plan.valid_groups.contains(outlet);
+                if zombie_group {
+                    true
+                } else {
+                    match plan.mode {
+                        ReloadPlanMode::None => false,
+                        ReloadPlanMode::PrimaryOutlet => {
+                            let on_preserved_ai = plan
+                                .preserve_ai_group
+                                .is_some_and(|ai| chain.iter().any(|n| n == ai));
+                            !direct && !on_preserved_ai
+                        }
+                        ReloadPlanMode::AiOutlet {
+                            enabling_from_shared,
+                        } => {
+                            let on_old_ai = sess
+                                .ai_group
+                                .as_deref()
+                                .is_some_and(|ai| chain.iter().any(|n| n == ai));
+                            on_old_ai
+                                || (enabling_from_shared
+                                    && !direct
+                                    && is_ai_routed_connection(
+                                        &conn,
+                                        plan.ai_domains,
+                                        plan.user_rules,
+                                    ))
+                        }
+                        ReloadPlanMode::Proxied => !direct,
+                        ReloadPlanMode::Mode(ProxyMode::Direct) => !direct,
+                        ReloadPlanMode::Mode(ProxyMode::Global) => {
+                            verification()
+                                && (outlet == "DIRECT" || sess.ai_group.as_deref() == Some(outlet))
+                        }
+                        ReloadPlanMode::Mode(ProxyMode::Rule) => {
+                            verification()
+                                && (outlet == "DIRECT"
+                                    || (sess.ai_group.is_some() && outlet == "GLOBAL"))
+                        }
+                        ReloadPlanMode::UserRule(rule) => connection_matches_user_rule(&conn, rule),
+                    }
+                }
             }
         };
         (close && !conn.id.is_empty()).then_some(conn.id)
@@ -3092,6 +3449,8 @@ mod tests {
             controller_addr: listener.local_addr().unwrap().to_string(),
             controller_secret: "test".into(), primary_group: "PROXY".into(),
             ai_group: None, ai_node_map: HashMap::new(),
+            active_primary_node: None, active_ai_node: None,
+            proxy_fingerprints: HashMap::new(),
             core_version: "test".into(), using_helper: false, helper_port: None,
             home_dir: dir.path().to_path_buf(),
             config_path: dir.path().join("config.yaml"),
@@ -3157,6 +3516,7 @@ mod tests {
             let req = answer(&listener, 204, "").await;
             assert!(req.starts_with("PUT /proxies/Orbsi-AI "));
             assert!(req.ends_with(r#"{"name":"Shared [AI]"}"#));
+            assert!(answer(&listener, 204, "").await.starts_with("POST /cache/dns/flush "));
         };
         let (_, res) = tokio::join!(mock, engine.select_ai_node(0, "Claude US", "Shared"));
         res.unwrap();
@@ -3182,6 +3542,7 @@ mod tests {
             assert!(answer(&listener, 200, connections).await.starts_with("GET /connections "));
             assert!(answer(&listener, 204, "").await.starts_with("PUT /proxies/Orbsi-AI-2 "));
             assert!(answer(&listener, 204, "").await.starts_with("DELETE /connections/ai "));
+            assert!(answer(&listener, 204, "").await.starts_with("POST /cache/dns/flush "));
         };
         let (_, result) = tokio::join!(mock, engine.select_ai_node(0, "shared", "next"));
         result.unwrap();
@@ -3192,6 +3553,7 @@ mod tests {
             assert!(answer(&listener, 204, "").await.starts_with("PUT /proxies/GLOBAL "));
             assert!(answer(&listener, 204, "").await.starts_with("DELETE /connections/daily "));
             assert!(answer(&listener, 204, "").await.starts_with("DELETE /connections/global "));
+            assert!(answer(&listener, 204, "").await.starts_with("POST /cache/dns/flush "));
             assert!(answer(&listener, 200, "{}").await.starts_with("GET /providers/rules "));
         };
         let (_, result) = tokio::join!(mock, engine.select_node(0, "shared", "next"));
@@ -3213,7 +3575,7 @@ mod tests {
                 let probe = async {
                     if !batch { return engine.test_single_node_delay(0, "a").await; }
                     let node = NodeItem { name: "a".into(), protocol: "test".into(), region_code: "QA".into(),
-                        delay_ms: None, delay_error: None };
+                        delay_ms: None, delay_error: None, is_info: false };
                     let mut events = Vec::new();
                     engine.measure_delays_against(&session.controller_addr, "test", &[node], 0, |chunk| events.extend(chunk)).await;
                     assert_eq!(events.len(), 1);
@@ -3258,7 +3620,7 @@ mod tests {
         let (engine, _dir, listener) = mock_engine().await;
         let sess = engine.active_session().await.unwrap();
         let nodes = vec![NodeItem { name: "test".into(), protocol: "test".into(),
-            region_code: "QA".into(), delay_ms: None, delay_error: None }; MAX_DELAY_PROBES + 3];
+            region_code: "QA".into(), delay_ms: None, delay_error: None, is_info: false }; MAX_DELAY_PROBES + 3];
         let mock = async {
             for _ in 0..MAX_DELAY_PROBES {
                 assert!(answer(&listener, 504, "{}").await.contains(PRIMARY_TARGET));
@@ -3303,7 +3665,7 @@ mod tests {
         let before = metrics.num_alive_tasks();
         let nodes: Vec<_> = (0..N).map(|i| NodeItem {
             name: format!("n{i}"), protocol: "test".into(), region_code: "QA".into(),
-            delay_ms: None, delay_error: None,
+            delay_ms: None, delay_error: None, is_info: false,
         }).collect();
         let run = tokio::spawn(async move {
             let mut out = Vec::new();
@@ -3370,6 +3732,9 @@ mod tests {
             primary_group: "test".into(),
             ai_group: None,
             ai_node_map: HashMap::new(),
+            active_primary_node: None,
+            active_ai_node: None,
+            proxy_fingerprints: HashMap::new(),
             core_version: "test".into(),
             using_helper: false,
             helper_port: None,
@@ -3502,6 +3867,7 @@ mod tests {
             region_code: "HK".into(),
             delay_ms: Some(128),
             delay_error: None,
+            is_info: false,
         };
         let report = format_diagnostic_summary_inner(
             &settings,
@@ -3600,5 +3966,287 @@ mod tests {
         let trace = parse_single_log_routing_line(direct_line, 0).unwrap();
         assert_eq!(trace.rule, "DIRECT");
         assert!(trace.is_direct);
+    }
+
+    #[tokio::test]
+    async fn reload_cleanup_evicts_zombie_groups_and_preserves_unchanged_ai_and_direct() {
+        let (engine, _dir, _listener) = mock_engine().await;
+        let mut sess = engine.active_session().await.unwrap();
+        sess.primary_group = "PROXY".into();
+        sess.ai_group = Some("Orbsi-AI".into());
+
+        let mk = |id: &str, host: &str, chains: &[&str], payload: &str| MihomoConnItem {
+            id: id.into(),
+            chains: Some(chains.iter().map(|s| s.to_string()).collect()),
+            metadata: MihomoConnMetadata { host: host.into(), ..Default::default() },
+            rule: "RuleSet".into(),
+            rule_payload: payload.into(),
+            ..Default::default()
+        };
+        let list = || vec![
+            mk("pin-old", "www.pinterest.com", &["DMIT-US", "PROXY"], "gfw"),
+            mk("ai-stay", "api.anthropic.com", &["AI2T", "Orbsi-AI"], "orbsi_ai_domains"),
+            mk("direct-stay", "wetype.weixin.qq.com", &["DIRECT"], "cn_domain"),
+            mk("global-old", "example.org", &["DMIT-US", "GLOBAL"], ""),
+        ];
+
+        // Switching main subscription PROXY -> CoffeeCloud while Orbsi-AI is unchanged
+        let valid: HashSet<String> = ["CoffeeCloud", "Orbsi-AI", "GLOBAL"]
+            .into_iter().map(String::from).collect();
+        let plan = ReloadCleanupPlan {
+            mode: ReloadPlanMode::PrimaryOutlet,
+            valid_groups: &valid,
+            preserve_ai_group: Some("Orbsi-AI"),
+            ai_domains: &[],
+            user_rules: &[],
+        };
+        assert_eq!(stale_ids(list(), &sess, Cleanup::Reload(plan)), vec!["pin-old", "global-old"]);
+
+        // Zombie-group safety net: even ReloadPlanMode::None evicts vanished group "PROXY"
+        let none_plan = ReloadCleanupPlan {
+            mode: ReloadPlanMode::None,
+            valid_groups: &valid,
+            preserve_ai_group: Some("Orbsi-AI"),
+            ai_domains: &[],
+            user_rules: &[],
+        };
+        assert_eq!(stale_ids(list(), &sess, Cleanup::Reload(none_plan)), vec!["pin-old"]);
+    }
+
+    #[tokio::test]
+    async fn reload_cleanup_enabling_ai_outlet_retires_only_ai_flows_on_daily_group() {
+        let (engine, _dir, _listener) = mock_engine().await;
+        let mut sess = engine.active_session().await.unwrap();
+        sess.primary_group = "CoffeeCloud".into();
+        sess.ai_group = None;
+
+        let valid: HashSet<String> = ["CoffeeCloud", "Orbsi-AI", "GLOBAL"]
+            .into_iter().map(String::from).collect();
+        let ai_domains = vec!["+.claude.ai".into(), "challenges.cloudflare.com".into()];
+        let user_rules = vec![
+            UserRule::new(UserRuleKind::DomainSuffix, "my-llm.example", UserRuleAction::Ai).unwrap(),
+        ];
+
+        let conns = vec![
+            MihomoConnItem {
+                id: "chatgpt".into(),
+                chains: Some(vec!["TW".into(), "CoffeeCloud".into()]),
+                metadata: MihomoConnMetadata { host: "chatgpt.com".into(), ..Default::default() },
+                rule: "RuleSet".into(),
+                rule_payload: "orbsi_ai_domains".into(),
+                ..Default::default()
+            },
+            MihomoConnItem {
+                id: "claude-sniff".into(),
+                chains: Some(vec!["TW".into(), "CoffeeCloud".into()]),
+                metadata: MihomoConnMetadata { sniff_host: "api.claude.ai".into(), ..Default::default() },
+                rule: "RuleSet".into(),
+                rule_payload: "gfw".into(),
+                ..Default::default()
+            },
+            MihomoConnItem {
+                id: "claude-proc".into(),
+                chains: Some(vec!["TW".into(), "CoffeeCloud".into()]),
+                metadata: MihomoConnMetadata {
+                    host: "cdn.example".into(),
+                    process_path: "/Applications/Claude.app/Contents/MacOS/Claude".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            MihomoConnItem {
+                id: "custom-ai".into(),
+                chains: Some(vec!["TW".into(), "CoffeeCloud".into()]),
+                metadata: MihomoConnMetadata { host: "api.my-llm.example".into(), ..Default::default() },
+                ..Default::default()
+            },
+            MihomoConnItem {
+                id: "pinterest-keep".into(),
+                chains: Some(vec!["TW".into(), "CoffeeCloud".into()]),
+                metadata: MihomoConnMetadata { host: "www.pinterest.com".into(), ..Default::default() },
+                rule: "RuleSet".into(),
+                rule_payload: "gfw".into(),
+                ..Default::default()
+            },
+            MihomoConnItem {
+                id: "direct-keep".into(),
+                chains: Some(vec!["DIRECT".into()]),
+                metadata: MihomoConnMetadata { host: "chatgpt.com".into(), ..Default::default() },
+                ..Default::default()
+            },
+        ];
+
+        let plan = ReloadCleanupPlan {
+            mode: ReloadPlanMode::AiOutlet { enabling_from_shared: true },
+            valid_groups: &valid,
+            preserve_ai_group: None,
+            ai_domains: &ai_domains,
+            user_rules: &user_rules,
+        };
+        assert_eq!(
+            stale_ids(conns, &sess, Cleanup::Reload(plan)),
+            vec!["chatgpt", "claude-sniff", "claude-proc", "custom-ai"]
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_cleanup_user_rule_matches_all_four_kinds_and_sniff_host() {
+        let (engine, _dir, _listener) = mock_engine().await;
+        let sess = engine.active_session().await.unwrap();
+        let valid: HashSet<String> = ["PROXY", "GLOBAL"].into_iter().map(String::from).collect();
+
+        let conns = || vec![
+            MihomoConnItem {
+                id: "sniff-pin".into(),
+                chains: Some(vec!["TW".into(), "PROXY".into()]),
+                metadata: MihomoConnMetadata {
+                    sniff_host: "i.pinimg.com".into(),
+                    destination_ip: "151.101.128.84".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            MihomoConnItem {
+                id: "exact-pin".into(),
+                chains: Some(vec!["TW".into(), "PROXY".into()]),
+                metadata: MihomoConnMetadata {
+                    host: "pinimg.com".into(),
+                    destination_ip: "10.20.30.40".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            MihomoConnItem {
+                id: "wechat-proc".into(),
+                chains: Some(vec!["DIRECT".into()]),
+                metadata: MihomoConnMetadata {
+                    host: "weixin.qq.com".into(),
+                    process_path: "/Applications/WeChat.app/Contents/MacOS/WeChat".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            MihomoConnItem {
+                id: "v6-conn".into(),
+                chains: Some(vec!["TW".into(), "PROXY".into()]),
+                metadata: MihomoConnMetadata {
+                    destination_ip: "2607:6bc0:0:1::42".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+
+        let run = |rule: &UserRule| {
+            let plan = ReloadCleanupPlan {
+                mode: ReloadPlanMode::UserRule(rule),
+                valid_groups: &valid,
+                preserve_ai_group: None,
+                ai_domains: &[],
+                user_rules: &[],
+            };
+            stale_ids(conns(), &sess, Cleanup::Reload(plan))
+        };
+
+        let suffix = UserRule::new(UserRuleKind::DomainSuffix, "pinimg.com", UserRuleAction::Direct).unwrap();
+        assert_eq!(run(&suffix), vec!["sniff-pin", "exact-pin"]);
+
+        let exact = UserRule::new(UserRuleKind::Domain, "pinimg.com", UserRuleAction::Direct).unwrap();
+        assert_eq!(run(&exact), vec!["exact-pin"]);
+
+        let proc_rule = UserRule::new(UserRuleKind::ProcessName, "WeChat", UserRuleAction::Direct).unwrap();
+        assert_eq!(run(&proc_rule), vec!["wechat-proc"]);
+
+        let cidr4 = UserRule::new(UserRuleKind::IpCidr, "10.0.0.0/8", UserRuleAction::Direct).unwrap();
+        assert_eq!(run(&cidr4), vec!["exact-pin"]);
+
+        let cidr6 = UserRule::new(UserRuleKind::IpCidr, "2607:6bc0::/48", UserRuleAction::Ai).unwrap();
+        assert_eq!(run(&cidr6), vec!["v6-conn"]);
+    }
+
+    #[tokio::test]
+    async fn reload_session_config_smart_refresh_and_close_all_connections() {
+        let (engine, _dir, listener) = mock_engine().await;
+        let sub_v1 = r#"
+proxies:
+  - { name: "剩余流量：218 GB", type: ss, server: 8.8.8.8, port: 8, cipher: aes-128-gcm, password: x }
+  - { name: "TW-01", type: ss, server: 198.51.100.10, port: 443, cipher: aes-128-gcm, password: pw }
+proxy-groups:
+  - { name: "CoffeeCloud", type: select, proxies: ["剩余流量：218 GB", "TW-01"] }
+rules:
+  - MATCH,CoffeeCloud
+"#;
+        let sub_v2_banner_only = sub_v1.replace("218 GB", "215 GB");
+        let sub_v3_rotated_ip = sub_v2_banner_only.replace("198.51.100.10", "198.51.100.20");
+        let settings = AppSettings {
+            use_global_rules: false,
+            selected_node: Some("TW-01".into()),
+            ..Default::default()
+        };
+
+        let built_v1 = build_runtime_config_with_policy(
+            sub_v1,
+            &RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:0".into(),
+                controller_secret: "test".into(),
+                mode: ProxyMode::Rule,
+                ipv6: false,
+                override_dns: false,
+                tun_enable: true,
+                selected_node: Some("TW-01".into()),
+                global_rules_yaml: None,
+                ai_outlet: None,
+            },
+            &RuntimePolicyOverrides::from_settings(&settings),
+        ).unwrap();
+        {
+            let mut guard = engine.inner.lock().await;
+            let sess = guard.session.as_mut().unwrap();
+            sess.primary_group = built_v1.primary_group;
+            sess.active_primary_node = Some("TW-01".into());
+            sess.proxy_fingerprints = built_v1.proxy_fingerprints;
+        }
+
+        let live_conns = r#"{"connections":[
+            {"id":"pin-tw","chains":["TW-01","CoffeeCloud"],"metadata":{"host":"www.pinterest.com"}},
+            {"id":"wx-direct","chains":["DIRECT"],"metadata":{"host":"weixin.qq.com"}}
+        ]}"#;
+
+        // 1) Banner-only refresh: TW-01 definition unchanged -> ZERO connections closed!
+        let mock = async {
+            assert!(answer(&listener, 200, live_conns).await.starts_with("GET /connections "));
+            assert!(answer(&listener, 204, "").await.starts_with("PUT /configs?force=true "));
+            assert!(answer(&listener, 204, "").await.starts_with("PUT /proxies/CoffeeCloud "));
+            assert!(answer(&listener, 204, "").await.starts_with("PUT /proxies/GLOBAL "));
+            assert!(answer(&listener, 204, "").await.starts_with("POST /cache/dns/flush "));
+        };
+        let (_, res) = tokio::join!(
+            mock,
+            engine.reload_session_config(0, &sub_v2_banner_only, &settings, ReloadCleanup::PrimaryOutletIfChanged)
+        );
+        res.unwrap();
+
+        // 2) Server IP rotated on TW-01 -> closes stale pin-tw, keeps wx-direct alive!
+        let mock = async {
+            assert!(answer(&listener, 200, live_conns).await.starts_with("GET /connections "));
+            assert!(answer(&listener, 204, "").await.starts_with("PUT /configs?force=true "));
+            assert!(answer(&listener, 204, "").await.starts_with("PUT /proxies/CoffeeCloud "));
+            assert!(answer(&listener, 204, "").await.starts_with("PUT /proxies/GLOBAL "));
+            assert!(answer(&listener, 204, "").await.starts_with("POST /cache/dns/flush "));
+            assert!(answer(&listener, 204, "").await.starts_with("DELETE /connections/pin-tw "));
+        };
+        let (_, res) = tokio::join!(
+            mock,
+            engine.reload_session_config(0, &sub_v3_rotated_ip, &settings, ReloadCleanup::PrimaryOutletIfChanged)
+        );
+        res.unwrap();
+
+        // 3) Close all active connections via DELETE /connections + DNS flush
+        let mock = async {
+            assert!(answer(&listener, 204, "").await.starts_with("DELETE /connections "));
+            assert!(answer(&listener, 204, "").await.starts_with("POST /cache/dns/flush "));
+        };
+        let (_, res) = tokio::join!(mock, engine.close_all_connections());
+        res.unwrap();
     }
 }

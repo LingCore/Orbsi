@@ -121,6 +121,16 @@ pub fn diagnostics(s: Style) -> AnyElement {
                     true,
                 )
             }))
+            .child(connected.then(|| {
+                chip(
+                    s,
+                    "全部断开",
+                    Some(I::TrashDuotone),
+                    Message::CloseAllDiagConnections,
+                    false,
+                    active_n > 0,
+                )
+            }))
             .child(chip(
                 s,
                 &rules_label,

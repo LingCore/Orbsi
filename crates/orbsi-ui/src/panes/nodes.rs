@@ -13,7 +13,6 @@ use crate::{
 use nsh_base::button;
 use nsh_core::prelude::*;
 use orbsi_core::config::ProxyMode;
-use orbsi_core::parser::is_info_placeholder_node;
 use std::collections::HashSet;
 
 pub fn nodes(s: Style) -> AnyElement {
@@ -585,7 +584,7 @@ fn ai_picker_overlay(s: Style) -> AnyElement {
                         let mut order: Vec<usize> = (0..ai_nodes_order.len())
                             .filter(|&i| {
                                 let node = &ai_nodes_order[i];
-                                if is_info_placeholder_node(&node.name) {
+                                if node.is_info_placeholder() {
                                     return false;
                                 }
                                 q.is_empty()
@@ -888,7 +887,7 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
         let all = nodes.get();
         let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for n in all.iter() {
-            if is_info_placeholder_node(&n.name) || n.region_code == "GLOBAL" {
+            if n.is_info_placeholder() || n.region_code == "GLOBAL" {
                 continue;
             }
             *counts.entry(n.region_code.clone()).or_insert(0) += 1;
@@ -940,7 +939,7 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
             .collect();
         if by_delay && let Some(ref d) = delays_snap {
             order.sort_by_cached_key(|&i| {
-                let info = is_info_placeholder_node(&all[i].name);
+                let info = all[i].is_info_placeholder();
                 let pinned = !info && fav_set.contains(&all[i].name);
                 let nd = d.get(i).copied().unwrap_or_default();
                 (info, !pinned, nd.ms.is_none(), nd.err.is_some(), nd.ms)
@@ -949,7 +948,7 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
             // O(N) stable partition puts favorites first without O(N log N) sorting.
             let (mut pinned, rest): (Vec<_>, Vec<_>) = order
                 .into_iter()
-                .partition(|&i| !is_info_placeholder_node(&all[i].name) && fav_set.contains(&all[i].name));
+                .partition(|&i| !all[i].is_info_placeholder() && fav_set.contains(&all[i].name));
             pinned.extend(rest);
             order = pinned;
         }
@@ -1021,7 +1020,7 @@ fn node_list(s: Style, count: Memo<usize>) -> View {
                     .unwrap_or_default()
             });
             let is_info = computed(move || {
-                row.with(|n| n.as_ref().is_some_and(|n| is_info_placeholder_node(&n.name)))
+                row.with(|n| n.as_ref().is_some_and(|n| n.is_info_placeholder()))
             });
             let active = computed(move || {
                 selected.with(|sel| {

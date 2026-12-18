@@ -767,7 +767,7 @@ fn install_tray(ui: &Ui) {
         let mut quick_nodes: Vec<(String, Option<u32>, bool)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for (i, n) in a.nodes.iter().enumerate() {
-            if orbsi_core::parser::is_info_placeholder_node(&n.name) {
+            if n.is_info_placeholder() {
                 continue;
             }
             if fav_set.contains(n.name.as_str()) && seen.insert(n.name.clone()) {
@@ -779,10 +779,7 @@ fn install_tray(ui: &Ui) {
             .nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| {
-                !orbsi_core::parser::is_info_placeholder_node(&n.name)
-                    && !seen.contains(&n.name)
-            })
+            .filter(|(_, n)| !n.is_info_placeholder() && !seen.contains(&n.name))
             .map(|(i, _)| (i, a.node_delays.get(i).and_then(|d| d.ms)))
             .collect();
         if rest.iter().any(|(_, ms)| ms.is_some()) {
@@ -795,7 +792,7 @@ fn install_tray(ui: &Ui) {
             .ai_nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| !orbsi_core::parser::is_info_placeholder_node(&n.name))
+            .filter(|(_, n)| !n.is_info_placeholder())
             .take(18)
             .map(|(i, n)| (n.name.clone(), a.ai_delays.get(i).and_then(|d| d.ms)))
             .collect();

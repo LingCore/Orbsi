@@ -293,10 +293,52 @@ pub fn is_info_placeholder_node(name: &str) -> bool {
             "客服",
             "公告",
             "使用说明",
+            "推荐使用",
+            "强烈推荐",
+            "官方客户端",
+            "客户端下载",
+            "请使用",
         ];
         if WEAK_INFO_MARKERS.iter().any(|m| lower.contains(m)) {
             return true;
         }
+    }
+    false
+}
+
+/// Detects non-routable / public-DNS dummy endpoints (e.g. `8.8.8.8:8`, `0.0.0.0:80`,
+/// `1.1.1.1:1`) commonly embedded by airport subscriptions for status/banner entries.
+/// Preserves legitimate Cloudflare CDN-fronted nodes (`1.1.1.1:443`) and local relays (`127.0.0.1`).
+pub fn is_dummy_proxy_endpoint(server: Option<&str>, port: Option<u16>) -> bool {
+    if port == Some(0) {
+        return true;
+    }
+    let Some(raw) = server.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let host = raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "0.0.0.0"
+            | "::"
+            | "8.8.8.8"
+            | "8.8.4.4"
+            | "9.9.9.9"
+            | "114.114.114.114"
+            | "114.114.115.115"
+            | "223.5.5.5"
+            | "223.6.6.6"
+            | "119.29.29.29"
+            | "180.76.76.76"
+    ) {
+        return true;
+    }
+    if matches!(host.as_str(), "1.1.1.1" | "1.0.0.1") && port.is_some_and(|p| p < 80) {
+        return true;
     }
     false
 }
@@ -306,7 +348,7 @@ pub fn is_info_placeholder_node(name: &str) -> bool {
 pub fn pick_default_node(nodes: &[NodeItem]) -> Option<String> {
     nodes
         .iter()
-        .find(|n| !is_info_placeholder_node(&n.name))
+        .find(|n| !n.is_info_placeholder())
         .or_else(|| nodes.first())
         .map(|n| n.name.clone())
 }

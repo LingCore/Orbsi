@@ -16,9 +16,9 @@ use dns::{
 };
 pub(crate) use uri::{deduplicate_name, deduplicate_name_indexed};
 pub use uri::{
-    decode_base64_utf8, decode_percent_utf8, infer_region_code, is_info_placeholder_node,
-    looks_like_inline_subscription_text, looks_like_proxy_uri_list, pick_default_node,
-    short_protocol_badge,
+    decode_base64_utf8, decode_percent_utf8, infer_region_code, is_dummy_proxy_endpoint,
+    is_info_placeholder_node, looks_like_inline_subscription_text, looks_like_proxy_uri_list,
+    pick_default_node, short_protocol_badge,
 };
 use uri::{parse_uri_lines, try_decode_base64_text};
 
@@ -71,6 +71,15 @@ pub struct RuntimeConfigResult {
     pub ai_node_map: HashMap<String, String>,
     /// Resolved runtime proxy name initially selected inside `ai_group`.
     pub ai_initial_node: Option<String>,
+    /// All proxy group names declared in the built runtime config (used to retire zombie flows
+    /// pinned to groups that no longer exist after a subscription hot-reload).
+    pub proxy_group_names: HashSet<String>,
+    /// Per-proxy definition SHA-256 fingerprints (`runtime_proxy_name -> sha256`) so background
+    /// subscription refreshes stay zero-drop when the active node's server/config is unchanged.
+    pub proxy_fingerprints: HashMap<String, String>,
+    /// Domain suffixes/hosts compiled into `orbsi_ai_domains*` inline providers (so enabling
+    /// a dedicated AI outlet can retire existing AI flows riding on the daily group).
+    pub ai_domains: Vec<String>,
     uses_rule_bundle: bool,
 }
 
@@ -105,12 +114,53 @@ pub(crate) fn parse_value_fast(trimmed: &str) -> Result<Value, ()> {
     serde_yaml_ng::from_str::<Value>(trimmed).map_err(|_| ())
 }
 
+fn de_opt_port<'de, D>(de: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum RawPort {
+        Num(u64),
+        Str(String),
+        Other(serde::de::IgnoredAny),
+    }
+    let val = Option::<RawPort>::deserialize(de)?;
+    Ok(match val {
+        Some(RawPort::Num(n)) => u16::try_from(n).ok(),
+        Some(RawPort::Str(s)) => s.trim().parse::<u16>().ok(),
+        Some(RawPort::Other(_)) | None => None,
+    })
+}
+
+fn de_opt_stringish<'de, D>(de: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum RawStr {
+        Str(String),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<RawStr>::deserialize(de)? {
+        Some(RawStr::Str(s)) => Some(s),
+        Some(RawStr::Other(_)) | None => None,
+    })
+}
+
 #[derive(serde::Deserialize)]
 struct LightProxy {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_stringish")]
     name: Option<String>,
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "de_opt_stringish")]
     kind: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_stringish")]
+    server: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_port")]
+    port: Option<u16>,
 }
 
 #[derive(serde::Deserialize)]
@@ -138,12 +188,15 @@ fn nodes_from_light_doc(doc: LightNodesDoc) -> Option<Vec<NodeItem>> {
         if matches!(raw_type.trim().to_ascii_lowercase().as_str(), "direct" | "pass") {
             continue;
         }
+        let is_info = is_info_placeholder_node(name)
+            || is_dummy_proxy_endpoint(item.server.as_deref(), item.port);
         nodes.push(NodeItem {
             name: name.to_string(),
             protocol: short_protocol_badge(raw_type),
             region_code: infer_region_code(name),
             delay_ms: None,
             delay_error: None,
+            is_info,
         });
     }
     (!nodes.is_empty()).then_some(nodes)
@@ -421,10 +474,19 @@ pub fn build_runtime_config_with_policy(
     // probing dozens of nodes in the background or silently switches nodes mid-connection.
     neutralize_auto_switch_groups(&mut map, &primary_group);
 
-    // Put selected node first inside primary select group so Mihomo boots straight onto it
-    let initial_node = opts.selected_node.as_ref()
-        .filter(|selected| nodes.iter().any(|node| node.name == **selected))
-        .cloned().or_else(|| pick_default_node(&nodes));
+    // Put selected node first inside primary select group so Mihomo boots straight onto it,
+    // never landing on an airport info/banner placeholder while real proxy nodes exist.
+    let has_real_node = nodes.iter().any(|node| !node.is_info_placeholder());
+    let initial_node = opts
+        .selected_node
+        .as_ref()
+        .filter(|selected| {
+            nodes
+                .iter()
+                .any(|node| node.name == **selected && (!has_real_node || !node.is_info_placeholder()))
+        })
+        .cloned()
+        .or_else(|| pick_default_node(&nodes));
     if let Some(target_node) = initial_node.as_deref() {
         promote_selected_node(&mut map, &primary_group, target_node);
         pin_global_selector(&mut map, &nodes, target_node);
@@ -565,6 +627,10 @@ pub fn build_runtime_config_with_policy(
         build_tun_value(opts.tun_enable, opts.ipv6),
     );
 
+    let proxy_group_names = collect_proxy_group_names(&map);
+    let proxy_fingerprints = collect_proxy_fingerprints(&map);
+    let ai_domains = collect_inline_ai_domains(&map);
+
     let yaml = serialize_yaml_or_json(&Value::Mapping(map))
         .map_err(|e| format!("序列化运行配置失败: {e}"))?;
 
@@ -575,6 +641,9 @@ pub fn build_runtime_config_with_policy(
         ai_group,
         ai_node_map,
         ai_initial_node,
+        proxy_group_names,
+        proxy_fingerprints,
+        ai_domains,
         uses_rule_bundle,
     })
 }
@@ -629,10 +698,17 @@ fn inject_ai_outlet(
             node_map.insert(n.name.clone(), n.name.clone());
             group_members.push(n.name.clone());
         }
+        let has_real_daily = daily_nodes.iter().any(|n| !n.is_info_placeholder());
         ai_cfg
             .selected_node
             .as_ref()
-            .filter(|s| node_map.contains_key(s.as_str()))
+            .filter(|s| {
+                node_map.contains_key(s.as_str())
+                    && (!has_real_daily
+                        || daily_nodes
+                            .iter()
+                            .any(|n| n.name == **s && !n.is_info_placeholder()))
+            })
             .cloned()
             .or_else(|| pick_default_node(daily_nodes))
     } else {
@@ -698,10 +774,17 @@ fn inject_ai_outlet(
             group_members.push(runtime_name);
         }
 
+        let has_real_ai = ai_nodes.iter().any(|n| !n.is_info_placeholder());
         ai_cfg
             .selected_node
             .as_ref()
-            .filter(|s| node_map.contains_key(s.as_str()))
+            .filter(|s| {
+                node_map.contains_key(s.as_str())
+                    && (!has_real_ai
+                        || ai_nodes
+                            .iter()
+                            .any(|n| n.name == **s && !n.is_info_placeholder()))
+            })
             .cloned()
             .or_else(|| pick_default_node(&ai_nodes))
     };
@@ -1252,15 +1335,85 @@ fn extract_nodes_from_mapping(map: &Mapping) -> Vec<NodeItem> {
         if matches!(raw_type.trim().to_ascii_lowercase().as_str(), "direct" | "pass") {
             continue;
         }
+        let server = pm
+            .get(Value::String("server".into()))
+            .and_then(|v| v.as_str());
+        let port = pm.get(Value::String("port".into())).and_then(|v| {
+            v.as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u16>().ok()))
+        });
+        let is_info = is_info_placeholder_node(name) || is_dummy_proxy_endpoint(server, port);
         nodes.push(NodeItem {
             name: name.to_string(),
             protocol: short_protocol_badge(raw_type),
             region_code: infer_region_code(name),
             delay_ms: None,
             delay_error: None,
+            is_info,
         });
     }
     nodes
+}
+
+fn collect_proxy_group_names(map: &Mapping) -> HashSet<String> {
+    let mut names = HashSet::new();
+    if let Some(groups) = map.get("proxy-groups").and_then(Value::as_sequence) {
+        for entry in groups {
+            if let Some(name) = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                names.insert(name.to_owned());
+            }
+        }
+    }
+    names
+}
+
+fn collect_proxy_fingerprints(map: &Mapping) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(proxies) = map.get("proxies").and_then(Value::as_sequence) else {
+        return out;
+    };
+    for entry in proxies {
+        let Some(name) = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if let Ok(serialized) = serde_json::to_string(entry) {
+            out.insert(name.to_owned(), crate::core_binary::sha256_hex(serialized.as_bytes()));
+        }
+    }
+    out
+}
+
+fn collect_inline_ai_domains(map: &Mapping) -> Vec<String> {
+    let mut domains = Vec::new();
+    let Some(providers) = map.get("rule-providers").and_then(Value::as_mapping) else {
+        return domains;
+    };
+    for (k, v) in providers {
+        let Some(name) = k.as_str() else { continue };
+        if !name.starts_with("orbsi_ai_domains") {
+            continue;
+        }
+        let Some(payload) = v.get("payload").and_then(Value::as_sequence) else {
+            continue;
+        };
+        for item in payload {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                domains.push(s.to_owned());
+            }
+        }
+    }
+    domains
 }
 
 // Group names are interpolated into comma-delimited rule strings. Keep unsafe groups

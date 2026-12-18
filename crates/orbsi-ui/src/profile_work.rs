@@ -3,7 +3,7 @@ use orbsi_core::config::{
     new_profile_id, now_epoch_secs,
 };
 use orbsi_core::mihomo::{FetchedSubscription, ProxyEngine};
-use orbsi_core::parser::{is_info_placeholder_node, pick_default_node, subscription_nodes};
+use orbsi_core::parser::{pick_default_node, subscription_nodes};
 use orbsi_core::providers::{self, LocalFiles, ResolveMode};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,7 +31,11 @@ impl LoadedProfile {
             (raw, nodes, None)
         };
         let selected = saved
-            .filter(|name| !is_info_placeholder_node(name) && nodes.iter().any(|n| n.name == *name))
+            .filter(|name| {
+                nodes
+                    .iter()
+                    .any(|n| n.name == *name && !n.is_info_placeholder())
+            })
             .or_else(|| pick_default_node(&nodes));
         Ok(Self {
             raw: Arc::new(raw),
@@ -137,7 +141,12 @@ pub fn prepare(
         _ => "粘贴节点组".into(),
     });
     let selected = previous
-        .filter(|n| !is_info_placeholder_node(n) && parsed.nodes.iter().any(|item| &item.name == n))
+        .filter(|n| {
+            parsed
+                .nodes
+                .iter()
+                .any(|item| &item.name == n && !item.is_info_placeholder())
+        })
         .or_else(|| pick_default_node(&parsed.nodes));
     let refresh = id.is_some();
     let meta = ProfileMeta {
