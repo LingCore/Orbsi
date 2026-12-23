@@ -54,22 +54,22 @@ def prepare():
                 shutil.copyfileobj(src, out)
             if entry.mode & 0o111:
                 dest.chmod(0o755)
-        patch = ["git", "apply", "--no-index", "--whitespace=error",
-                 str(ROOT / "core/patches/concord-lifecycle.patch")]
-        pristine = tree(root)
-        subprocess.run(patch, cwd=root, check=True)
         if SOURCE.is_symlink():
             raise SystemExit("Unexpected Concord source symlink")
-        if not SOURCE.exists():
-            root.rename(SOURCE)
-        else:
-            # Migrate only the exact pinned, unmodified upstream checkout.
-            cached = tree(SOURCE)
-            if cached == pristine:
+        cached = tree(SOURCE) if SOURCE.exists() else None
+        for name in ("concord-lifecycle.patch", "concord-udp-roam.patch"):
+            patch = ["git", "apply", "--no-index", "--whitespace=error",
+                     str(ROOT / "core/patches" / name)]
+            # Migrate only a byte-for-byte match of a known earlier stage.
+            migrate = cached is not None and cached == tree(root)
+            subprocess.run(patch, cwd=root, check=True)
+            if migrate:
                 subprocess.run(patch, cwd=SOURCE, check=True)
                 cached = tree(SOURCE)
-            if tree(root) != cached:
-                raise SystemExit(f"Concord source changed, inspect {SOURCE} before rebuilding")
+        if cached is None:
+            root.rename(SOURCE)
+        elif tree(root) != cached:
+            raise SystemExit(f"Concord source changed, inspect {SOURCE} before rebuilding")
 
 
 def main():

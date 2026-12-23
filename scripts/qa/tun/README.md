@@ -22,8 +22,12 @@ SUITE=base scripts/qa/tun/build.sh
 - `compare` 顺序运行 SOCKS5、AnyTLS、gRPC 和 XHTTP。
 - `turnover` 专测四种协议的控制、故障恢复与退出。每个进程保持一条 TCP 流，先做一次 UDP 回显激活清理任务，再做换网、故障和切换测试，随即关闭。指定旧版时三个内核按六种排列各跑一次。双内核时各跑四次。
 - `pools` 为三个加密协议的第一个出口增加来宾回环 TCP 转发器，只计数底层连接，保持 TLS 端到端。保留一条旧流，16 路并发结束后采样，再发换网通知，建立新流并关闭旧流。三个阶段各等 250 ms 采样，分别记录 before、held、released。accepted 记录建立新流时新增的底层连接数。kept 和 next_kept 分别校验新建流之后的旧流和旧流关闭之后的新流。随后用这条新流持续回显，连发 12 次换网通知，每次另建一条短流。cycle_accepts 为新增底层连接总数，cycle_held 和 cycle_released 分别在最后一条短流和长流关闭 250 ms 后采样。
+- `recovery` 对四种协议先按固定序号丢弃 10% 的 UDP 回包，再模拟旧回程不可达、双出口故障、备用出口先恢复、原出口恢复和被测进程暂停。可传入旧版做三方比较。默认 R M 各一次。
+- `rebind` 在旧 UDP 回程失效后，对同一目标用旧套接字和新源端口并行观察 5 秒，逐次交替发包。可指定 QA_PREVIOUS，每个内核在各协议上各跑一次。
+- `endurance` 对 gRPC 连续运行，每个内核 6 分钟，原 TCP、UDP 套接字始终不变。每 250 ms 回显，每 2.5 秒发换网通知、切出口并核对新流和 DNS，每 15 秒记录 tick、进程 CPU 毫秒、RSS KiB 和 FD 数。默认依次运行两端。同包分开执行时在启动前用 `adb shell run-as dev.orbsi.tunqa` 在应用私有 files 目录创建空文件 `rust-only` 或 `mihomo-only`。
+- `weak` 和 `power` 使用下文的来宾脚本，分别模拟弱网和 Android Doze。两项及 endurance 只比较当前 Rust 与 Mihomo。
 
-三方比较可在构建 QA 包时用 `QA_PREVIOUS` 指定自己预先编译的旧版 ARM64 `tun_qa` 可执行文件，支持绝对路径或仓库相对路径。除 turnover 外，运行顺序改为旧版、新版、Mihomo、Mihomo、新版、旧版，持续流只取前三次。详见[复测记录](LIFECYCLE.md)。
+三方比较可在构建 QA 包时用 `QA_PREVIOUS` 指定自己预先编译的旧版 ARM64 `tun_qa` 可执行文件，支持绝对路径或仓库相对路径。除 turnover 和 rebind 外，三方比较运行顺序改为旧版、新版、Mihomo、Mihomo、新版、旧版，soak 和 rebind 只取前三次。详见[复测记录](LIFECYCLE.md)。
 
 ## 执行和回收
 
@@ -40,6 +44,17 @@ adb -s "$ANDROID_SERIAL" exec-out run-as dev.orbsi.tunqa cat files/exit
 adb -s "$ANDROID_SERIAL" uninstall dev.orbsi.tunqa
 ```
 
+### 来宾故障注入
+
+仅在名为 OrbsiTunIsolated 或 OrbsiTunControl 的一次性 AOSP 模拟器中运行。使用新安装的 QA 包，保持 Wi-Fi 和移动数据关闭。两套负载分别构建和安装。先在来宾用 `adb root` 切换测试镜像的 adbd，等待设备就绪。确保 ACTIVATE_VPN 已授权。用下面的命令代替上面的 am start，脚本负责启动并与程序同步。
+
+```sh
+# suite 与构建 QA 包时的 SUITE 相同，只能为 weak 或 power
+adb -s "$ANDROID_SERIAL" shell sh -s -- "$suite" < scripts/qa/tun/guest-faults.sh
+```
+
+脚本只接受来宾固定的故障步骤。弱网仅对来宾 lo 上两个参考服务端 TCP 端口使用 NetEm，单向 30 ± 8 ms 和 3% 随机丢包，中途改为 100% 丢包，恢复后删除临时队列。保留输出的累计包数和丢包数，可验证实际注入。若镜像关闭了深度空闲，脚本会临时打开并在退出时恢复。Doze 通过来宾熄屏、模拟拔电和强制深度空闲进入 IDLE，等待 8 秒后解除，再检查 ACTIVE。脚本退出后仍需确认 files/exit 和指标。若调试中断，直接销毁该一次性虚拟机。
+
 ## 测量方法
 
 - Java 把 TUN 描述符交给测试进程，父进程保留它，每次只启动一个被测内核。Rust 通过标准输入接收描述符，Mihomo 使用 fd 3。Rust 端通过应用私有目录中的 Unix 套接字接收控制命令。两个客户端均使用 Orbsi 策略构建器生成的同一份合成节点和订阅规则。禁用系统代理和 LAN 分享。测试节点只响应本地数据，绝不拨号到目标地址。
@@ -48,4 +63,4 @@ adb -s "$ANDROID_SERIAL" uninstall dev.orbsi.tunqa
 - network_ok 是收到换网命令回执，network_kept 是旧流回显。故障注入让当前出口拒收新连接，再由测试驱动显式切到第二出口，recovery_ms 从发出切换命令至新出口确认，不包括自动发现故障。select 测 24 次交替切换的控制回执。churn 另测 24 次，每次检查切换、新连接节点标识和原流回显。reject 检查目的规则拒绝且回环服务端没有收到连接。stop_ms 包含进程清理和等待退出。
 - 原始结果只保存固定类别和数字，不采集配置、地址、凭据、流量内容或原始内核日志。独立 APK 没有生产 App 的 VPN 底层套接字保护和全局路由职责，不能作为正式版本安装。
 
-见[首次对照](RESULTS.md)和[生命周期复测](LIFECYCLE.md)。
+见[首次对照](RESULTS.md)、[生命周期复测](LIFECYCLE.md)和[断流恢复实测](RECOVERY.md)。

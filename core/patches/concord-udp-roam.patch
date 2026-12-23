@@ -1,0 +1,49 @@
+--- a/crates/engine/src/engine.rs
++++ b/crates/engine/src/engine.rs
+@@ -636,6 +636,8 @@
+         if let Some(outbounds) = self.outbounds() {
+             outbounds.retire_sessions();
+         }
++        // A replacement UDP association must use the fresh transports.
++        self.shared.tunnel.retire_udp();
+     }
+
+     /// `handleResetNetwork`: connections over a network the device has left would
+--- a/crates/tunnel/src/runtime.rs
++++ b/crates/tunnel/src/runtime.rs
+@@ -375,6 +375,11 @@
+         self.inner.runtime.store(Some(runtime));
+     }
+
++    /// Retire established datagram routes without closing TCP streams.
++    pub fn retire_udp(&self) {
++        self.inner.nat.retire_ready();
++    }
++
+     pub fn clear(&self) {
+         self.inner.runtime.store(None);
+         self.inner.nat.drained.notify_one();
+--- a/crates/tunnel/src/udp/nat.rs
++++ b/crates/tunnel/src/udp/nat.rs
+@@ -95,6 +95,21 @@
+
+     pub(crate) fn memory_usage(&self, open: usize) -> ConnectionMemory {
+         ConnectionMemory::new(open, self.flows.len(), self.slots.len())
++    }
++
++    pub(crate) fn retire_ready(&self) {
++        // A stale UDP route can keep receiving outgoing packets indefinitely.
++        // Drop all map guards before teardown, which takes the same slot locks.
++        let sessions: Vec<_> = self.slots.iter()
++            .filter_map(|slot| slot.value().ready().cloned())
++            .collect();
++        for session in sessions {
++            session.end(ConnEnd::new(EndReason::Local));
++            // Cancellation alone races the first datagram on the new path.
++            // Remove this instance and its bound flows before waking the reader.
++            self.end_session(&session);
++            session.close();
++        }
+     }
+
+     pub(super) fn now(&self) -> u32 {

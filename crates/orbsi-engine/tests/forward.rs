@@ -177,7 +177,8 @@ async fn inherited_utun_answers_fake_ip_dns_without_a_real_interface() {
     let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let port = echo.local_addr().unwrap().port();
     let fake: [u8; 4] = buf[n - 4..n].try_into().unwrap();
-    let udp = async {
+    let exchange = || async {
+        let mut buf = [0u8; 1504];
         let mut req = udp_packet(fake, 12345, b"udp-ping");
         req[25] = 2;
         far.send(&req).await.unwrap();
@@ -229,6 +230,14 @@ async fn inherited_utun_answers_fake_ip_dns_without_a_real_interface() {
         let n = far.recv(&mut buf).await.unwrap();
         assert_eq!(&buf[16..20], &fake);
         assert_eq!(&buf[32..n], b"udp-pong");
+        control
+    };
+    let udp = async {
+        // Keep the peer open. A stale association would never send a second
+        // SOCKS handshake for this exact same source port and Fake-IP.
+        let _old = exchange().await;
+        k.network_changed();
+        let _new = exchange().await;
     };
     let result = timeout(Duration::from_secs(3), udp).await;
     k.shutdown().await;

@@ -61,12 +61,16 @@ var arrivals atomic.Int64
 
 func serve(c net.Conn, id byte) {
 	arrivals.Add(1)
-	if id == 1 && offline.Load() {
+	if blackout.Load() || (id == 1 && offline.Load()) {
 		c.Close()
 		return
 	}
 	defer c.Close()
+	epoch := pathEpoch.Load()
 	c.SetDeadline(time.Now().Add(90 * time.Second))
+	if suite == "endurance" {
+		c.SetDeadline(time.Now().Add(15 * time.Minute))
+	}
 	var b [260]byte
 	read := func(n int) bool { _, err := io.ReadFull(c, b[:n]); return err == nil }
 	if !read(2) || b[0] != 5 || !read(int(b[1])) {
@@ -111,7 +115,10 @@ func serve(c net.Conn, id byte) {
 			if err != nil {
 				return
 			}
-			u.WriteToUDP(buf[:n], src)
+			// Keep the old association alive but unreachable after a path change.
+			if !blackout.Load() && epoch == pathEpoch.Load() && !dropUDP() {
+				u.WriteToUDP(buf[:n], src)
+			}
 		}
 	}
 	c.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 1, 1})
@@ -127,7 +134,11 @@ func serve(c net.Conn, id byte) {
 		}
 	case 'E':
 		c.Write([]byte{id})
-		io.Copy(c, c)
+		if suite == "recovery" && id == 1 {
+			replay(c)
+		} else {
+			io.Copy(c, c)
+		}
 	}
 }
 
@@ -448,6 +459,9 @@ func run(name string, index int) {
 			return
 		}
 	}
+	if exercise(k, m) {
+		return
+	}
 	if suite == "turnover" {
 		// Exercise the UDP scanner in every process, without a bulk transfer
 		// or a fixed delay between the last switch and shutdown.
@@ -592,7 +606,7 @@ func main() {
 	_, err := rand.Read(key)
 	require(err == nil, "entropy")
 	secret = hex.EncodeToString(key)
-	if suite == "base" || suite == "compare" || suite == "turnover" {
+	if suite == "base" || suite == "recovery" || suite == "rebind" || suite == "compare" || suite == "turnover" {
 		protocol = "socks5"
 		compare(base, []string{"rust", "mihomo", "mihomo", "rust", "mihomo", "rust", "rust", "mihomo"})
 		if suite == "base" {
@@ -608,8 +622,11 @@ func main() {
 		return
 	}
 	protocols := suite
-	if suite == "compare" || suite == "pools" || suite == "turnover" {
+	if suite == "compare" || suite == "recovery" || suite == "rebind" || suite == "weak" || suite == "pools" || suite == "turnover" {
 		protocols = "anytls,grpc,xhttp"
+	}
+	if suite == "endurance" || suite == "power" {
+		protocols = "grpc"
 	}
 	for _, proto := range strings.Split(protocols, ",") {
 		protocol = proto
@@ -633,8 +650,19 @@ func compare(profile string, engines []string) {
 	defer os.Remove("config.yaml")
 	if previous == "yes" {
 		engines = []string{"previous", "rust", "mihomo", "mihomo", "rust", "previous"}
-		if suite == "soak" {
+		if suite == "soak" || suite == "rebind" {
 			engines = engines[:3]
+		}
+	}
+	if (suite == "recovery" || suite == "rebind") && previous == "" || suite == "power" || suite == "endurance" || suite == "weak" {
+		engines = []string{"rust", "mihomo"}
+	}
+	if suite == "endurance" {
+		// Optional marker for two concurrent disposable guests, same APK.
+		if _, err := os.Stat("rust-only"); err == nil {
+			engines = []string{"rust"}
+		} else if _, err := os.Stat("mihomo-only"); err == nil {
+			engines = []string{"mihomo"}
 		}
 	}
 	pause := 500 * time.Millisecond
