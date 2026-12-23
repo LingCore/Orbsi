@@ -1,0 +1,575 @@
+--- /dev/null
++++ b/component/transportepoch/epoch.go
+@@ -0,0 +1,10 @@
++// Package transportepoch separates reusable outbound sessions across uplink changes.
++// Advancing does not walk live flows. Pools detach old entries on the next checkout.
++package transportepoch
++
++import "sync/atomic"
++
++var current atomic.Uint64
++
++func Current() uint64 { return current.Load() }
++func Advance()        { current.Add(1) }
+--- a/hub/route/cache.go
++++ b/hub/route/cache.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"github.com/metacubex/mihomo/component/resolver"
++	"github.com/metacubex/mihomo/component/transportepoch"
+ 
+ 	"github.com/metacubex/chi"
+ 	"github.com/metacubex/chi/render"
+@@ -10,6 +11,10 @@
+ 
+ func cacheRouter() http.Handler {
+ 	r := chi.NewRouter()
++	r.Post("/transport/reset", func(w http.ResponseWriter, r *http.Request) {
++		transportepoch.Advance()
++		render.NoContent(w, r)
++	})
+ 	r.Post("/fakeip/flush", flushFakeIPPool)
+ 	r.Post("/dns/flush", flushDnsCache)
+ 	return r
+--- a/transport/anytls/session/client.go
++++ b/transport/anytls/session/client.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"context"
+ 	"fmt"
++	"github.com/metacubex/mihomo/component/transportepoch"
+ 	"io"
+ 	"math"
+ 	"net"
+@@ -68,47 +69,52 @@
+ 	default:
+ 	}
+ 
+-	var session *Session
+-	var stream *Stream
+-	var err error
+-
++	// Retry only before handing a stream to the caller, never replay payload.
+ 	if !c.disableReuse {
+-		session = c.getIdleSession()
+-	}
+-	if session == nil {
+-		session, err = c.createSession(ctx)
+-	}
+-	if session == nil {
++		if old := c.getIdleSession(); old != nil {
++			if old.epoch == transportepoch.Current() {
++				if stream, err := c.open(old); err == nil {
++					return stream, nil
++				}
++			}
++			_ = old.Close()
++		}
++	}
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	if c.die.Err() != nil {
++		return nil, io.ErrClosedPipe
++	}
++	session, err := c.createSession(ctx)
++	if err != nil {
+ 		return nil, fmt.Errorf("failed to create session: %w", err)
+ 	}
+-	stream, err = session.OpenStream()
++	stream, err := c.open(session)
+ 	if err != nil {
+-		session.Close()
++		_ = session.Close()
+ 		return nil, fmt.Errorf("failed to create stream: %w", err)
+ 	}
+-
+-	stream.dieHook = func() {
+-		// If Session is not closed, put this Stream to pool
+-		if !session.IsClosed() {
+-			if c.disableReuse {
+-				session.Close()
+-				return
+-			}
+-
+-			select {
+-			case <-c.die.Done():
+-				// Now client has been closed
+-				session.Close()
+-			default:
+-				c.idleSessionLock.Lock()
+-				session.idleSince = time.Now()
+-				c.idleSession.Insert(math.MaxUint64-session.seq, session)
+-				c.idleSessionLock.Unlock()
+-			}
+-		}
+-	}
+-
+ 	return stream, nil
++}
++
++func (c *Client) open(session *Session) (*Stream, error) {
++	return session.openStream(func() {
++		// Serialize publication with the session death hook. Never call Close under this lock.
++		c.idleSessionLock.Lock()
++		if session.IsClosed() {
++			c.idleSessionLock.Unlock()
++			return
++		}
++		if c.disableReuse || c.die.Err() != nil || session.epoch != transportepoch.Current() {
++			c.idleSessionLock.Unlock()
++			_ = session.Close()
++			return
++		}
++		session.idleSince = time.Now()
++		c.idleSession.Insert(math.MaxUint64-session.seq, session)
++		c.idleSessionLock.Unlock()
++	})
+ }
+ 
+ func (c *Client) getIdleSession() (idle *Session) {
+@@ -123,12 +129,14 @@
+ }
+ 
+ func (c *Client) createSession(ctx context.Context) (*Session, error) {
++	epoch := transportepoch.Current()
+ 	underlying, err := c.dialOut(ctx)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 
+ 	session := NewClientSession(underlying, c.padding, c.clientMetadata)
++	session.epoch = epoch
+ 	session.seq = c.sessionCounter.Add(1)
+ 	session.dieHook = func() {
+ 		if !c.disableReuse {
+@@ -143,6 +151,11 @@
+ 	}
+ 
+ 	c.sessionsLock.Lock()
++	if c.die.Err() != nil {
++		c.sessionsLock.Unlock()
++		_ = underlying.Close()
++		return nil, io.ErrClosedPipe
++	}
+ 	c.sessions[session.seq] = session
+ 	c.sessionsLock.Unlock()
+ 
+@@ -184,6 +197,11 @@
+ 		key := it.Key()
+ 		it.MoveToNext()
+ 
++		if session.epoch != transportepoch.Current() || session.IsClosed() {
++			sessionToClose = append(sessionToClose, session)
++			c.idleSession.Remove(key)
++			continue
++		}
+ 		if !session.idleSince.Before(expTime) {
+ 			activeCount++
+ 			continue
+--- a/transport/anytls/session/session.go
++++ b/transport/anytls/session/session.go
+@@ -35,11 +35,12 @@
+ 	synDoneLock sync.Mutex
+ 
+ 	// pool
++	epoch     uint64
+ 	seq       uint64
+ 	idleSince time.Time
+ 	padding   *atomic.Pointer[padding.PaddingFactory]
+ 
+-	peerVersion byte
++	peerVersion atomic.Uint32
+ 
+ 	// client
+ 	isClient       bool
+@@ -133,14 +134,19 @@
+ 
+ // OpenStream is used to create a new stream for CLIENT
+ func (s *Session) OpenStream() (*Stream, error) {
++	return s.openStream(nil)
++}
++
++func (s *Session) openStream(onClose func()) (*Stream, error) {
+ 	if s.IsClosed() {
+ 		return nil, io.ErrClosedPipe
+ 	}
+ 
+ 	sid := s.streamId.Add(1)
+ 	stream := newStream(sid, s)
+-
+-	if sid >= 2 && s.peerVersion >= 2 {
++	stream.dieHook = onClose
++
++	if sid >= 2 && s.peerVersion.Load() >= 2 {
+ 		s.synDoneLock.Lock()
+ 		if s.synDone != nil {
+ 			s.synDone()
+@@ -155,7 +161,9 @@
+ 		return nil, err
+ 	}
+ 
+-	s.buffering = false // proxy Write it's SocksAddr to flush the buffer
++	s.connLock.Lock()
++	s.buffering = false // next write flushes the SOCKS address
++	s.connLock.Unlock()
+ 
+ 	s.streamLock.Lock()
+ 	defer s.streamLock.Unlock()
+@@ -284,7 +292,7 @@
+ 						}
+ 						// check client's version
+ 						if v, err := strconv.Atoi(m["v"]); err == nil && v >= 2 {
+-							s.peerVersion = byte(v)
++							s.peerVersion.Store(uint32(byte(v)))
+ 							// send cmdServerSettings
+ 							f := newFrame(cmdServerSettings, 0)
+ 							f.data = util.StringMap{
+@@ -345,7 +353,7 @@
+ 						// check server's version
+ 						m := util.StringMapFromBytes(buffer)
+ 						if v, err := strconv.Atoi(m["v"]); err == nil {
+-							s.peerVersion = byte(v)
++							s.peerVersion.Store(uint32(byte(v)))
+ 						}
+ 					}
+ 					pool.Put(buffer)
+--- a/transport/anytls/session/stream.go
++++ b/transport/anytls/session/stream.go
+@@ -140,7 +140,7 @@
+ 	s.reportOnce.Do(func() {
+ 		once = true
+ 	})
+-	if once && err != nil && s.sess.peerVersion >= 2 {
++	if once && err != nil && s.sess.peerVersion.Load() >= 2 {
+ 		f := newFrame(cmdSYNACK, s.id)
+ 		f.data = []byte(err.Error())
+ 		if _, err := s.sess.writeControlFrame(f); err != nil {
+@@ -156,7 +156,7 @@
+ 	s.reportOnce.Do(func() {
+ 		once = true
+ 	})
+-	if once && s.sess.peerVersion >= 2 {
++	if once && s.sess.peerVersion.Load() >= 2 {
+ 		if _, err := s.sess.writeControlFrame(newFrame(cmdSYNACK, s.id)); err != nil {
+ 			return err
+ 		}
+--- a/transport/gun/gun.go
++++ b/transport/gun/gun.go
+@@ -8,6 +8,7 @@
+ 	"encoding/binary"
+ 	"errors"
+ 	"fmt"
++	"github.com/metacubex/mihomo/component/transportepoch"
+ 	"io"
+ 	"net"
+ 	"net/url"
+@@ -250,6 +251,7 @@
+ 	cancel    context.CancelFunc
+ 	closeOnce sync.Once
+ 	count     atomic.Int64
++	retired   atomic.Bool
+ }
+ 
+ func (t *Transport) Close() error {
+@@ -375,7 +377,7 @@
+ 	}
+ 
+ 	t.count.Add(1)
+-	conn.onClose = func() { t.count.Add(-1) }
++	conn.onClose = t.release
+ 
+ 	go conn.Init()
+ 
+@@ -386,7 +388,14 @@
+ 	return conn, nil
+ }
+ 
++func (t *Transport) release() {
++	if t.count.Add(-1) == 0 && t.retired.Load() {
++		_ = t.Close()
++	}
++}
++
+ type Client struct {
++	epoch          uint64
+ 	mutex          sync.Mutex
+ 	maxConnections int
+ 	minStreams     int
+@@ -408,7 +417,10 @@
+ }
+ 
+ func (c *Client) Dial() (net.Conn, error) {
+-	return c.getTransport().Dial()
++	// Hold the pool lock through the stream reservation, not the network handshake.
++	c.mutex.Lock()
++	defer c.mutex.Unlock()
++	return c.getTransportLocked().Dial()
+ }
+ 
+ func (c *Client) Close() error {
+@@ -424,9 +436,17 @@
+ 	return errors.Join(errs...)
+ }
+ 
+-func (c *Client) getTransport() *Transport {
+-	c.mutex.Lock()
+-	defer c.mutex.Unlock()
++func (c *Client) getTransportLocked() *Transport {
++	if epoch := transportepoch.Current(); epoch != c.epoch {
++		for _, t := range c.transports {
++			t.retired.Store(true)
++			if t.count.Load() == 0 {
++				_ = t.Close()
++			}
++		}
++		c.transports = nil
++		c.epoch = epoch
++	}
+ 	var transport *Transport
+ 	for _, t := range c.transports {
+ 		if transport == nil || t.count.Load() < transport.count.Load() {
+--- a/transport/xhttp/reuse.go
++++ b/transport/xhttp/reuse.go
+@@ -1,6 +1,7 @@
+ package xhttp
+ 
+ import (
++	"github.com/metacubex/mihomo/component/transportepoch"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+@@ -19,7 +20,8 @@
+ 	maxReuseTimes int32
+ 	unreusableAt  time.Time
+ 
+-	closed atomic.Bool
++	closed  atomic.Bool
++	retired atomic.Bool
+ }
+ 
+ func (entry *reuseEntry) isClosed() bool {
+@@ -53,6 +55,7 @@
+ var _ http.RoundTripper = (*ReuseTransport)(nil)
+ 
+ type ReuseManager struct {
++	epoch            uint64
+ 	maxConcurrency   int
+ 	maxConnections   int
+ 	cMaxReuseTimes   Range
+@@ -131,7 +134,7 @@
+ 
+ 	if remaining == 0 {
+ 		now := time.Now()
+-		if entry.leftRequests.Load() <= 0 ||
++		if entry.retired.Load() || entry.leftRequests.Load() <= 0 ||
+ 			(entry.maxReuseTimes > 0 && entry.reuseCount.Load() >= entry.maxReuseTimes) ||
+ 			(!entry.unreusableAt.IsZero() && now.After(entry.unreusableAt)) {
+ 			entry.close()
+@@ -196,6 +199,16 @@
+ 	m.mu.Lock()
+ 	defer m.mu.Unlock()
+ 
++	if epoch := transportepoch.Current(); epoch != m.epoch {
++		for _, entry := range m.entries {
++			entry.retired.Store(true)
++			if entry.openUsage.Load() == 0 {
++				entry.close()
++			}
++		}
++		m.entries = nil
++		m.epoch = epoch
++	}
+ 	m.cleanupLocked(now)
+ 
+ 	var entry *reuseEntry
+--- /dev/null
++++ b/transport/anytls/session/orbsi_test.go
+@@ -0,0 +1,68 @@
++package session
++
++import (
++	"context"
++	"github.com/metacubex/mihomo/component/transportepoch"
++	"github.com/metacubex/mihomo/transport/anytls/padding"
++	"io"
++	"net"
++	"sync/atomic"
++	"testing"
++)
++
++func TestOrbsiAnyTLS(t *testing.T) {
++	var factory atomic.Pointer[padding.PaddingFactory]
++	padding.UpdatePaddingScheme(padding.DefaultPaddingScheme, &factory)
++	dials := 0
++	dial := func(context.Context) (net.Conn, error) {
++		dials++
++		a, b := net.Pipe()
++		go func() { defer b.Close(); io.Copy(io.Discard, b) }()
++		return a, nil
++	}
++	c := NewClient(context.Background(), dial, &factory, "test", 0, 0, 1, false)
++	defer c.Close()
++	get := func() *Stream {
++		conn, err := c.CreateStream(context.Background())
++		if err != nil {
++			t.Fatal(err)
++		}
++		return conn.(*Stream)
++	}
++	a := get()
++	a.Close()
++	b := get()
++	if a.sess != b.sess {
++		t.Fatal("healthy session not reused")
++	}
++	transportepoch.Advance()
++	if b.sess.IsClosed() {
++		t.Fatal("closed an active stream")
++	}
++	b.Close()
++	if !b.sess.IsClosed() {
++		t.Fatal("old session returned to idle pool")
++	}
++	x := get()
++	x.Close()
++	transportepoch.Advance()
++	y := get()
++	if !x.sess.IsClosed() || dials != 3 {
++		t.Fatal("stale idle reused")
++	}
++	y.Close()
++	// Inject the stale entry that a close racing with the old idle insertion could leave.
++	y.sess.Close()
++	c.idleSessionLock.Lock()
++	c.idleSession.Insert(1, y.sess)
++	c.idleSessionLock.Unlock()
++	z := get()
++	if dials != 4 || z.sess == y.sess {
++		t.Fatal("expected exactly one fresh dial")
++	}
++	z.Close()
++	c.Close()
++	if _, err := c.CreateStream(context.Background()); err == nil || dials != 4 {
++		t.Fatal("dial after close")
++	}
++}
+--- /dev/null
++++ b/transport/gun/orbsi_test.go
+@@ -0,0 +1,55 @@
++package gun
++
++import (
++	"context"
++	"github.com/metacubex/http"
++	"github.com/metacubex/mihomo/component/transportepoch"
++	"testing"
++)
++
++func TestOrbsiGun(t *testing.T) {
++	makeTransport := func() *Transport {
++		ctx, cancel := context.WithCancel(context.Background())
++		return &Transport{ctx: ctx, cancel: cancel, transport: &http.Transport{}}
++	}
++	c := NewClient(makeTransport, 1, 0, 0)
++	defer c.Close()
++	a := c.getTransportLocked()
++	if a != c.getTransportLocked() {
++		t.Fatal("pool miss")
++	}
++	a.count.Add(1)
++	transportepoch.Advance()
++	b := c.getTransportLocked()
++	if b == a || a.ctx.Err() != nil {
++		t.Fatal("expected draining transport")
++	}
++	a.release()
++	if a.ctx.Err() == nil {
++		t.Fatal("old transport still open")
++	}
++	transportepoch.Advance()
++	if b == c.getTransportLocked() || b.ctx.Err() == nil {
++		t.Fatal("idle transport still open")
++	}
++}
++
++func TestOrbsiGunConcurrentRollover(t *testing.T) {
++	c := NewClient(func() *Transport {
++		ctx, cancel := context.WithCancel(context.Background())
++		return &Transport{ctx: ctx, cancel: cancel, transport: &http.Transport{}}
++	}, 1, 0, 0)
++	defer c.Close()
++	for i := 0; i < 100; i++ {
++		a := c.getTransportLocked()
++		a.count.Add(1)
++		done := make(chan struct{})
++		go func() { a.release(); close(done) }()
++		transportepoch.Advance()
++		b := c.getTransportLocked()
++		<-done
++		if a == b || a.ctx.Err() == nil || b.ctx.Err() != nil {
++			t.Fatal("concurrent release crossed a generation")
++		}
++	}
++}
+--- /dev/null
++++ b/transport/xhttp/orbsi_test.go
+@@ -0,0 +1,57 @@
++package xhttp
++
++import (
++	"github.com/metacubex/mihomo/component/transportepoch"
++	"sync/atomic"
++	"testing"
++)
++
++func TestOrbsiXHTTP(t *testing.T) {
++	var made atomic.Int64
++	manager := func() *ReuseManager {
++		m, err := NewReuseManager(&ReuseConfig{MaxConcurrency: "2", MaxConnections: "1"}, makeTestTransportFactory(&made))
++		if err != nil {
++			t.Fatal(err)
++		}
++		return m
++	}
++	up, down := manager(), manager()
++	defer up.Close()
++	defer down.Close()
++	a := up.GetTransport().(*ReuseTransport)
++	b := down.GetTransport().(*ReuseTransport)
++	b.Close()
++	transportepoch.Advance()
++	x := up.GetTransport().(*ReuseTransport)
++	y := down.GetTransport().(*ReuseTransport)
++	if a.entry == x.entry || b.entry == y.entry || a.entry.isClosed() || !b.entry.isClosed() {
++		t.Fatal("pool rollover failed")
++	}
++	a.Close()
++	if !a.entry.isClosed() {
++		t.Fatal("drained entry still open")
++	}
++	x.Close()
++	y.Close()
++}
++
++func TestOrbsiXHTTPConcurrentRollover(t *testing.T) {
++	var made atomic.Int64
++	m, err := NewReuseManager(&ReuseConfig{MaxConcurrency: "16", MaxConnections: "1"}, makeTestTransportFactory(&made))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer m.Close()
++	for i := 0; i < 100; i++ {
++		a := m.GetTransport().(*ReuseTransport)
++		done := make(chan struct{})
++		go func() { a.Close(); close(done) }()
++		transportepoch.Advance()
++		b := m.GetTransport().(*ReuseTransport)
++		<-done
++		if a.entry == b.entry || !a.entry.isClosed() || b.entry.isClosed() {
++			t.Fatal("concurrent release crossed a generation")
++		}
++		b.Close()
++	}
++}
