@@ -5,7 +5,7 @@ members = [
   "crates/orbsi-updater",
   "crates/orbsi-ui",
 ]
-exclude = ["tools/gen-icons"]
+exclude = ["tools/gen-icons", "crates/orbsi-engine"]
 resolver = "2"
 
 [workspace.package]

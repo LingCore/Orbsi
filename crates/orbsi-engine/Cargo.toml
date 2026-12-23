@@ -1,0 +1,55 @@
+[package]
+name = "orbsi-engine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+orbsi-core = { path = "../orbsi-core" }
+concord-engine = { path = "../../target/concord-src/crates/engine", default-features = false }
+concord-common = { path = "../../target/concord-src/crates/common", default-features = false }
+concord-platform = { path = "../../target/concord-src/crates/platform" }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+concord-rules = { path = "../../target/concord-src/crates/rules" }
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+[profile.dev.package.boring-sys]
+opt-level = 0
+
+[profile.release]
+strip = true
+
+# Preserve the exact transport and runtime forks Concord was tested with.
+[patch.crates-io]
+cpufeatures = { path = "../../target/concord-src/vendor/cpufeatures" }
+gotatun = { path = "../../target/concord-src/vendor/gotatun" }
+h3 = { path = "../../target/concord-src/vendor/h3" }
+h3-quinn = { path = "../../target/concord-src/vendor/h3-quinn" }
+boring = { path = "../../target/concord-src/vendor/boring" }
+h2 = { path = "../../target/concord-src/vendor/h2" }
+tun-rs = { path = "../../target/concord-src/vendor/tun-rs" }
+quinn = { path = "../../target/concord-src/vendor/quinn" }
+quinn-proto = { path = "../../target/concord-src/vendor/quinn-proto" }
+shadowsocks = { path = "../../target/concord-src/vendor/shadowsocks" }
+mio = { path = "../../target/concord-src/vendor/mio" }
+tokio = { path = "../../target/concord-src/vendor/tokio" }
+
+rustls = { path = "../../target/concord-src/vendor/rustls" }

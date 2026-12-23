@@ -4041,8 +4041,8 @@ fn clean_profile_title(s: &str) -> String {
 }
 
 // Use an independent service on timeout. Both requests go through the named node.
-const PRIMARY_TARGET: &str = "https://www.gstatic.com/generate_204";
-const ALTERNATE_TARGET: &str = "https://cp.cloudflare.com/generate_204";
+pub const PRIMARY_TARGET: &str = "https://www.gstatic.com/generate_204";
+pub const ALTERNATE_TARGET: &str = "https://cp.cloudflare.com/generate_204";
 
 async fn probe_delay(
     http: &reqwest::Client,

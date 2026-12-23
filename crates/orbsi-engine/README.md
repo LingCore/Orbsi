@@ -1,0 +1,50 @@
+# Orbsi Engine
+
+独立 Rust 转发内核，当前在 macOS Apple Silicon 上验证。Orbsi 桌面版和 Android 客户端继续使用已校验的 Mihomo。这个实验内核没有加入权限助手的启动名单，也不会写入系统代理设置。
+
+## 运行
+
+在仓库根目录执行。主工程保留 Rust 1.98，内核使用独立工作区和锁文件，需要 Rust 1.100 或更高版本。已验证的环境为 Rust 1.100.1、Xcode 命令行工具、Python 3、CMake 3.31、Ninja 和 bsdtar。若系统缺少 CMake 和 Ninja，可以装入项目内的虚拟环境。
+
+```sh
+python3 -m venv target/engine-tools
+target/engine-tools/bin/pip install 'cmake>=3.27,<4' ninja
+python3 scripts/build-engine.py build --release
+python3 scripts/build-engine.py test
+python3 scripts/build-engine.py clippy
+```
+
+首次构建按提交号下载 Concord，校验压缩包后在 `target/concord-src` 展开。后续构建会比较本地源文件和已校验的压缩包。Cargo 以 `--locked` 运行。脚本默认用 rustup 的 stable 工具链，可用 `ORBSI_RUST_TOOLCHAIN` 指定已安装的版本。未启用可选的 Tailscale Go 桥，构建时可能出现相应提示。
+
+```sh
+engine=target/orbsi-engine/release/orbsi-engine
+"$engine" check ./profile.yaml
+"$engine" serve ./profile.yaml --port 17890
+"$engine" serve ./profile.yaml --port 17890 --ai ./ai.yaml
+```
+
+`check` 只加载配置，不启动监听。输入为本地 YAML、URI 列表或 Base64 订阅内容，每份最多 16 MiB。默认使用 Orbsi 内置分流。选项 `--profile-rules` 使用订阅规则，尚未支持任意远程规则集和动态订阅提供器，建议先由宿主展开。
+
+`serve` 显式开启仅绑定回环地址的 HTTP/SOCKS 混合端口，供本机程序联调。控制命令走标准输入，关闭输入或输入 `quit` 即退出。端口不对局域网开放，同机进程可使用它。命令行序号从 1 开始，Rust 接口的索引从 0 开始。
+
+| 命令 | 行为 |
+| --- | --- |
+| `status` | 返回流量、连接数、出口序号、规则数和分类计数，不输出原始日志 |
+| `select 2`、`select-ai 1` | 分别切换普通出口和 AI 出口 |
+| `best`、`best-ai` | 主动联网测速，最多 12 个候选、6 个并发，全部失败保留原选择 |
+| `network` | 通知网络变化，清理旧评分和 DNS 缓存。有活动连接时避免调用会全量断开的重置接口 |
+
+## 源码取舍和边界
+
+- 复用 [Concord 引擎](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/crates/engine/src/engine.rs) 的传输、路由、DNS 和用户态 TCP/IP 栈。直接调用 Rust API，省去 HTTP 控制器。保留上游校验过的依赖分支，禁用脚本、MITM 和系统校时。
+- Orbsi 的 [策略生成](../orbsi-core/src/parser/mod.rs) 负责订阅隔离、规则优先级、Fake-IP 和 AI 出口映射。只把仓库中的 MRS 快照转成内核可读的本地规则集，文件名由构建序号决定。临时运行目录在正常退出时清理。诊断只暴露稳定类别和数值。
+- 参考 [Concord 的尾延迟判断](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/crates/group/src/smart/latency.rs)，两个后端共用 [Orbsi 的近期评分](../orbsi-core/src/quality.rs)。自动选择仅考虑本轮探测成功的节点，AI 分组优先非受限地区。没有后台常驻探测。
+- [宿主管理的 TUN](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/crates/engine/src/engine/tun.rs) 通过 Unix 上的 `Kernel::start_tun` 接受已打开的设备。路由安装、物理出口绑定和 VPN 套接字保护仍由宿主负责。当前命令行不会提权或安装全机路由。Windows 服务、macOS 权限助手和 Android VpnService 尚未切换到这个后端。
+- 上游 `network_changed` 会更新网络和解析器，`reset_network` 还会关闭连接和重置会话。当前有活动流时只用前者，可能保留失效的空闲复用连接。生产切换前要在真实换网和休眠环境验证这一点。
+- `dhcp_as_system` 表示 Concord 把接口 DHCP 上游解析为系统 DNS，不能保证绑定到原接口。`rule_unreachable` 来自 Orbsi 在普通 MATCH 后保留的拒绝规则。Concord 的[路由实现](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/crates/tunnel/src/route.rs)在 UDP 候选不支持 UDP 时会继续查找，因此保留这条保护。两项差异仍需在系统 TUN 接入时复核。
+
+## 验证与授权
+
+[转发测试](tests/forward.rs) 用本机合成节点验证切换前后的连接、独立 AI 分流和拒绝路径。macOS 测试用一对 Unix 数据报套接字模拟 utun，发送真实 IPv4/UDP 和 DNS 数据，经过本地 SOCKS5 中继，再验证回包的虚拟源地址。测试不启用系统 TUN，不需要客户订阅。
+
+Orbsi Engine 使用 GPL-3.0-only。Concord 源码固定在 [75f4014f](https://github.com/concord-net/concord/tree/75f4014f32e149732979cf167485820199263400)，上游声明 GPL-3.0-or-later。参见 [Concord 许可证](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/LICENSE) 和 [第三方声明](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/THIRD_PARTY_NOTICES.md)。对应文件随源码下载保留。
