@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -22,6 +23,7 @@ func paired(m map[string]any) {
 	u, err := net.Dial("udp4", dst)
 	require(err == nil, "udp")
 	defer u.Close()
+	before := associations.Load()
 	require(probeUDP(u, 0, 0, time.Second), "warm")
 	large := make([]byte, 1000)
 	count := 72
@@ -67,6 +69,7 @@ func paired(m map[string]any) {
 		}
 		m[phase+"_slow"] = slow
 	}
+	m["associations"] = associations.Load() - before
 	barrier(tag + "-done")
 }
 
@@ -114,13 +117,18 @@ func silent(m map[string]any) {
 
 // The old TLS connection still accepts all writes, but cannot return data.
 // New connections can use the same server. No controller action is issued.
+var holdUntil atomic.Int64
+
 type returnPath struct {
 	net.Conn
 	generation uint64
 }
 
 func (c returnPath) Write(p []byte) (int, error) {
-	if c.generation != pathEpoch.Load() {
+	if suite == "flap" {
+		time.Sleep(time.Until(time.Unix(0, holdUntil.Load())))
+	}
+	if suite == "deadpool" && c.generation != pathEpoch.Load() {
 		return len(p), nil
 	}
 	return c.Conn.Write(p)
@@ -143,4 +151,96 @@ func deadPool(m map[string]any) {
 		}
 	}
 	m["new_transports"] = meter.total.Load() - before
+}
+
+// Alternate imperfect but usable paths with a persistent failure. Count real
+// associations and transports, not just control acknowledgements.
+func flap(m map[string]any) {
+	live := open(dst, 1, time.Second)
+	require(live != nil && ping(live, []byte("warm")), "tcp")
+	defer live.Close()
+	u, err := net.Dial("udp4", dst)
+	require(err == nil, "udp")
+	defer u.Close()
+	start := associations.Load()
+	phase := byte(0)
+	burst := func(n int, blocked bool) int {
+		phase++
+		blackout.Store(blocked)
+		begin := time.Now()
+		ok := 0
+		for i := 0; i < n; i++ {
+			time.Sleep(time.Until(begin.Add(time.Duration(i) * 200 * time.Millisecond)))
+			if probeUDP(u, phase, byte(i), 150*time.Millisecond) {
+				ok++
+			}
+		}
+		time.Sleep(time.Until(begin.Add(time.Duration(n) * 200 * time.Millisecond)))
+		blackout.Store(false)
+		return ok
+	}
+	m["warm"] = burst(20, false)
+	m["loss1"] = burst(8, true)
+	m["between"] = burst(5, false)
+	m["loss2"] = burst(10, true)
+	m["healthy"] = burst(20, false)
+	m["pre_cut"] = associations.Load() - start
+	pathEpoch.Add(1)
+	// The enclosing TLS gate must stay open for this UDP-only test.
+	m["first"] = burst(27, false)
+	m["first_count"] = associations.Load() - start
+	m["second_loss"] = burst(15, true)
+	m["after"] = burst(5, false)
+	m["after_count"] = associations.Load() - start
+	u.Close()
+
+	// Hold (rather than discard) encrypted replies so the original HTTP/2
+	// session can resume. Every fresh dial below also validates its exit.
+	pause := func(d, probeAt time.Duration) (bool, bool) {
+		t := time.Now()
+		p := []byte{0xaa, byte(d / time.Millisecond)}
+		holdUntil.Store(t.Add(d).UnixNano())
+		live.SetDeadline(t.Add(5 * time.Second))
+		if _, err := live.Write(p); err != nil {
+			return false, false
+		}
+		time.Sleep(time.Until(t.Add(probeAt)))
+		fresh := dialEcho(1, 2*time.Second)
+		var b [2]byte
+		_, err := io.ReadFull(live, b[:])
+		return fresh, err == nil && bytes.Equal(p, b[:])
+	}
+	baseline := meter.total.Load()
+	var held int
+	for i := 0; i < 3; i++ {
+		fresh, old := pause(1600*time.Millisecond, 1200*time.Millisecond)
+		if fresh && old {
+			held++
+		}
+	}
+	m["brief_kept"] = held
+	m["brief_new"] = meter.total.Load() - baseline
+	fresh, old := pause(2800*time.Millisecond, 2100*time.Millisecond)
+	m["long_fresh"] = fresh
+	m["long_kept"] = old
+	m["long_new"] = meter.total.Load() - baseline
+
+	// A second pause inside the cooldown, with concurrent requests.
+	holdUntil.Store(time.Now().Add(3200 * time.Millisecond).UnixNano())
+	var wg sync.WaitGroup
+	var successes atomic.Int64
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			time.Sleep(time.Duration(i) * 220 * time.Millisecond)
+			if dialEcho(1, 5*time.Second) {
+				successes.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	m["parallel_ok"] = successes.Load()
+	m["total_new"] = meter.total.Load() - baseline
+	m["original_ok"] = ping(live, []byte("final"))
 }

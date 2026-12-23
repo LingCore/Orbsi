@@ -33,6 +33,8 @@ func replay(c net.Conn) {
 
 func exercise(k *core, m map[string]any) bool {
 	switch suite {
+	case "flap":
+		flap(m)
 	case "deadpool":
 		deadPool(m)
 	case "paired", "paired3":

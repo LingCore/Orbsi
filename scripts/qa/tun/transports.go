@@ -48,7 +48,7 @@ func encrypted(proto string, ports []int) (string, func()) {
 			"certificate": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
 			"private-key": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}))}
 		b := obj{"name": name, "server": "127.0.0.1", "port": port, "udp": true, "fingerprint": hex.EncodeToString(pin[:])}
-		if (suite == "pools" || suite == "deadpool") && i == 0 {
+		if (suite == "pools" || suite == "deadpool" || suite == "flap") && i == 0 {
 			b["port"] = monitor(port)
 		}
 		if proto == "anytls" {
@@ -81,7 +81,7 @@ func encrypted(proto string, ports []int) (string, func()) {
 	// separate upstream machines. The other transports support distinct inbounds.
 	var stops []func()
 	finish := func() {
-		if suite == "pools" || suite == "deadpool" {
+		if suite == "pools" || suite == "deadpool" || suite == "flap" {
 			meter.Close()
 		}
 		for _, stop := range stops {
@@ -153,7 +153,7 @@ func monitor(port int) int {
 				}
 				defer upstream.Close()
 				var down io.Writer = c
-				if suite == "deadpool" {
+				if suite == "deadpool" || suite == "flap" {
 					// Hide ReaderFrom as well so all writes cross the fault gate.
 					down = returnPath{c, pathEpoch.Load()}
 				}

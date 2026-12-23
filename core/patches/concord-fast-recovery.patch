@@ -1,0 +1,412 @@
+--- a/crates/tunnel/src/udp/silence.rs
++++ b/crates/tunnel/src/udp/silence.rs
+@@ -1,69 +1,142 @@
+-// Sample cumulative counters on the existing one-second sweep, never per packet.
++// Sample only when the application actually sends. Never generate synthetic
++// datagrams or use idle/suspend time as evidence of a broken return path.
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::time::Instant;
++
++pub(super) struct Monitor {
++    start: Instant,
++    next: AtomicU64,
++    state: Mutex<Watch>,
++}
++
++impl Default for Monitor {
++    fn default() -> Self {
++        Self {
++            start: Instant::now(),
++            next: AtomicU64::new(0),
++            state: Mutex::default(),
++        }
++    }
++}
++
++impl Monitor {
++    pub(super) fn stalled(&self, upload: &AtomicU64, download: &AtomicU64) -> bool {
++        if download.load(Ordering::Relaxed) == 0 {
++            return false;
++        }
++        let now = self.start.elapsed().as_millis() as u64;
++        if now < self.next.load(Ordering::Relaxed) {
++            return false;
++        }
++        let Ok(mut state) = self.state.try_lock() else {
++            return false;
++        };
++        if now < self.next.load(Ordering::Relaxed) {
++            return false;
++        }
++        self.next.store(now + 100, Ordering::Relaxed);
++        let down = download.load(Ordering::Relaxed);
++        state.observe(now, upload.load(Ordering::Relaxed), down)
++            && download.load(Ordering::Relaxed) == down
++    }
++}
++
+ #[derive(Default)]
+-pub(super) struct Watch {
++struct Watch {
++    last: u64,
+     up: u64,
+     down: u64,
++    healthy_since: Option<u64>,
++    last_progress: u64,
+     replies: u8,
+-    missed: u8,
++    misses: u8,
++    cautious_until: u64,
+ }
+
+ impl Watch {
+-    pub(super) fn stalled(&mut self, up: u64, down: u64) -> bool {
+-        let sent = up != self.up;
+-        let received = down != self.down;
+-        (self.up, self.down) = (up, down);
+-        if !sent {
+-            // Do not charge idle time or suspend gaps to the peer.
+-            self.missed = 0;
++    fn observe(&mut self, now: u64, up: u64, down: u64) -> bool {
++        let sent = self.up != up;
++        let reply = self.down != down;
++        let gap = now - self.last;
++        (self.last, self.up, self.down) = (now, up, down);
++        if !sent || gap > 1250 {
++            self.healthy_since = None;
+             self.replies = 0;
+-        } else if received {
+-            self.replies = (self.replies + 1).min(3);
+-            self.missed = 0;
+-        } else if self.replies == 3 {
+-            self.missed = self.missed.saturating_add(1);
+-        } else {
+-            self.replies = 0;
++            self.misses = 0;
++            return false;
+         }
+-        // A fresh association must demonstrate two-way traffic all over
+-        // again. A persistent failure cannot cause a redial loop.
+-        self.missed >= 5
+-    }
+-
+-    pub(super) fn unchanged(&self, down: u64) -> bool {
+-        self.down == down
++        if reply {
++            if self.misses != 0 && now - self.last_progress >= 600 {
++                // Recent burst loss or irregular replies: require more evidence.
++                self.cautious_until = now + 3000;
++            }
++            self.healthy_since.get_or_insert(now);
++            self.last_progress = now;
++            self.replies = self.replies.saturating_add(1);
++            self.misses = 0;
++            return false;
++        }
++        self.misses = self.misses.saturating_add(1);
++        let armed = self.replies >= 3
++            && self
++                .healthy_since
++                .is_some_and(|t| self.last_progress - t >= 1800);
++        let quiet = now - self.last_progress;
++        // Fast for a steady stream, conservative for sparse or lossy traffic.
++        armed
++            && self.misses >= 5
++            && (quiet >= 5000 || (self.misses >= 8 && quiet >= 1900 && now >= self.cautious_until))
+     }
+ }
+
+ #[cfg(test)]
+ mod tests {
+-    use super::Watch;
++    use super::*;
++
++    fn warm() -> Watch {
++        let mut w = Watch::default();
++        for i in 1..=16 {
++            assert!(!w.observe(i * 200, i, i));
++        }
++        w
++    }
+
+     #[test]
+-    fn one_way_and_idle_are_not_faults() {
+-        let mut watch = Watch::default();
+-        for i in 1..100 {
+-            assert!(!watch.stalled(i, 0));
++    fn idle_one_way_and_backpressure_do_not_trigger() {
++        let mut w = Watch::default();
++        for i in 1..=50 {
++            assert!(!w.observe(i * 200, i, 0));
+         }
+-        for i in 100..104 {
+-            assert!(!watch.stalled(i, i));
++        let mut w = warm();
++        for i in 17..=50 {
++            assert!(!w.observe(i * 200 + 5000, i, 16));
+         }
+-        assert!(!watch.stalled(103, 103));
+-        for i in 104..150 {
+-            assert!(!watch.stalled(i, 103));
++        let mut w = warm();
++        for i in 17..=50 {
++            assert!(!w.observe(i * 200, 16, 16));
+         }
+     }
+
+     #[test]
+-    fn brief_loss_resets_and_late_reply_vetoes_retirement() {
+-        let mut watch = Watch::default();
+-        for i in 1..8 {
+-            assert!(!watch.stalled(i, i.min(3)));
++    fn bidirectional_then_silent() {
++        let mut w = warm();
++        for i in 17..26 {
++            assert!(!w.observe(i * 200, i, 16));
+         }
+-        for i in 8..13 {
+-            assert!(!watch.stalled(i, 4));
++        assert!(w.observe(5200, 26, 16));
++    }
++
++    #[test]
++    fn a_late_reply_and_repeated_bursts_defer_recovery() {
++        let mut w = warm();
++        for i in 17..26 {
++            assert!(!w.observe(i * 200, i, 16));
+         }
+-        assert!(watch.stalled(13, 4));
+-        assert!(watch.unchanged(4));
+-        assert!(!watch.unchanged(5));
++        assert!(!w.observe(5200, 26, 17));
++        for i in 27..41 {
++            assert!(!w.observe(i * 200, i, 17));
++        }
++        assert!(!w.observe(8200, 41, 18));
+     }
+ }
+--- a/crates/tunnel/src/udp/mod.rs
++++ b/crates/tunnel/src/udp/mod.rs
+@@ -410,7 +410,7 @@
+     registration: Registration,
+     reply: SessionReply,
+     first_target: SocketAddr,
+-    silence: Mutex<silence::Watch>,
++    silence: silence::Monitor,
+     restore: Restores,
+     /// `None` once the session has retired in `UdpNat::end_session`, rejecting late bindings.
+     flows: Mutex<Option<HashMap<FlowId, Weak<Flow>>>>,
+@@ -862,7 +862,7 @@
+             registration: inner.table.register(record, 0),
+             reply: SessionReply::Shared(ArcSwap::from_pointee(client)),
+             first_target: "1.1.1.1:53".parse().unwrap(),
+-            silence: Mutex::default(),
++            silence: silence::Monitor::default(),
+             restore: Restores::default(),
+             flows: Mutex::new(Some(HashMap::new())),
+             last_active: AtomicU32::new(0),
+--- a/crates/tunnel/src/udp/session.rs
++++ b/crates/tunnel/src/udp/session.rs
+@@ -193,7 +193,7 @@
+         registration,
+         reply,
+         first_target: spec.target.addr,
+-        silence: Mutex::default(),
++        silence: silence::Monitor::default(),
+         restore: Restores::default(),
+         flows: Mutex::new(Some(HashMap::new())),
+         last_active: AtomicU32::new(now),
+--- a/crates/tunnel/src/udp/sweep.rs
++++ b/crates/tunnel/src/udp/sweep.rs
+@@ -39,36 +39,14 @@
+             }
+             keep
+         });
+-        let mut stalled = Vec::new();
+         let expired_sessions: Vec<_> = nat
+             .slots
+             .iter()
+             .filter_map(|slot| {
+                 let session = slot.value().ready()?;
+-                if idle(&session.last_active, &session.idle) {
+-                    return Some(session.clone());
+-                }
+-                let record = &session.registration.tracked().record;
+-                if !record.direct
+-                    && lock(&session.silence).stalled(
+-                        record.upload.load(Ordering::Relaxed),
+-                        record.download.load(Ordering::Relaxed),
+-                    )
+-                {
+-                    stalled.push(session.clone());
+-                }
+-                None
++                idle(&session.last_active, &session.idle).then(|| session.clone())
+             })
+             .collect();
+-        // Release map guards before touching a slot or any of its flows.
+-        for session in stalled {
+-            let record = &session.registration.tracked().record;
+-            if lock(&session.silence).unchanged(record.download.load(Ordering::Relaxed)) {
+-                session.end(ConnEnd::new(EndReason::Timeout));
+-                nat.end_session(&session);
+-                session.close();
+-            }
+-        }
+         finish_expired(expired_flows, expired_sessions);
+         nat.forget_departed();
+
+--- a/crates/tunnel/src/udp/nat.rs
++++ b/crates/tunnel/src/udp/nat.rs
+@@ -57,6 +57,8 @@
+     pub(super) slots: DashMap<SessionKey, SessionSlot>,
+     /// Counts the idle sweep's ticks.
+     pub(super) clock: AtomicU32,
++    // Only failed associations enter this bounded cooldown table.
++    retried: Mutex<HashMap<SessionKey, Instant>>,
+     pub(crate) drained: Notify,
+     pub(super) scanning: AtomicBool,
+     #[cfg(test)]
+@@ -86,6 +88,7 @@
+             recency: Mutex::default(),
+             slots: DashMap::default(),
+             clock: AtomicU32::default(),
++            retried: Mutex::default(),
+             drained: Notify::new(),
+             scanning: AtomicBool::default(),
+             #[cfg(test)]
+@@ -97,7 +100,23 @@
+         ConnectionMemory::new(open, self.flows.len(), self.slots.len())
+     }
+
++    fn stalled(&self, session: &Session) -> bool {
++        let record = &session.registration.tracked().record;
++        if record.direct || !session.silence.stalled(&record.upload, &record.download) {
++            return false;
++        }
++        let mut retried = lock(&self.retried);
++        let now = Instant::now();
++        retried.retain(|_, deadline| *deadline > now);
++        if retried.contains_key(&session.key) || retried.len() >= 256 {
++            return false;
++        }
++        retried.insert(session.key.clone(), now + Duration::from_secs(15));
++        true
++    }
++
+     pub(crate) fn retire_ready(&self) {
++        lock(&self.retried).clear();
+         // A stale UDP route can keep receiving outgoing packets indefinitely.
+         // Drop all map guards before teardown, which takes the same slot locks.
+         let sessions: Vec<_> = self.slots.iter()
+@@ -317,7 +336,21 @@
+             }
+         }
+     };
+-    deliver(inner, &known, payload, reply);
++    if let Some((session, target)) = known.ready_or_queue(inner.nat.now(), payload.as_slice()) {
++        if inner.nat.stalled(&session)
++            && let Some(runtime) = inner.runtime_for(flow.inbound.kind)
++        {
++            // No packet was sent on the stale route. Pass ownership to the
++            // normal setup path once; never replay previously sent payloads.
++            session.end(ConnEnd::new(EndReason::Timeout));
++            inner.nat.end_session(&session);
++            session.close();
++            start_flow(inner, runtime, scope.cloned(), id, flow.meta(), payload, reply.clone());
++            return;
++        }
++        session.update_reply(reply);
++        send(inner, &session, payload, target);
++    }
+     lease.keep(id, known);
+ }
+
+--- a/crates/transport/src/h2io/drive.rs
++++ b/crates/transport/src/h2io/drive.rs
+@@ -23,6 +23,7 @@
+     base: Instant,
+     last_ms: AtomicU64,
+     pending_ms: AtomicU64,
++    probing: AtomicBool,
+     ended: AtomicBool,
+     closing: AtomicBool,
+     signal: tokio::sync::Notify,
+@@ -35,6 +36,7 @@
+             base: Instant::now(),
+             last_ms: AtomicU64::new(0),
+             pending_ms: AtomicU64::new(0),
++            probing: AtomicBool::new(false),
+             ended: AtomicBool::new(false),
+             closing: AtomicBool::new(false),
+             signal: tokio::sync::Notify::new(),
+@@ -97,7 +99,17 @@
+         }
+     }
+
++    // Soft cutoff for lending, not a deadline for live streams. An idle
++    // socket, slow application or delayed write without a PING is not enough.
++    pub(crate) fn unresponsive(&self) -> bool {
++        let ms = self.pending_ms.load(Ordering::Relaxed);
++        ms != 0
++            && self.probing.load(Ordering::Acquire)
++            && self.base.elapsed() >= Duration::from_millis(ms + 1800)
++    }
++
+     fn touch(&self) {
++        self.probing.store(false, Ordering::Release);
+         self.pending_ms.store(0, Ordering::Relaxed);
+         let ms = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
+         self.last_ms.store(ms, Ordering::Relaxed);
+@@ -251,6 +263,9 @@
+         let Some(pings) = pings.as_mut() else {
+             continue;
+         };
++        if on_demand {
++            activity.probing.store(true, Ordering::Release);
++        }
+         let ping = pings.ping(h2::Ping::opaque());
+         tokio::pin!(ping);
+         // Chromium's CheckPingStatus: the session is dead once nothing has been read for the hung
+--- a/crates/transport/src/gun/mod.rs
++++ b/crates/transport/src/gun/mod.rs
+@@ -52,6 +52,7 @@
+     opts: GrpcOptions,
+     dial: DialFn,
+     pool: Mutex<Vec<Arc<ClientSlot>>>,
++    retry_after: Mutex<Option<tokio::time::Instant>>,
+     tasks: Tasks,
+     windows: Option<concord_common::H2WindowLimit>,
+ }
+@@ -69,6 +70,7 @@
+             opts,
+             dial,
+             pool: Mutex::new(Vec::new()),
++            retry_after: Mutex::new(None),
+             tasks,
+             windows,
+         })
+@@ -94,6 +96,22 @@
+     fn pick(&self) -> (Arc<ClientSlot>, StreamGuard) {
+         let mut pool = lock(&self.pool);
+         pool.retain(|slot| !slot.is_dead());
++        // Only divert a new dial after an unanswered health check. Existing
++        // streams retain their slot and keep the full HTTP/2 grace period.
++        if self.default_pool() && self.opts.ping_interval == 0 {
++            pool.retain(|slot| {
++                if !slot.activity().is_some_and(|a| a.unresponsive()) {
++                    return true;
++                }
++                let now = tokio::time::Instant::now();
++                let mut retry = lock(&self.retry_after);
++                if retry.is_some_and(|deadline| now < deadline) {
++                    return true;
++                }
++                *retry = Some(now + Duration::from_secs(10));
++                false
++            });
++        }
+         let available = pool
+             .iter()
+             .filter(|slot| slot.has_capacity())

@@ -631,7 +631,7 @@ func main() {
 	if suite == "compare" || suite == "silent" || suite == "recovery" || suite == "rebind" || suite == "weak" || suite == "pools" || suite == "turnover" {
 		protocols = "anytls,grpc,xhttp"
 	}
-	if suite == "paired" || suite == "paired3" || suite == "deadpool" || suite == "endurance" || suite == "overnight" || suite == "power" {
+	if suite == "paired" || suite == "paired3" || suite == "deadpool" || suite == "flap" || suite == "endurance" || suite == "overnight" || suite == "power" {
 		protocols = "grpc"
 	}
 	for _, proto := range strings.Split(protocols, ",") {
@@ -656,11 +656,11 @@ func compare(profile string, engines []string) {
 	defer os.Remove("config.yaml")
 	if previous == "yes" {
 		engines = []string{"previous", "rust", "mihomo", "mihomo", "rust", "previous"}
-		if suite == "deadpool" || suite == "silent" || suite == "soak" || suite == "rebind" {
+		if suite == "deadpool" || suite == "flap" || suite == "silent" || suite == "soak" || suite == "rebind" {
 			engines = engines[:3]
 		}
 	}
-	if (suite == "deadpool" || suite == "silent" || suite == "recovery" || suite == "rebind") && previous == "" || suite == "power" || suite == "endurance" || suite == "weak" {
+	if (suite == "deadpool" || suite == "flap" || suite == "silent" || suite == "recovery" || suite == "rebind") && previous == "" || suite == "power" || suite == "endurance" || suite == "weak" {
 		engines = []string{"rust", "mihomo"}
 	}
 	if suite == "endurance" || suite == "overnight" {

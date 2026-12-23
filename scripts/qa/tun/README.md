@@ -26,11 +26,12 @@ SUITE=base scripts/qa/tun/build.sh
 - `rebind` 在旧 UDP 回程失效后，对同一目标用旧套接字和新源端口并行观察 5 秒，逐次交替发包。可指定 QA_PREVIOUS，每个内核在各协议上各跑一次。
 - `endurance` 对 gRPC 连续运行，每个内核 6 分钟，原 TCP、UDP 套接字始终不变。每 250 ms 回显，每 2.5 秒发换网通知、切出口并核对新流和 DNS，每 15 秒记录 tick、进程 CPU 毫秒、RSS KiB 和 FD 数。默认依次运行两端。同包分开执行时在启动前用 `adb shell run-as dev.orbsi.tunqa` 在应用私有 files 目录创建空文件 `rust-only` 或 `mihomo-only`。
 - `silent` 不发换网通知，先做短暂停顿再让旧 UDP 关联持续失效。`deadpool` 在 gRPC 的加密层外丢弃原连接的回程，允许新连接，两组可用 QA_PREVIOUS 做三方对照。
+- `flap` 测 gRPC 反复抖动。在一条 UDP 关联上制造 1.6 秒与 2 秒的短暂中断，再让旧回程失效，恢复后测试 3 秒丢包。对 TLS 回程用延迟放行模拟三次 1.6 秒停顿和一次 2.8 秒停顿，再在 3.2 秒停顿期间分批发起 12 个请求。核对新建关联数、底层连接数及原流回显。
 - `paired` 和 `paired3` 必须传 QA_PREVIOUS。按下文执行来宾脚本，六轮各跑 UDP 独立丢包、并行 TCP 丢包两个阶段。来宾对参考端返回的大包使用固定计数规则，每个方向固定延迟 30 ms。保留脚本输出并核对每个阶段，paired 每 72 次请求丢 6 个大包，paired3 每 100 次请求丢 3 个大包。
 - `overnight` 必须配合下文的独立双机运行器。每边保持一个进程 8 小时，证书和测试端连接期限均为 10 小时。
 - `weak` 和 `power` 使用下文的来宾脚本，分别模拟弱网和 Android Doze。两项及 endurance 只比较当前 Rust 与 Mihomo。
 
-三方比较可在构建 QA 包时用 `QA_PREVIOUS` 指定自己预先编译的旧版 ARM64 `tun_qa` 可执行文件，支持绝对路径或仓库相对路径。除 turnover 和 rebind 外，三方比较运行顺序改为旧版、新版、Mihomo、Mihomo、新版、旧版，soak、rebind、silent 和 deadpool 只取前三次。详见[复测记录](LIFECYCLE.md)。
+三方比较可在构建 QA 包时用 `QA_PREVIOUS` 指定自己预先编译的旧版 ARM64 `tun_qa` 可执行文件，支持绝对路径或仓库相对路径。除 turnover 和 rebind 外，三方比较运行顺序改为旧版、新版、Mihomo、Mihomo、新版、旧版，soak、rebind、silent、flap 和 deadpool 只取前三次。详见[复测记录](LIFECYCLE.md)。
 
 ## 执行和回收
 
@@ -79,4 +80,4 @@ python3 scripts/qa/tun/overnight.py "$apk" "$digest" "$PWD/target/night-full"
 - network_ok 是收到换网命令回执，network_kept 是旧流回显。故障注入让当前出口拒收新连接，再由测试驱动显式切到第二出口，recovery_ms 从发出切换命令至新出口确认，不包括自动发现故障。select 测 24 次交替切换的控制回执。churn 另测 24 次，每次检查切换、新连接节点标识和原流回显。reject 检查目的规则拒绝且回环服务端没有收到连接。stop_ms 包含进程清理和等待退出。
 - 原始结果只保存固定类别和数字，不采集配置、地址、凭据、流量内容或原始内核日志。独立 APK 没有生产 App 的 VPN 底层套接字保护和全局路由职责，不能作为正式版本安装。
 
-见[同条件丢包与静默恢复](STALLS.md)、[首次对照](RESULTS.md)、[生命周期复测](LIFECYCLE.md)和[断流恢复实测](RECOVERY.md)。
+见[快速恢复与防抖](FAST_RECOVERY.md)、[同条件丢包与静默恢复](STALLS.md)、[首次对照](RESULTS.md)、[生命周期复测](LIFECYCLE.md)和[断流恢复实测](RECOVERY.md)。
