@@ -26,6 +26,7 @@ const dst = "192.0.2.9:19441"
 
 var libs, secret, protocol string
 var suite = "base"
+var previous string
 var output *os.File
 var start = time.Now()
 
@@ -148,10 +149,11 @@ type core struct {
 	done   chan error
 }
 
-func spawn(rust bool) *core {
+func spawn(name string) *core {
+	rust := name != "mihomo"
 	var cmd *exec.Cmd
 	if rust {
-		cmd = exec.Command(libs + "/librust.so")
+		cmd = exec.Command(libs + "/lib" + name + ".so")
 		cmd.Stdin = os.Stdin
 	} else {
 		cmd = exec.Command(libs+"/libmihomo.so", "-d", ".", "-f", "config.yaml")
@@ -411,15 +413,12 @@ func soak(k *core, m map[string]any) {
 	m["fd_end"] = fd
 }
 
-func run(rust bool, index int) {
-	name := "mihomo"
-	if rust {
-		name = "rust"
-	}
+func run(name string, index int) {
+	rust := name != "mihomo"
 	m := map[string]any{"engine": name, "round": index, "protocol": protocol}
 	record(map[string]any{"protocol": protocol, "starting": name, "t": elapsed(start)})
 	t := time.Now()
-	k := spawn(rust)
+	k := spawn(name)
 	defer func() { t := time.Now(); m["stop"] = k.stop(); m["stop_ms"] = elapsed(t); record(m) }()
 	for {
 		select {
@@ -448,6 +447,26 @@ func run(rust bool, index int) {
 			m["status_failed"] = true
 			return
 		}
+	}
+	if suite == "turnover" {
+		// Exercise the UDP scanner in every process, without a bulk transfer
+		// or a fixed delay between the last switch and shutdown.
+		stream := open(dst, 1, time.Second)
+		if stream == nil {
+			m["no_stream"] = true
+			return
+		}
+		defer stream.Close()
+		if udp, err := net.Dial("udp4", dst); err == nil {
+			m["udp_ok"] = ping(udp, []byte("warm"))
+			udp.Close()
+		}
+		switches(k, m, stream)
+		return
+	}
+	if suite == "pools" {
+		checkPool(k, m)
+		return
 	}
 	if suite == "soak" {
 		soak(k, m)
@@ -499,7 +518,16 @@ func run(rust bool, index int) {
 	m["transfer_cpu_ms"] = cpu3 - cpu2
 	m["load_rss_kib"] = rss3
 	m["fd_load"] = fd3
-	t = time.Now()
+	switches(k, m, stream)
+	stream.Close()
+	time.Sleep(2 * time.Second)
+	_, rss4, fd4 := k.stats()
+	m["end_rss_kib"] = rss4
+	m["fd_end"] = fd4
+}
+
+func switches(k *core, m map[string]any, stream net.Conn) {
+	t := time.Now()
 	m["network_ok"] = k.action(true, 1)
 	m["network_ms"] = elapsed(t)
 	m["network_kept"] = ping(stream, []byte("path"))
@@ -528,7 +556,8 @@ func run(rust bool, index int) {
 	if c != nil {
 		c.Close()
 	}
-	m["churn"] = distribution(12, func(i int) bool {
+	m["select"] = distribution(24, func(i int) bool { return k.action(false, 1+i%2) })
+	m["churn"] = distribution(24, func(i int) bool {
 		id := 1 + i%2
 		if !k.action(false, id) {
 			return false
@@ -540,11 +569,6 @@ func run(rust bool, index int) {
 		probe.Close()
 		return ping(stream, []byte("survive"))
 	})
-	stream.Close()
-	time.Sleep(2 * time.Second)
-	_, rss4, fd4 := k.stats()
-	m["end_rss_kib"] = rss4
-	m["fd_end"] = fd4
 }
 func main() {
 	libs = os.Args[1]
@@ -568,31 +592,37 @@ func main() {
 	_, err := rand.Read(key)
 	require(err == nil, "entropy")
 	secret = hex.EncodeToString(key)
-	if suite == "base" {
+	if suite == "base" || suite == "compare" || suite == "turnover" {
 		protocol = "socks5"
-		compare(base, []bool{true, false, false, true, false, true, true, false})
-		return
+		compare(base, []string{"rust", "mihomo", "mihomo", "rust", "mihomo", "rust", "rust", "mihomo"})
+		if suite == "base" {
+			return
+		}
 	}
 	if suite == "soak" {
 		protocol = "grpc"
 		raw, finish := encrypted(protocol, ports)
 		require(raw != "", "reference")
 		defer finish()
-		compare(raw, []bool{true, false})
+		compare(raw, []string{"rust", "mihomo"})
 		return
 	}
-	for _, proto := range strings.Split(suite, ",") {
+	protocols := suite
+	if suite == "compare" || suite == "pools" || suite == "turnover" {
+		protocols = "anytls,grpc,xhttp"
+	}
+	for _, proto := range strings.Split(protocols, ",") {
 		protocol = proto
 		raw, finish := encrypted(proto, ports)
 		if raw == "" {
 			record(map[string]any{"protocol": proto, "error": "server_start"})
 			continue
 		}
-		compare(raw, []bool{true, false, false, true})
+		compare(raw, []string{"rust", "mihomo", "mihomo", "rust"})
 		finish()
 	}
 }
-func compare(profile string, order []bool) {
+func compare(profile string, engines []string) {
 	writeFile("profile.yaml", []byte(profile))
 	defer os.Remove("profile.yaml")
 	cmd := exec.Command(libs+"/librust.so", "prepare")
@@ -601,8 +631,29 @@ func compare(profile string, order []bool) {
 	require(err == nil && len(cfg) > 100, "prepare")
 	writeFile("config.yaml", cfg)
 	defer os.Remove("config.yaml")
-	for i, rust := range order {
-		run(rust, i+1)
-		time.Sleep(500 * time.Millisecond)
+	if previous == "yes" {
+		engines = []string{"previous", "rust", "mihomo", "mihomo", "rust", "previous"}
+		if suite == "soak" {
+			engines = engines[:3]
+		}
+	}
+	pause := 500 * time.Millisecond
+	if suite == "turnover" {
+		pause = 150 * time.Millisecond
+		engines = []string{"rust", "mihomo", "mihomo", "rust"}
+		if previous == "yes" {
+			// Balance position across all six permutations.
+			engines = []string{
+				"previous", "rust", "mihomo", "mihomo", "rust", "previous",
+				"rust", "mihomo", "previous", "previous", "mihomo", "rust",
+				"mihomo", "previous", "rust", "rust", "previous", "mihomo",
+			}
+		} else {
+			engines = append(engines, engines...)
+		}
+	}
+	for i, name := range engines {
+		run(name, i+1)
+		time.Sleep(pause)
 	}
 }

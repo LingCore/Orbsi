@@ -18,6 +18,16 @@ SOURCE = TARGET / "concord-src"
 ARCHIVE = TARGET / f"concord-{REV[:8]}.tar.gz"
 
 
+def tree(base):
+    files = {}
+    for file in base.rglob("*"):
+        if file.is_symlink():
+            raise SystemExit("Unexpected symlink in Concord source")
+        if file.is_file():
+            files[file.relative_to(base)] = hashlib.sha256(file.read_bytes()).digest()
+    return files
+
+
 def prepare():
     TARGET.mkdir(exist_ok=True)
     if not ARCHIVE.exists():
@@ -44,18 +54,21 @@ def prepare():
                 shutil.copyfileobj(src, out)
             if entry.mode & 0o111:
                 dest.chmod(0o755)
+        patch = ["git", "apply", "--no-index", "--whitespace=error",
+                 str(ROOT / "core/patches/concord-lifecycle.patch")]
+        pristine = tree(root)
+        subprocess.run(patch, cwd=root, check=True)
+        if SOURCE.is_symlink():
+            raise SystemExit("Unexpected Concord source symlink")
         if not SOURCE.exists():
             root.rename(SOURCE)
         else:
-            def tree(base):
-                files = {}
-                for file in base.rglob("*"):
-                    if file.is_symlink():
-                        raise SystemExit("Unexpected symlink in Concord source")
-                    if file.is_file():
-                        files[file.relative_to(base)] = hashlib.sha256(file.read_bytes()).digest()
-                return files
-            if SOURCE.is_symlink() or tree(root) != tree(SOURCE):
+            # Migrate only the exact pinned, unmodified upstream checkout.
+            cached = tree(SOURCE)
+            if cached == pristine:
+                subprocess.run(patch, cwd=SOURCE, check=True)
+                cached = tree(SOURCE)
+            if tree(root) != cached:
                 raise SystemExit(f"Concord source changed, inspect {SOURCE} before rebuilding")
 
 

@@ -309,8 +309,9 @@ impl Kernel {
     pub async fn select(&mut self, ai: bool, index: usize) -> Result<()> {
         let outlet = self.outlet(ai)?;
         let name = outlet.nodes.get(index).ok_or(Error::Selection)?;
+        // Only the host owns the durable choice. This profile is discarded on shutdown.
         self.engine
-            .select(&outlet.group, &name.name)
+            .select_transient(&outlet.group, &name.name)
             .await
             .map_err(|_| Error::Selection)?;
         Ok(())
@@ -390,10 +391,11 @@ impl Kernel {
             node.delay = NodeDelay::default();
         }
 
-        if self.engine.connections().is_empty() {
+        if self.engine.open_connection_count() == 0 {
             self.engine.reset_network()
         } else {
-            self.engine.network_changed()
+            self.engine.network_changed();
+            self.engine.retire_sessions();
         }
     }
     pub fn status(&self) -> Status {
@@ -422,7 +424,7 @@ impl Kernel {
             selected: index(&self.daily),
             selected_ai: self.ai.as_ref().and_then(index),
             running: self.engine.is_running(),
-            connections: self.engine.connections().len(),
+            connections: self.engine.open_connection_count(),
             uploaded,
             downloaded,
             rules: self.engine.rules().len(),
@@ -472,10 +474,17 @@ mod tests {
   - {name: never-export-g, type: vless, server: 127.0.0.1, port: 34101, uuid: 00000000-0000-4000-8000-000000000001, tls: true, network: grpc, grpc-opts: {grpc-service-name: test}}
   - {name: never-export-x, type: vless, server: 127.0.0.1, port: 34102, uuid: 00000000-0000-4000-8000-000000000002, tls: true, network: xhttp, xhttp-opts: {mode: stream-up, path: /test}}
 "#;
-        let k = Kernel::load(fixture, &settings, None).await.unwrap();
+        let mut k = Kernel::load(fixture, &settings, None).await.unwrap();
         let home = k._home.path().to_owned();
         assert_eq!(k.status().nodes, 3);
         assert_eq!(k.status().selected, Some(1));
+        let header = home.join("accepted.json");
+        let before = std::fs::read(&header).unwrap();
+        k.select(false, 1).await.unwrap();
+        assert!(k.select(false, 3).await.is_err());
+        k.network_changed();
+        assert_eq!(k.status().selected, Some(2));
+        assert!(std::fs::read(header).unwrap() == before);
         let data = serde_json::to_string(&k.status()).unwrap();
         for token in ["never-export", "127.0.0.1", "synthetic"] {
             assert!(!data.contains(token))

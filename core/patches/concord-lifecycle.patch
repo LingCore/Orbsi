@@ -1,0 +1,398 @@
+--- a/crates/common/src/outbound.rs
++++ b/crates/common/src/outbound.rs
+@@ -200,6 +200,9 @@
+
+     fn reset_sessions(&self) {}
+
++    /// Stop lending old transports after a link hint. Let outstanding users finish.
++    fn retire_sessions(&self) {}
++
+     /// The device's network changed under the core, or the TUN came up and sockets opened before
+     /// it would follow its routes. A node that keeps sockets of its own (Tailscale) opens its UDP
+     /// sockets again; `reset_sessions` comes too, for pooled sessions.
+--- a/crates/engine/src/engine/proxies.rs
++++ b/crates/engine/src/engine/proxies.rs
+@@ -87,8 +87,27 @@
+         // Saved and put in force by a task that outlives its caller, so no pick is saved
+         // without being in force.
+         let committed = self
+-            .hand_over(async move { Ok(engine.commit_selection(origin, &group, &proxy).await) })
++            .hand_over(async move {
++                Ok(engine.commit_selection(origin, &group, &proxy, true).await)
++            })
+             .await??;
++        Self::finish_selection(committed).await
++    }
++
++    /// No file to commit for a host-owned ephemeral pick. The last await before
++    /// publication acquires the intent lock, so no detached writer is needed.
++    pub async fn select_transient(
++        &self,
++        group: &str,
++        proxy: &str,
++    ) -> Result<Selected, SelectFailure> {
++        let committed = self
++            .commit_selection(Origin::Host, group, proxy, false)
++            .await?;
++        Self::finish_selection(committed).await
++    }
++
++    async fn finish_selection(committed: Committed) -> Result<Selected, SelectFailure> {
+         let Committed {
+             outbounds,
+             staged,
+@@ -112,6 +131,7 @@
+         origin: Origin,
+         group: &str,
+         proxy: &str,
++        persist: bool,
+     ) -> Result<Committed, SelectFailure> {
+         let mut accepted = match self.profile_controller.load(Ordering::Relaxed) {
+             true => None,
+@@ -119,7 +139,9 @@
+         };
+         let outbounds = self.outbounds().ok_or(SelectError::NoGroup)?;
+         let prepared = outbounds.prepare_selection(group, proxy)?;
+-        if let Some(target) = accepted.as_deref_mut().and_then(Option::as_mut) {
++        if persist
++            && let Some(target) = accepted.as_deref_mut().and_then(Option::as_mut)
++        {
+             let mut header = target.header.clone();
+             if proxy.is_empty() {
+                 header.selection.remove(group);
+@@ -143,7 +165,11 @@
+                 },
+             );
+         }
+-        let file = self.selected_file.record(group, proxy);
++        let file = if persist {
++            self.selected_file.record(group, proxy)
++        } else {
++            None
++        };
+         Ok(Committed {
+             outbounds,
+             staged,
+--- a/crates/engine/src/engine.rs
++++ b/crates/engine/src/engine.rs
+@@ -626,6 +626,18 @@
+         }
+     }
+
++    /// Count without taking a snapshot of every connection.
++    pub fn open_connection_count(&self) -> usize {
++        self.table.len()
++    }
++
++    /// Detach reusable transports without aborting live streams.
++    pub fn retire_sessions(&self) {
++        if let Some(outbounds) = self.outbounds() {
++            outbounds.retire_sessions();
++        }
++    }
++
+     /// `handleResetNetwork`: connections over a network the device has left would
+     /// hang until TCP gives up on them, the probes among them, so the epoch moves.
+     pub fn reset_network(&self) {
+--- a/crates/group/src/outbounds.rs
++++ b/crates/group/src/outbounds.rs
+@@ -479,6 +479,10 @@
+         }
+         cache.selection_version = sel_ver;
+         changed
++    }
++
++    pub fn retire_sessions(&self) {
++        self.each_leaf(|outbound| outbound.retire_sessions());
+     }
+
+     pub fn reset_sessions(&self) {
+--- a/crates/proxy/src/anytls/mod.rs
++++ b/crates/proxy/src/anytls/mod.rs
+@@ -123,6 +123,10 @@
+     ) -> io::Result<Arc<dyn PacketSession>> {
+         let stream = self.open_stream(cx, &uot::destination(UOT_VERSION)).await?;
+         uot::session(stream, UOT_VERSION, hint, &self.pool.tasks)
++    }
++
++    fn retire_sessions(&self) {
++        self.pool.retire_sessions();
+     }
+
+     fn reset_sessions(&self) {
+--- a/crates/proxy/src/anytls/pool.rs
++++ b/crates/proxy/src/anytls/pool.rs
+@@ -1,4 +1,4 @@
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, Instant};
+
+@@ -22,6 +22,7 @@
+ #[derive(Default)]
+ struct Live {
+     resets: Resets,
++    retired: HashSet<u64>,
+     idle: Vec<(ClientSession, Instant)>,
+     sessions: HashMap<u64, ClientSession>,
+ }
+@@ -96,6 +97,11 @@
+     pub(super) fn return_idle(&self, seq: u64) {
+         let mut all = lock(&self.all);
+         if let Some(session) = all.sessions.get(&seq).filter(|s| !s.is_closed()).cloned() {
++            if all.retired.contains(&seq) {
++                drop(all);
++                session.close();
++                return;
++            }
+             all.idle.push((session, Instant::now()));
+         }
+     }
+@@ -103,13 +109,28 @@
+     pub(super) fn gone(&self, seq: u64) {
+         let mut all = lock(&self.all);
+         all.idle.retain(|(session, _)| session.client_seq() != seq);
++        all.retired.remove(&seq);
+         all.sessions.remove(&seq);
++    }
++
++    pub(super) fn retire_sessions(&self) {
++        let idle = {
++            let mut all = lock(&self.all);
++            all.resets.bump();
++            all.retired = all.sessions.keys().copied().collect();
++            std::mem::take(&mut all.idle)
++        };
++        // close() calls gone(), which takes the same mutex.
++        for (session, _) in idle {
++            session.close();
++        }
+     }
+
+     pub(super) fn close_all(&self) {
+         let sessions: Vec<_> = {
+             let mut all = lock(&self.all);
+             all.resets.bump();
++            all.retired.clear();
+             all.idle.clear();
+             all.sessions.drain().map(|(_, session)| session).collect()
+         };
+--- a/crates/proxy/src/smux.rs
++++ b/crates/proxy/src/smux.rs
+@@ -70,6 +70,10 @@
+
+     fn dials_here(&self, network: Network) -> bool {
+         network == Network::Udp && self.only_tcp && self.inner.dials_here(network)
++    }
++
++    fn retire_sessions(&self) {
++        self.inner.retire_sessions();
+     }
+
+     fn reset_sessions(&self) {
+--- a/crates/proxy/src/trojan.rs
++++ b/crates/proxy/src/trojan.rs
+@@ -112,6 +112,10 @@
+
+     fn underlay(&self) -> concord_common::Underlay<'_> {
+         self.link.egress.underlay()
++    }
++
++    fn retire_sessions(&self) {
++        self.link.stack.retire_sessions();
+     }
+
+     fn reset_sessions(&self) {
+--- a/crates/proxy/src/vless/mod.rs
++++ b/crates/proxy/src/vless/mod.rs
+@@ -87,6 +87,10 @@
+
+     fn underlay(&self) -> concord_common::Underlay<'_> {
+         self.link.egress.underlay()
++    }
++
++    fn retire_sessions(&self) {
++        self.link.stack.retire_sessions();
+     }
+
+     fn reset_sessions(&self) {
+--- a/crates/proxy/src/vmess/mod.rs
++++ b/crates/proxy/src/vmess/mod.rs
+@@ -70,6 +70,10 @@
+
+     fn underlay(&self) -> concord_common::Underlay<'_> {
+         self.link.egress.underlay()
++    }
++
++    fn retire_sessions(&self) {
++        self.link.stack.retire_sessions();
+     }
+
+     fn reset_sessions(&self) {
+--- a/crates/transport/src/gun/mod.rs
++++ b/crates/transport/src/gun/mod.rs
+@@ -72,6 +72,12 @@
+             tasks,
+             windows,
+         })
++    }
++
++    pub(crate) fn retire_sessions(&self) {
++        // Each active body holds its slot until the stream ends.
++        let pooled = std::mem::take(&mut *lock(&self.pool));
++        drop(pooled);
+     }
+
+     pub(crate) fn reset_sessions(&self) {
+@@ -157,7 +163,7 @@
+             .body(())
+             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+         let (response, send) = sender.send_request(request, false).map_err(h2_io_error)?;
+-        let body = H2Body::new(send, Incoming::Response(response)).holding(guard);
++        let body = H2Body::new(send, Incoming::Response(response)).holding((guard, slot));
+         Ok(gun_framed(body))
+     }
+ }
+--- a/crates/transport/src/lib.rs
++++ b/crates/transport/src/lib.rs
+@@ -208,6 +208,16 @@
+         self.layers.is_empty()
+     }
+
++    pub fn retire_sessions(&self) {
++        for layer in &self.layers {
++            match layer {
++                Layer::Grpc(client) => client.retire_sessions(),
++                Layer::Xhttp(client) => client.retire_sessions(),
++                _ => {}
++            }
++        }
++    }
++
+     pub fn reset_sessions(&self) {
+         for layer in &self.layers {
+             match layer {
+--- a/crates/transport/src/xhttp/mod.rs
++++ b/crates/transport/src/xhttp/mod.rs
+@@ -188,6 +188,15 @@
+             Mode::StreamOne => self.dial_stream_one(scope).await,
+             Mode::StreamUp => self.dial_stream_up(scope).await,
+             Mode::PacketUp => self.dial_packet_up(scope).await,
++        }
++    }
++
++    pub fn retire_sessions(&self) {
++        if let Some(manager) = &self.up.manager {
++            manager.retire();
++        }
++        if let Some(manager) = self.down.as_ref().and_then(|d| d.manager.as_ref()) {
++            manager.retire();
+         }
+     }
+
+--- a/crates/transport/src/xhttp/transport.rs
++++ b/crates/transport/src/xhttp/transport.rs
+@@ -327,6 +327,17 @@
+             maker,
+             entries: Mutex::new(Vec::new()),
+         })
++    }
++
++    pub fn retire(&self) {
++        let entries = std::mem::take(&mut *lock(&self.entries));
++        for entry in entries {
++            // release() closes a spent entry on its last lease.
++            entry.left_requests.store(0, Ordering::SeqCst);
++            if entry.open_usage.load(Ordering::SeqCst) == 0 {
++                entry.close();
++            }
++        }
+     }
+
+     pub fn close(&self) {
+--- a/crates/tunnel/src/runtime.rs
++++ b/crates/tunnel/src/runtime.rs
+@@ -377,6 +377,7 @@
+
+     pub fn clear(&self) {
+         self.inner.runtime.store(None);
++        self.inner.nat.drained.notify_one();
+     }
+
+     pub fn runtime(&self) -> Option<Arc<Runtime>> {
+--- a/crates/tunnel/src/udp/nat.rs
++++ b/crates/tunnel/src/udp/nat.rs
+@@ -57,6 +57,7 @@
+     pub(super) slots: DashMap<SessionKey, SessionSlot>,
+     /// Counts the idle sweep's ticks.
+     pub(super) clock: AtomicU32,
++    pub(crate) drained: Notify,
+     pub(super) scanning: AtomicBool,
+     #[cfg(test)]
+     pub(super) before_plain_publish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+@@ -85,6 +86,7 @@
+             recency: Mutex::default(),
+             slots: DashMap::default(),
+             clock: AtomicU32::default(),
++            drained: Notify::new(),
+             scanning: AtomicBool::default(),
+             #[cfg(test)]
+             before_plain_publish: Mutex::default(),
+@@ -152,6 +154,9 @@
+             }
+         }
+         session.inner.close();
++        if self.slots.is_empty() {
++            self.drained.notify_one();
++        }
+     }
+
+     pub(super) fn get_or_create_flow(
+--- a/crates/tunnel/src/udp/sweep.rs
++++ b/crates/tunnel/src/udp/sweep.rs
+@@ -15,7 +15,17 @@
+     let nat = &inner.nat;
+     let mut tick = tokio::time::interval(TICK);
+     loop {
+-        tick.tick().await;
++        // A drain wake must never advance the coarse idle clock.
++        tokio::select! {
++            _ = tick.tick() => {}
++            _ = nat.drained.notified() => {
++                if stop_if_empty(nat) {
++                    nat.forget_departed();
++                    return;
++                }
++                continue;
++            }
++        }
+         let now = nat.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+         let idle = |since: &AtomicU32, limit: &AtomicU32| {
+             now.wrapping_sub(since.load(Ordering::Relaxed)) >= limit.load(Ordering::Relaxed)
+@@ -40,14 +50,20 @@
+         finish_expired(expired_flows, expired_sessions);
+         nat.forget_departed();
+
+-        let empty = || nat.flows.is_empty() && nat.slots.is_empty();
+-        if empty() {
+-            nat.scanning.store(false, Ordering::Release);
+-            if empty() || nat.scanning.swap(true, Ordering::AcqRel) {
+-                return;
+-            }
++        if stop_if_empty(nat) {
++            return;
+         }
+     }
++}
++
++// Recheck after releasing ownership in case a new flow raced the last removal.
++fn stop_if_empty(nat: &UdpNat) -> bool {
++    let empty = || nat.flows.is_empty() && nat.slots.is_empty();
++    if !empty() {
++        return false;
++    }
++    nat.scanning.store(false, Ordering::Release);
++    empty() || nat.scanning.swap(true, Ordering::AcqRel)
+ }
+
+ pub(super) fn finish_expired(

@@ -14,7 +14,7 @@ python3 scripts/build-engine.py test
 python3 scripts/build-engine.py clippy
 ```
 
-首次构建按提交号下载 Concord，校验压缩包后在 `target/concord-src` 展开。后续构建会比较本地源文件和已校验的压缩包。Cargo 以 `--locked` 运行。脚本默认用 rustup 的 stable 工具链，可用 `ORBSI_RUST_TOOLCHAIN` 指定已安装的版本。未启用可选的 Tailscale Go 桥，构建时可能出现相应提示。
+首次构建按提交号下载 Concord，校验压缩包后应用 [Orbsi 生命周期补丁](../../core/patches/concord-lifecycle.patch)。旧的 `target/concord-src` 只有与原始归档完全一致时才会自动打补丁。每次复用都与重新解包、打补丁后的源码逐文件比对。Cargo 以 `--locked` 运行。脚本默认用 rustup 的 stable 工具链，可用 `ORBSI_RUST_TOOLCHAIN` 指定已安装的版本。未启用可选的 Tailscale Go 桥，构建时可能出现相应提示。
 
 ```sh
 engine=target/orbsi-engine/release/orbsi-engine
@@ -40,7 +40,9 @@ engine=target/orbsi-engine/release/orbsi-engine
 - Orbsi 的 [策略生成](../orbsi-core/src/parser/mod.rs) 负责订阅隔离、规则优先级、Fake-IP 和 AI 出口映射。只把仓库中的 MRS 快照转成内核可读的本地规则集，文件名由构建序号决定。临时运行目录在正常退出时清理。诊断只暴露稳定类别和数值。
 - 参考 [Concord 的尾延迟判断](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/crates/group/src/smart/latency.rs)，两个后端共用 [Orbsi 的近期评分](../orbsi-core/src/quality.rs)。自动选择仅考虑本轮探测成功的节点，AI 分组优先非受限地区。没有后台常驻探测。
 - [宿主管理的 TUN](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/crates/engine/src/engine/tun.rs) 通过 Unix 上的 `Kernel::start_tun` 接受已打开的设备。路由安装、物理出口绑定和 VPN 套接字保护仍由宿主负责。当前命令行不会提权或安装全机路由。Windows 服务、macOS 权限助手和 Android VpnService 尚未切换到这个后端。
-- 上游 `network_changed` 会更新网络和解析器，`reset_network` 还会关闭连接和重置会话。当前有活动流时只用前者，可能保留失效的空闲复用连接。生产切换前要在真实换网和休眠环境验证这一点。
+- 临时配置的节点选择由宿主保存。内核保留组校验、发布锁、探测与变更事件，切换时跳过临时目录里的选择写回。普通切换可继续复用健康的连接。
+- 收到换网通知且存在活动流时，先刷新解析器，再让 AnyTLS、gRPC、XHTTP 停止借出旧连接。空闲连接直接释放，在用连接随最后一个使用者退出。无活动流时沿用上游全量重置。该策略不负责迁移已失效的 TCP 流，其他协议和外层多路复用仍需分别验证。
+- UDP 会话排空或运行时清理时唤醒扫描器，复查流表和会话表后退出。正常空闲计时和关闭宽限期不变。参见 [Android TUN 实测](../../scripts/qa/tun/LIFECYCLE.md)。
 - `dhcp_as_system` 表示 Concord 把接口 DHCP 上游解析为系统 DNS，不能保证绑定到原接口。`rule_unreachable` 来自 Orbsi 在普通 MATCH 后保留的拒绝规则。Concord 的[路由实现](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/crates/tunnel/src/route.rs)在 UDP 候选不支持 UDP 时会继续查找，因此保留这条保护。两项差异仍需在系统 TUN 接入时复核。
 
 ## 验证与授权

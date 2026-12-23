@@ -10,11 +10,13 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -42,6 +44,9 @@ func encrypted(proto string, ports []int) (string, func()) {
 			"certificate": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
 			"private-key": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}))}
 		b := obj{"name": name, "server": "127.0.0.1", "port": port, "udp": true, "fingerprint": hex.EncodeToString(pin[:])}
+		if suite == "pools" && i == 0 {
+			b["port"] = monitor(port)
+		}
 		if proto == "anytls" {
 			a["type"] = "anytls"
 			a["users"] = obj{"test": secret}
@@ -72,6 +77,9 @@ func encrypted(proto string, ports []int) (string, func()) {
 	// separate upstream machines. The other transports support distinct inbounds.
 	var stops []func()
 	finish := func() {
+		if suite == "pools" {
+			meter.Close()
+		}
 		for _, stop := range stops {
 			stop()
 		}
@@ -108,4 +116,88 @@ func encrypted(proto string, ports []int) (string, func()) {
 	}
 	profile, _ := json.Marshal(obj{"proxies": client, "proxy-groups": []obj{{"name": "Orbsi", "type": "select", "proxies": []string{"test1", "test2"}}}, "rules": []string{"IP-CIDR,192.0.2.20/32,REJECT,no-resolve", "MATCH,Orbsi"}})
 	return string(profile), finish
+}
+
+// Count real upstream TCP sockets only in the dedicated pool suite. The relay
+// forwards opaque bytes without terminating TLS or affecting timed benchmarks.
+type counter struct {
+	net.Listener
+	total, active atomic.Int64
+}
+
+var meter *counter
+
+func monitor(port int) int {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	require(err == nil, "relay")
+	m := &counter{Listener: ln}
+	meter = m
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			m.total.Add(1)
+			m.active.Add(1)
+			go func() {
+				defer m.active.Add(-1)
+				defer c.Close()
+				upstream, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
+				if err != nil {
+					return
+				}
+				defer upstream.Close()
+				go func() { io.Copy(c, upstream); c.Close() }()
+				io.Copy(upstream, c)
+			}()
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func checkPool(k *core, m map[string]any) {
+	live := open(dst, 1, time.Second)
+	if live == nil {
+		m["no_stream"] = true
+		return
+	}
+	defer live.Close()
+	m["parallel"] = concurrent()
+	time.Sleep(250 * time.Millisecond)
+	m["before"] = meter.active.Load()
+	m["network_ok"] = k.action(true, 1)
+	time.Sleep(250 * time.Millisecond)
+	m["held"] = meter.active.Load()
+	before := meter.total.Load()
+	next := open(dst, 1, time.Second)
+	m["fresh"] = next != nil
+	m["accepted"] = meter.total.Load() - before
+	m["kept"] = ping(live, []byte("old"))
+	live.Close()
+	time.Sleep(250 * time.Millisecond)
+	m["released"] = meter.active.Load()
+	if next != nil {
+		m["next_kept"] = ping(next, []byte("new"))
+		// Keep this stream across repeated link hints. Other streams must
+		// dial a new transport each time without retaining all old pools.
+		before = meter.total.Load()
+		m["cycles"] = distribution(12, func(i int) bool {
+			if !k.action(true, 1) {
+				return false
+			}
+			c := open(dst, 1, time.Second)
+			if c == nil {
+				return false
+			}
+			c.Close()
+			return ping(next, []byte{byte(i), 0x5a})
+		})
+		m["cycle_accepts"] = meter.total.Load() - before
+		time.Sleep(250 * time.Millisecond)
+		m["cycle_held"] = meter.active.Load()
+		next.Close()
+		time.Sleep(250 * time.Millisecond)
+		m["cycle_released"] = meter.active.Load()
+	}
 }
