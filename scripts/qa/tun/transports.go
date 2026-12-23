@@ -27,7 +27,11 @@ func encrypted(proto string, ports []int) (string, func()) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require(err == nil, "key")
 	now := time.Now()
-	cert := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), DNSNames: []string{"local.invalid"}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	validFor := time.Hour
+	if suite == "overnight" {
+		validFor = 10 * time.Hour
+	}
+	cert := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(validFor), DNSNames: []string{"local.invalid"}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
 	require(err == nil, "cert")
 	pin := sha256.Sum256(der)
@@ -44,7 +48,7 @@ func encrypted(proto string, ports []int) (string, func()) {
 			"certificate": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
 			"private-key": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}))}
 		b := obj{"name": name, "server": "127.0.0.1", "port": port, "udp": true, "fingerprint": hex.EncodeToString(pin[:])}
-		if suite == "pools" && i == 0 {
+		if (suite == "pools" || suite == "deadpool") && i == 0 {
 			b["port"] = monitor(port)
 		}
 		if proto == "anytls" {
@@ -77,7 +81,7 @@ func encrypted(proto string, ports []int) (string, func()) {
 	// separate upstream machines. The other transports support distinct inbounds.
 	var stops []func()
 	finish := func() {
-		if suite == "pools" {
+		if suite == "pools" || suite == "deadpool" {
 			meter.Close()
 		}
 		for _, stop := range stops {
@@ -118,7 +122,7 @@ func encrypted(proto string, ports []int) (string, func()) {
 	return string(profile), finish
 }
 
-// Count real upstream TCP sockets only in the dedicated pool suite. The relay
+// Count upstream TCP sockets only in dedicated pool tests. The relay
 // forwards opaque bytes without terminating TLS or affecting timed benchmarks.
 type counter struct {
 	net.Listener
@@ -148,7 +152,12 @@ func monitor(port int) int {
 					return
 				}
 				defer upstream.Close()
-				go func() { io.Copy(c, upstream); c.Close() }()
+				var down io.Writer = c
+				if suite == "deadpool" {
+					// Hide ReaderFrom as well so all writes cross the fault gate.
+					down = returnPath{c, pathEpoch.Load()}
+				}
+				go func() { io.Copy(down, upstream); c.Close() }()
 				io.Copy(upstream, c)
 			}()
 		}

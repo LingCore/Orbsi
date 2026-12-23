@@ -14,7 +14,7 @@ python3 scripts/build-engine.py test
 python3 scripts/build-engine.py clippy
 ```
 
-首次构建按提交号下载 Concord，校验压缩包后依次应用 [Orbsi 生命周期补丁](../../core/patches/concord-lifecycle.patch)和 [UDP 换网补丁](../../core/patches/concord-udp-roam.patch)。只有当 `target/concord-src` 逐文件匹配原始归档或已知的中间阶段时才会自动升级。每次复用都与重新解包、打补丁后的源码逐文件比对。Cargo 以 `--locked` 运行。脚本默认用 rustup 的 stable 工具链，可用 `ORBSI_RUST_TOOLCHAIN` 指定已安装的版本。未启用可选的 Tailscale Go 桥，构建时可能出现相应提示。
+首次构建按提交号下载 Concord，校验压缩包后依次应用 [Orbsi 生命周期补丁](../../core/patches/concord-lifecycle.patch)、[UDP 换网补丁](../../core/patches/concord-udp-roam.patch)和[静默断流补丁](../../core/patches/concord-stalls.patch)。只有当 `target/concord-src` 逐文件匹配原始归档或已知的中间阶段时才会自动升级。每次复用都与重新解包、打补丁后的源码逐文件比对。Cargo 以 `--locked` 运行。脚本默认用 rustup 的 stable 工具链，可用 `ORBSI_RUST_TOOLCHAIN` 指定已安装的版本。未启用可选的 Tailscale Go 桥，构建时可能出现相应提示。
 
 ```sh
 engine=target/orbsi-engine/release/orbsi-engine
@@ -41,7 +41,7 @@ engine=target/orbsi-engine/release/orbsi-engine
 - 参考 [Concord 的尾延迟判断](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/crates/group/src/smart/latency.rs)，两个后端共用 [Orbsi 的近期评分](../orbsi-core/src/quality.rs)。自动选择仅考虑本轮探测成功的节点，AI 分组优先非受限地区。没有后台常驻探测。
 - [宿主管理的 TUN](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/crates/engine/src/engine/tun.rs) 通过 Unix 上的 `Kernel::start_tun` 接受已打开的设备。路由安装、物理出口绑定和 VPN 套接字保护仍由宿主负责。当前命令行不会提权或安装全机路由。Windows 服务、macOS 权限助手和 Android VpnService 尚未切换到这个后端。
 - 临时配置的节点选择由宿主保存。内核保留组校验、发布锁、探测与变更事件，切换时跳过临时目录里的选择写回。普通切换可继续复用健康的连接。
-- 收到换网通知且存在活动流时，先刷新解析器，再让 AnyTLS、gRPC、XHTTP 停止借出旧连接。空闲连接直接释放，在用连接随最后一个使用者退出。随后同步拆除已建立的 UDP 映射，下一包触发重新关联，原 TCP 流不受这一步影响。仅在确认换网或需要重建链路时通知，普通节点选择不会拆除 UDP 会话。无活动流时沿用上游全量重置。该策略不负责迁移已失效的 TCP 流，其他协议和外层多路复用仍需分别验证。
+- 收到换网通知且存在活动流时，先刷新解析器，再让 AnyTLS、gRPC、XHTTP 停止借出旧连接。空闲连接直接释放，在用连接随最后一个使用者退出。随后同步拆除已建立的 UDP 映射，下一包触发重新关联，原 TCP 流不受这一步影响。仅在确认换网或需要重建链路时通知，普通节点选择不会拆除 UDP 会话。无活动流时沿用上游全量重置。没有换网通知时，UDP 扫描器只对已连续双向通信后持续有发无收的代理会话做局部回收。gRPC 默认在写后长时间无读时按需探测 HTTP/2 连接，已配置周期探测的节点沿用原参数。详见[实测与限制](../../scripts/qa/tun/STALLS.md)。该策略不负责迁移已失效的 TCP 流，其他协议和外层多路复用仍需分别验证。
 - UDP 会话排空或运行时清理时唤醒扫描器，复查流表和会话表后退出。正常空闲计时和关闭宽限期不变。参见 [Android TUN 实测](../../scripts/qa/tun/LIFECYCLE.md)。
 - `dhcp_as_system` 表示 Concord 把接口 DHCP 上游解析为系统 DNS，不能保证绑定到原接口。`rule_unreachable` 来自 Orbsi 在普通 MATCH 后保留的拒绝规则。Concord 的[路由实现](https://github.com/concord-net/concord/blob/75f4014f32e149732979cf167485820199263400/crates/tunnel/src/route.rs)在 UDP 候选不支持 UDP 时会继续查找，因此保留这条保护。两项差异仍需在系统 TUN 接入时复核。
 

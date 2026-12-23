@@ -68,7 +68,9 @@ func serve(c net.Conn, id byte) {
 	defer c.Close()
 	epoch := pathEpoch.Load()
 	c.SetDeadline(time.Now().Add(90 * time.Second))
-	if suite == "endurance" {
+	if suite == "overnight" {
+		c.SetDeadline(time.Now().Add(10 * time.Hour))
+	} else if suite == "endurance" {
 		c.SetDeadline(time.Now().Add(15 * time.Minute))
 	}
 	var b [260]byte
@@ -105,6 +107,7 @@ func serve(c net.Conn, id byte) {
 		if err != nil {
 			return
 		}
+		associations.Add(1)
 		defer u.Close()
 		p := u.LocalAddr().(*net.UDPAddr).Port
 		c.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, byte(p >> 8), byte(p)})
@@ -301,6 +304,9 @@ func distribution(n int, test func(int) bool) map[string]any {
 	if len(samples) > 0 {
 		stats["p50_us"] = samples[(len(samples)-1)/2]
 		stats["p95_us"] = samples[(len(samples)*95-1)/100]
+		if len(samples) >= 100 {
+			stats["p99_us"] = samples[(len(samples)*99-1)/100]
+		}
 	}
 	return stats
 }
@@ -606,7 +612,7 @@ func main() {
 	_, err := rand.Read(key)
 	require(err == nil, "entropy")
 	secret = hex.EncodeToString(key)
-	if suite == "base" || suite == "recovery" || suite == "rebind" || suite == "compare" || suite == "turnover" {
+	if suite == "base" || suite == "silent" || suite == "recovery" || suite == "rebind" || suite == "compare" || suite == "turnover" {
 		protocol = "socks5"
 		compare(base, []string{"rust", "mihomo", "mihomo", "rust", "mihomo", "rust", "rust", "mihomo"})
 		if suite == "base" {
@@ -622,10 +628,10 @@ func main() {
 		return
 	}
 	protocols := suite
-	if suite == "compare" || suite == "recovery" || suite == "rebind" || suite == "weak" || suite == "pools" || suite == "turnover" {
+	if suite == "compare" || suite == "silent" || suite == "recovery" || suite == "rebind" || suite == "weak" || suite == "pools" || suite == "turnover" {
 		protocols = "anytls,grpc,xhttp"
 	}
-	if suite == "endurance" || suite == "power" {
+	if suite == "paired" || suite == "paired3" || suite == "deadpool" || suite == "endurance" || suite == "overnight" || suite == "power" {
 		protocols = "grpc"
 	}
 	for _, proto := range strings.Split(protocols, ",") {
@@ -650,20 +656,23 @@ func compare(profile string, engines []string) {
 	defer os.Remove("config.yaml")
 	if previous == "yes" {
 		engines = []string{"previous", "rust", "mihomo", "mihomo", "rust", "previous"}
-		if suite == "soak" || suite == "rebind" {
+		if suite == "deadpool" || suite == "silent" || suite == "soak" || suite == "rebind" {
 			engines = engines[:3]
 		}
 	}
-	if (suite == "recovery" || suite == "rebind") && previous == "" || suite == "power" || suite == "endurance" || suite == "weak" {
+	if (suite == "deadpool" || suite == "silent" || suite == "recovery" || suite == "rebind") && previous == "" || suite == "power" || suite == "endurance" || suite == "weak" {
 		engines = []string{"rust", "mihomo"}
 	}
-	if suite == "endurance" {
+	if suite == "endurance" || suite == "overnight" {
 		// Optional marker for two concurrent disposable guests, same APK.
 		if _, err := os.Stat("rust-only"); err == nil {
 			engines = []string{"rust"}
 		} else if _, err := os.Stat("mihomo-only"); err == nil {
 			engines = []string{"mihomo"}
 		}
+	}
+	if suite == "overnight" {
+		require(len(engines) == 1, "one engine per guest")
 	}
 	pause := 500 * time.Millisecond
 	if suite == "turnover" {

@@ -25,9 +25,12 @@ SUITE=base scripts/qa/tun/build.sh
 - `recovery` 对四种协议先按固定序号丢弃 10% 的 UDP 回包，再模拟旧回程不可达、双出口故障、备用出口先恢复、原出口恢复和被测进程暂停。可传入旧版做三方比较。默认 R M 各一次。
 - `rebind` 在旧 UDP 回程失效后，对同一目标用旧套接字和新源端口并行观察 5 秒，逐次交替发包。可指定 QA_PREVIOUS，每个内核在各协议上各跑一次。
 - `endurance` 对 gRPC 连续运行，每个内核 6 分钟，原 TCP、UDP 套接字始终不变。每 250 ms 回显，每 2.5 秒发换网通知、切出口并核对新流和 DNS，每 15 秒记录 tick、进程 CPU 毫秒、RSS KiB 和 FD 数。默认依次运行两端。同包分开执行时在启动前用 `adb shell run-as dev.orbsi.tunqa` 在应用私有 files 目录创建空文件 `rust-only` 或 `mihomo-only`。
+- `silent` 不发换网通知，先做短暂停顿再让旧 UDP 关联持续失效。`deadpool` 在 gRPC 的加密层外丢弃原连接的回程，允许新连接，两组可用 QA_PREVIOUS 做三方对照。
+- `paired` 和 `paired3` 必须传 QA_PREVIOUS。按下文执行来宾脚本，六轮各跑 UDP 独立丢包、并行 TCP 丢包两个阶段。来宾对参考端返回的大包使用固定计数规则，每个方向固定延迟 30 ms。保留脚本输出并核对每个阶段，paired 每 72 次请求丢 6 个大包，paired3 每 100 次请求丢 3 个大包。
+- `overnight` 必须配合下文的独立双机运行器。每边保持一个进程 8 小时，证书和测试端连接期限均为 10 小时。
 - `weak` 和 `power` 使用下文的来宾脚本，分别模拟弱网和 Android Doze。两项及 endurance 只比较当前 Rust 与 Mihomo。
 
-三方比较可在构建 QA 包时用 `QA_PREVIOUS` 指定自己预先编译的旧版 ARM64 `tun_qa` 可执行文件，支持绝对路径或仓库相对路径。除 turnover 和 rebind 外，三方比较运行顺序改为旧版、新版、Mihomo、Mihomo、新版、旧版，soak 和 rebind 只取前三次。详见[复测记录](LIFECYCLE.md)。
+三方比较可在构建 QA 包时用 `QA_PREVIOUS` 指定自己预先编译的旧版 ARM64 `tun_qa` 可执行文件，支持绝对路径或仓库相对路径。除 turnover 和 rebind 外，三方比较运行顺序改为旧版、新版、Mihomo、Mihomo、新版、旧版，soak、rebind、silent 和 deadpool 只取前三次。详见[复测记录](LIFECYCLE.md)。
 
 ## 执行和回收
 
@@ -46,14 +49,27 @@ adb -s "$ANDROID_SERIAL" uninstall dev.orbsi.tunqa
 
 ### 来宾故障注入
 
-仅在名为 OrbsiTunIsolated 或 OrbsiTunControl 的一次性 AOSP 模拟器中运行。使用新安装的 QA 包，保持 Wi-Fi 和移动数据关闭。两套负载分别构建和安装。先在来宾用 `adb root` 切换测试镜像的 adbd，等待设备就绪。确保 ACTIVATE_VPN 已授权。用下面的命令代替上面的 am start，脚本负责启动并与程序同步。
+仅在名为 OrbsiTunIsolated 或 OrbsiTunControl 的一次性 AOSP 模拟器中运行。使用新安装的 QA 包，保持 Wi-Fi 和移动数据关闭。各套负载分别构建和安装。先在来宾用 `adb root` 切换测试镜像的 adbd，等待设备就绪。确保 ACTIVATE_VPN 已授权。用下面的命令代替上面的 am start，脚本负责启动并与程序同步。
 
 ```sh
-# suite 与构建 QA 包时的 SUITE 相同，只能为 weak 或 power
+# suite 与构建 QA 包时的 SUITE 相同，只能为 weak、paired、paired3 或 power
 adb -s "$ANDROID_SERIAL" shell sh -s -- "$suite" < scripts/qa/tun/guest-faults.sh
 ```
 
 脚本只接受来宾固定的故障步骤。弱网仅对来宾 lo 上两个参考服务端 TCP 端口使用 NetEm，单向 30 ± 8 ms 和 3% 随机丢包，中途改为 100% 丢包，恢复后删除临时队列。保留输出的累计包数和丢包数，可验证实际注入。若镜像关闭了深度空闲，脚本会临时打开并在退出时恢复。Doze 通过来宾熄屏、模拟拔电和强制深度空闲进入 IDLE，等待 8 秒后解除，再检查 ACTIVE。脚本退出后仍需确认 files/exit 和指标。若调试中断，直接销毁该一次性虚拟机。
+
+### 一次性过夜任务
+
+在 macOS 上配置 ANDROID_HOME 和 ANDROID_USER_HOME，用 `SUITE=overnight scripts/qa/tun/build.sh` 构建。运行器使用本地 Android 35 default ARM64 镜像，在全新的输出目录内创建两个临时 AVD，分别使用 5572、5574。端口占用、身份不符、已有 VPN 或来宾无线网络未关闭时停止。保持外接卷在线，账户保持登录。正在测试时用 caffeinate 临时防止系统空闲睡眠，不修改电源偏好。进程退出后自动释放。
+
+```sh
+apk="$PWD/target/tun-qa.apk"
+digest=$(shasum -a 256 "$apk" | cut -d' ' -f1)
+python3 scripts/qa/tun/overnight.py "$apk" "$digest" "$PWD/target/night-smoke" --smoke
+python3 scripts/qa/tun/overnight.py "$apk" "$digest" "$PWD/target/night-full"
+```
+
+默认立即运行，可传带 UTC 偏移量的 `--at` ISO 日期时间。预演 65 秒。正式测试每秒检查原 TCP、UDP，每 30 秒切换和验证 DNS、新连接，每分钟采样一次。status.json 只在两端完成全部检查后写 passed。原始聚合计数与每分钟的 CPU、RSS、FD 数在 rust.jsonl 和 mihomo.jsonl。到期超过一小时才唤醒会记录 missed，停顿超过 5 秒会中止，避免用补跑掩盖休眠。
 
 ## 测量方法
 
@@ -63,4 +79,4 @@ adb -s "$ANDROID_SERIAL" shell sh -s -- "$suite" < scripts/qa/tun/guest-faults.s
 - network_ok 是收到换网命令回执，network_kept 是旧流回显。故障注入让当前出口拒收新连接，再由测试驱动显式切到第二出口，recovery_ms 从发出切换命令至新出口确认，不包括自动发现故障。select 测 24 次交替切换的控制回执。churn 另测 24 次，每次检查切换、新连接节点标识和原流回显。reject 检查目的规则拒绝且回环服务端没有收到连接。stop_ms 包含进程清理和等待退出。
 - 原始结果只保存固定类别和数字，不采集配置、地址、凭据、流量内容或原始内核日志。独立 APK 没有生产 App 的 VPN 底层套接字保护和全局路由职责，不能作为正式版本安装。
 
-见[首次对照](RESULTS.md)、[生命周期复测](LIFECYCLE.md)和[断流恢复实测](RECOVERY.md)。
+见[同条件丢包与静默恢复](STALLS.md)、[首次对照](RESULTS.md)、[生命周期复测](LIFECYCLE.md)和[断流恢复实测](RECOVERY.md)。

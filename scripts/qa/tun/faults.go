@@ -33,9 +33,15 @@ func replay(c net.Conn) {
 
 func exercise(k *core, m map[string]any) bool {
 	switch suite {
+	case "deadpool":
+		deadPool(m)
+	case "paired", "paired3":
+		paired(m)
+	case "silent":
+		silent(m)
 	case "power", "weak":
 		adverse(k, m)
-	case "endurance":
+	case "endurance", "overnight":
 		endurance(k, m)
 	case "rebind":
 		rebind(k, m)
@@ -157,8 +163,14 @@ func endurance(k *core, m map[string]any) {
 		return
 	}
 	defer udp.Close()
-	const ticks = 1440
-	const step = 250 * time.Millisecond
+	ticks, step, rotate, sampleEvery := 1440, 250*time.Millisecond, 10, 60
+	if suite == "overnight" {
+		ticks, step, rotate, sampleEvery = 8*3600, time.Second, 30, 60
+		if _, err := os.Stat("smoke"); err == nil {
+			ticks, sampleEvery = 65, 5
+		}
+	}
+	m["ticks"] = ticks
 	t := time.Now()
 	base, _, _ := k.stats()
 	var tcpOK, udpOK, dnsOK, fresh, acks, late int
@@ -174,16 +186,21 @@ func endurance(k *core, m map[string]any) {
 		time.Sleep(time.Until(target))
 		if time.Since(target) > step {
 			late++
+			// A suspended guest cannot make up missed heartbeats in a burst.
+			if suite == "overnight" && time.Since(target) > 5*time.Second {
+				m["interrupted"] = true
+				break
+			}
 		}
-		if i%10 == 0 {
-			id := 1 + i/10%2
+		if i%rotate == 0 {
+			id := 1 + i/rotate%2
 			if k.action(true, id) && k.action(false, id) {
 				acks++
 			}
 			if dialEcho(byte(id), time.Second) {
 				fresh++
 			}
-			if dns(i / 10) {
+			if dns(i / rotate) {
 				dnsOK++
 			}
 		}
@@ -193,10 +210,10 @@ func endurance(k *core, m map[string]any) {
 		if probeUDP(udp, byte(i>>8), byte(i), 200*time.Millisecond) {
 			udpOK++
 		}
-		if i%60 == 0 {
+		if i%sampleEvery == 0 {
 			sample(i)
 		}
-		if time.Since(t) > 400*time.Second {
+		if time.Since(t) > time.Duration(ticks)*step+40*time.Second {
 			break
 		}
 	}

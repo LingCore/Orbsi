@@ -1,0 +1,339 @@
+--- a/crates/transport/src/h2io/drive.rs
++++ b/crates/transport/src/h2io/drive.rs
+@@ -22,6 +22,7 @@
+ pub struct Activity {
+     base: Instant,
+     last_ms: AtomicU64,
++    pending_ms: AtomicU64,
+     ended: AtomicBool,
+     closing: AtomicBool,
+     signal: tokio::sync::Notify,
+@@ -33,6 +34,7 @@
+         Arc::new(Activity {
+             base: Instant::now(),
+             last_ms: AtomicU64::new(0),
++            pending_ms: AtomicU64::new(0),
+             ended: AtomicBool::new(false),
+             closing: AtomicBool::new(false),
+             signal: tokio::sync::Notify::new(),
+@@ -81,7 +83,22 @@
+         }
+     }
+
++    // Arm once per unanswered burst, using the connection's existing driver.
++    pub(super) fn wrote(&self) {
++        if self.pending_ms.load(Ordering::Relaxed) == 0 {
++            let ms = self.base.elapsed().as_millis() as u64 + 1;
++            if self
++                .pending_ms
++                .compare_exchange(0, ms, Ordering::Relaxed, Ordering::Relaxed)
++                .is_ok()
++            {
++                self.signal.notify_one();
++            }
++        }
++    }
++
+     fn touch(&self) {
++        self.pending_ms.store(0, Ordering::Relaxed);
+         let ms = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
+         self.last_ms.store(ms, Ordering::Relaxed);
+     }
+@@ -116,7 +133,16 @@
+     ping_interval: Option<Duration>,
+ ) -> io::Result<(SendRequest<Bytes>, Arc<Activity>)> {
+     let activity = Activity::new();
+-    let ping_interval = ping_interval.filter(|interval| !interval.is_zero());
++    if ping_interval == Some(Duration::ZERO) {
++        // No periodic keepalives. Only a Gun writer can arm a delayed check.
++        let (sender, conn) = stamped_handshake(builder, io, &activity).await?;
++        let owned = activity.clone();
++        tasks.spawn(async move {
++            let _end = EndOnDrop(owned.clone());
++            drive_checked(conn, &owned, true).await;
++        });
++        return Ok((sender, activity));
++    }
+     let (sender, conn) = match ping_interval {
+         Some(_) => stamped_handshake(builder, io, &activity).await?,
+         None => handshake_split(builder, io).await?,
+@@ -176,12 +202,17 @@
+ ) {
+     activity.touch();
+     tasks.spawn(async move {
+-        drive_checked(conn, &activity).await;
++        drive_checked(conn, &activity, false).await;
+         activity.ended.store(true, Ordering::Relaxed);
+     });
+ }
+
+-async fn drive_checked(conn: h2::client::SplitConnection<BoxRead, Bytes>, activity: &Activity) {
++async fn drive_checked(
++    conn: h2::client::SplitConnection<BoxRead, Bytes>,
++    activity: &Activity,
++    on_demand: bool,
++) {
++    let mut next_probe = Instant::now();
+     let mut conn = Box::pin(conn);
+     let mut pings = conn.ping_pong();
+     loop {
+@@ -191,6 +222,31 @@
+         }
+         if activity.closing.load(Ordering::Relaxed) {
+             return;
++        }
++        if on_demand {
++            // Any read cancels the check. An HTTP/2 PING solicits a new
++            // frame without replaying user data. Limit the rate per connection.
++            let ms = activity.pending_ms.load(Ordering::Relaxed);
++            if ms == 0 {
++                continue;
++            }
++            let due = (activity.base + Duration::from_millis(ms + 100)).max(next_probe);
++            tokio::select! {
++                _ = conn.as_mut() => return,
++                () = tokio::time::sleep_until(due) => {}
++                () = activity.signal.notified() => {
++                    if activity.closing.load(Ordering::Relaxed) {
++                        return;
++                    }
++                }
++            }
++            if activity.pending_ms.load(Ordering::Relaxed) != ms || Instant::now() < due {
++                if activity.pending_ms.load(Ordering::Relaxed) != 0 {
++                    activity.signal.notify_one();
++                }
++                continue;
++            }
++            next_probe = Instant::now() + Duration::from_millis(750);
+         }
+         let Some(pings) = pings.as_mut() else {
+             continue;
+--- a/crates/transport/src/h2io/slot.rs
++++ b/crates/transport/src/h2io/slot.rs
+@@ -103,6 +103,12 @@
+             live: Mutex::new(None),
+             streams: Arc::new(AtomicUsize::new(0)),
+         }
++    }
++
++    pub(crate) fn activity(&self) -> Option<Arc<Activity>> {
++        concord_common::sync::lock(&self.live)
++            .as_ref()
++            .map(|live| live.activity.clone())
+     }
+
+     pub(crate) fn streams(&self) -> usize {
+--- a/crates/transport/src/h2io.rs
++++ b/crates/transport/src/h2io.rs
+@@ -340,6 +340,7 @@
+ /// The request side: writes become DATA frames, shutdown ends the stream with END_STREAM, or
+ /// with RST_STREAM once its DATA is out when `end` takes the reader down with it.
+ pub(crate) struct H2Writer {
++    activity: Option<Arc<Activity>>,
+     send: SendStream<Bytes>,
+     half: WriteHalf,
+     /// A CONNECT's open while it may still fail, which the writer reports in place of writing.
+@@ -376,6 +377,7 @@
+ impl H2Writer {
+     pub fn new(send: SendStream<Bytes>) -> Self {
+         H2Writer {
++            activity: None,
+             send,
+             half: WriteHalf::Open(Shutdown::HalfClose),
+             opening: None,
+@@ -447,6 +449,9 @@
+         if self.send.has_direct_writer() {
+             let written = ready!(self.send.poll_write_direct(cx, length, false, take_bytes))
+                 .map_err(h2_io_error)?;
++            if let Some(activity) = &self.activity {
++                activity.wrote();
++            }
+             return Poll::Ready(Ok(written));
+         }
+         self.send.reserve_capacity(length);
+@@ -458,6 +463,9 @@
+                 self.send
+                     .send_data(take_bytes(take), false)
+                     .map_err(h2_io_error)?;
++                if let Some(activity) = &self.activity {
++                    activity.wrote();
++                }
+                 Poll::Ready(Ok(take))
+             }
+         }
+@@ -574,6 +582,10 @@
+         self
+     }
+
++    pub(crate) fn watch_writes(&mut self, activity: Option<Arc<Activity>>) {
++        self.writer.activity = activity;
++    }
++
+     /// Keeps `value` until both halves are gone.
+     pub fn holding(mut self, value: impl Send + 'static) -> Self {
+         self.held.push(Box::new(value));
+--- a/crates/transport/src/gun/mod.rs
++++ b/crates/transport/src/gun/mod.rs
+@@ -163,8 +163,11 @@
+             .body(())
+             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+         let (response, send) = sender.send_request(request, false).map_err(h2_io_error)?;
+-        let body = H2Body::new(send, Incoming::Response(response)).holding((guard, slot));
+-        Ok(gun_framed(body))
++        let mut body = H2Body::new(send, Incoming::Response(response));
++        if self.opts.ping_interval == 0 {
++            body.watch_writes(slot.activity());
++        }
++        Ok(gun_framed(body.holding((guard, slot))))
+     }
+ }
+
+--- a/crates/tunnel/src/udp/mod.rs
++++ b/crates/tunnel/src/udp/mod.rs
+@@ -54,6 +54,7 @@
+ pub use nat::ConnectionMemory;
+ mod recv;
+ mod session;
++mod silence;
+ mod sweep;
+
+ const ASSOCIATE_TIMEOUT: Duration = Duration::from_secs(5);
+@@ -409,6 +410,7 @@
+     registration: Registration,
+     reply: SessionReply,
+     first_target: SocketAddr,
++    silence: Mutex<silence::Watch>,
+     restore: Restores,
+     /// `None` once the session has retired in `UdpNat::end_session`, rejecting late bindings.
+     flows: Mutex<Option<HashMap<FlowId, Weak<Flow>>>>,
+@@ -860,6 +862,7 @@
+             registration: inner.table.register(record, 0),
+             reply: SessionReply::Shared(ArcSwap::from_pointee(client)),
+             first_target: "1.1.1.1:53".parse().unwrap(),
++            silence: Mutex::default(),
+             restore: Restores::default(),
+             flows: Mutex::new(Some(HashMap::new())),
+             last_active: AtomicU32::new(0),
+--- a/crates/tunnel/src/udp/session.rs
++++ b/crates/tunnel/src/udp/session.rs
+@@ -193,6 +193,7 @@
+         registration,
+         reply,
+         first_target: spec.target.addr,
++        silence: Mutex::default(),
+         restore: Restores::default(),
+         flows: Mutex::new(Some(HashMap::new())),
+         last_active: AtomicU32::new(now),
+--- a/crates/tunnel/src/udp/sweep.rs
++++ b/crates/tunnel/src/udp/sweep.rs
+@@ -39,14 +39,36 @@
+             }
+             keep
+         });
++        let mut stalled = Vec::new();
+         let expired_sessions: Vec<_> = nat
+             .slots
+             .iter()
+             .filter_map(|slot| {
+                 let session = slot.value().ready()?;
+-                idle(&session.last_active, &session.idle).then(|| session.clone())
++                if idle(&session.last_active, &session.idle) {
++                    return Some(session.clone());
++                }
++                let record = &session.registration.tracked().record;
++                if !record.direct
++                    && lock(&session.silence).stalled(
++                        record.upload.load(Ordering::Relaxed),
++                        record.download.load(Ordering::Relaxed),
++                    )
++                {
++                    stalled.push(session.clone());
++                }
++                None
+             })
+             .collect();
++        // Release map guards before touching a slot or any of its flows.
++        for session in stalled {
++            let record = &session.registration.tracked().record;
++            if lock(&session.silence).unchanged(record.download.load(Ordering::Relaxed)) {
++                session.end(ConnEnd::new(EndReason::Timeout));
++                nat.end_session(&session);
++                session.close();
++            }
++        }
+         finish_expired(expired_flows, expired_sessions);
+         nat.forget_departed();
+
+--- /dev/null
++++ b/crates/tunnel/src/udp/silence.rs
+@@ -0,0 +1,69 @@
++// Sample cumulative counters on the existing one-second sweep, never per packet.
++#[derive(Default)]
++pub(super) struct Watch {
++    up: u64,
++    down: u64,
++    replies: u8,
++    missed: u8,
++}
++
++impl Watch {
++    pub(super) fn stalled(&mut self, up: u64, down: u64) -> bool {
++        let sent = up != self.up;
++        let received = down != self.down;
++        (self.up, self.down) = (up, down);
++        if !sent {
++            // Do not charge idle time or suspend gaps to the peer.
++            self.missed = 0;
++            self.replies = 0;
++        } else if received {
++            self.replies = (self.replies + 1).min(3);
++            self.missed = 0;
++        } else if self.replies == 3 {
++            self.missed = self.missed.saturating_add(1);
++        } else {
++            self.replies = 0;
++        }
++        // A fresh association must demonstrate two-way traffic all over
++        // again. A persistent failure cannot cause a redial loop.
++        self.missed >= 5
++    }
++
++    pub(super) fn unchanged(&self, down: u64) -> bool {
++        self.down == down
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::Watch;
++
++    #[test]
++    fn one_way_and_idle_are_not_faults() {
++        let mut watch = Watch::default();
++        for i in 1..100 {
++            assert!(!watch.stalled(i, 0));
++        }
++        for i in 100..104 {
++            assert!(!watch.stalled(i, i));
++        }
++        assert!(!watch.stalled(103, 103));
++        for i in 104..150 {
++            assert!(!watch.stalled(i, 103));
++        }
++    }
++
++    #[test]
++    fn brief_loss_resets_and_late_reply_vetoes_retirement() {
++        let mut watch = Watch::default();
++        for i in 1..8 {
++            assert!(!watch.stalled(i, i.min(3)));
++        }
++        for i in 8..13 {
++            assert!(!watch.stalled(i, 4));
++        }
++        assert!(watch.stalled(13, 4));
++        assert!(watch.unchanged(4));
++        assert!(!watch.unchanged(5));
++    }
++}

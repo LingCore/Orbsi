@@ -57,7 +57,7 @@ def prepare():
         if SOURCE.is_symlink():
             raise SystemExit("Unexpected Concord source symlink")
         cached = tree(SOURCE) if SOURCE.exists() else None
-        for name in ("concord-lifecycle.patch", "concord-udp-roam.patch"):
+        for name in ("concord-lifecycle.patch", "concord-udp-roam.patch", "concord-stalls.patch"):
             patch = ["git", "apply", "--no-index", "--whitespace=error",
                      str(ROOT / "core/patches" / name)]
             # Migrate only a byte-for-byte match of a known earlier stage.
