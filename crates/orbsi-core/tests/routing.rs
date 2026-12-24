@@ -980,7 +980,7 @@ proxy-groups:
     }
 
     // 1. Open live TCP connection and verify DELETE /connections/{id} closes it cleanly.
-    let (client, server) = tokio::time::timeout(Duration::from_secs(6), async {
+    let (mut client, server) = tokio::time::timeout(Duration::from_secs(6), async {
         let mut client = tokio::net::TcpStream::connect(("127.0.0.1", mixed))
             .await
             .unwrap();
@@ -993,6 +993,11 @@ proxy-groups:
         let mut line = String::new();
         server.read_line(&mut line).await.unwrap();
         assert!(line.starts_with("CONNECT api.openai.com:18443 "), "{line}");
+        loop {
+            line.clear();
+            assert!(server.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" { break; }
+        }
         server
             .get_mut()
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -1001,6 +1006,26 @@ proxy-groups:
         let mut c_lines = BufReader::new(&mut client).lines();
         assert!(c_lines.next_line().await.unwrap().unwrap().contains(" 200 "));
         while !c_lines.next_line().await.unwrap().unwrap().is_empty() {}
+        // The inbound CONNECT response may precede controller registration.
+        // Synchronize on actual bidirectional forwarding before reading /connections.
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0; 4];
+        server.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        server.get_mut().write_all(b"pong").await.unwrap();
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+
+        // Pool rollover must be authenticated and must not delete a live tunnel.
+        let reset = format!("http://{control}/cache/transport/reset");
+        assert_eq!(http.post(&reset).send().await.unwrap().status().as_u16(), 401);
+        assert_eq!(
+            http.post(&reset).bearer_auth("test").send().await.unwrap().status().as_u16(),
+            204
+        );
+        client.write_all(b"live").await.unwrap();
+        server.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"live");
         (client, server)
     })
     .await
@@ -1032,6 +1057,13 @@ proxy-groups:
         .unwrap()
         .error_for_status()
         .unwrap();
+    let mut byte = [0];
+    let closed = tokio::time::timeout(Duration::from_secs(2), client.read(&mut byte))
+        .await.expect("deleted connection must close");
+    match closed {
+        Ok(n) => assert_eq!(n, 0),
+        Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset),
+    }
     drop(client);
     drop(server);
 

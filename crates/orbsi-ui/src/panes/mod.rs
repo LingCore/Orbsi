@@ -49,7 +49,7 @@ pub fn delay_result_color(ms: Option<u32>, err: Option<DelayError>, p: OrbsiPale
     match (ms, err) {
         (Some(_), _) => delay_color(ms, p),
         (None, Some(DelayError::TimedOut)) => p.warning,
-        (None, Some(DelayError::Failed)) => p.danger,
+        (None, Some(_)) => p.danger,
         (None, None) => p.text_muted,
     }
 }

@@ -126,9 +126,9 @@ pub fn sha256_file_cached(path: &Path) -> Result<String, String> {
     Ok(hex)
 }
 
-/// Pinned SHA-256 of the official Mihomo v1.19.34 windows-amd64-compatible core binary.
+/// Pinned SHA-256 of the Orbsi-patched Mihomo v1.19.34 windows-amd64-compatible core binary.
 pub const WINDOWS_MIHOMO_SHA256: &str =
-    "5a0231811a80b27477ebdee15684b41946d01afbd2114534e9a4b256125ca147";
+    "4f6fb9cd2ab161a59d83590fdb0800f7254710942875eb0945da95208967cd49";
 
 /// Searches standard locations for `mihomo.exe` and validates unconditionally against
 /// `WINDOWS_MIHOMO_SHA256` (and `core-manifest.json` when present).
@@ -189,9 +189,9 @@ pub fn locate_and_verify_core(paths: &AppPaths) -> Result<LocatedCore, String> {
     Err("未找到 Mihomo 内核 (core/mihomo.exe)，请确认安装包完整".to_string())
 }
 
-/// Pinned SHA-256 of the official Mihomo v1.19.34 darwin-arm64 core binary.
+/// Pinned SHA-256 of the Orbsi-patched Mihomo v1.19.34 darwin-arm64 core binary.
 pub const MACOS_MIHOMO_SHA256: &str =
-    "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34";
+    "5e0855f9cd09d6a6d78bea6109f42117bcde81d0ad56ef0a43abe466041af2f2";
 
 /// Locates the bundled privileged helper next to the running binary.
 pub fn locate_helper_exe() -> Option<PathBuf> {

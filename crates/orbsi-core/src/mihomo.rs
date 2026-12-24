@@ -1458,13 +1458,13 @@ impl ProxyEngine {
         }
     }
 
-    /// Probing up to 12 candidate nodes concurrently on the live controller to find the lowest-latency
-    /// healthy node for event-driven failover without tearing down TUN.
-    pub async fn find_best_failover_node(
+    /// Return every result, including an all-failed round. The caller owns
+    /// per-outlet history and ranks only the freshly confirmed candidates.
+    pub async fn probe_failover_nodes(
         &self,
         operation: u64,
         candidates: &[String],
-    ) -> Option<(String, u32, Vec<(String, DelayResult)>)> {
+    ) -> Option<Vec<(String, DelayResult)>> {
         if candidates.is_empty() {
             return None;
         }
@@ -1511,20 +1511,16 @@ impl ProxyEngine {
                 return None;
             }
         }
-        let best = results
-            .iter()
-            .filter_map(|(name, res)| res.ok().map(|ms| (name.clone(), ms)))
-            .min_by_key(|(_, ms)| *ms)?;
-        Some((best.0, best.1, results))
+        Some(results)
     }
 
     /// Probes up to 12 candidate AI display node names (mapped to runtime names via `ai_node_map`)
     /// concurrently on the live controller for independent AI outlet failover without touching daily traffic.
-    pub async fn find_best_ai_failover_node(
+    pub async fn probe_ai_failover_nodes(
         &self,
         operation: u64,
         display_candidates: &[String],
-    ) -> Option<(String, u32, Vec<(String, DelayResult)>)> {
+    ) -> Option<Vec<(String, DelayResult)>> {
         if display_candidates.is_empty() {
             return None;
         }
@@ -1583,11 +1579,7 @@ impl ProxyEngine {
                 return None;
             }
         }
-        let best = results
-            .iter()
-            .filter_map(|(name, res)| res.ok().map(|ms| (name.clone(), ms)))
-            .min_by_key(|(_, ms)| *ms)?;
-        Some((best.0, best.1, results))
+        Some(results)
     }
 
     /// Compare the same connection IDs across two samples. Outlet-specific
@@ -2266,33 +2258,32 @@ impl ProxyEngine {
         self.flush_core_dns(&sess).await
     }
 
-    /// Called on OS network transitions (Android Wi-Fi <-> 5G `NetworkCallback`, macOS `PF_ROUTE`,
-    /// Windows `NotifyIpInterfaceChange`) to immediately clear half-open proxied sockets and stale
-    /// DNS caches without tearing down TUN.
-    pub async fn on_network_changed(&self) {
-        let Some(sess) = self.active_session().await else {
-            return;
-        };
-        let _ = self.flush_core_dns(&sess).await;
+    /// Advance the shared pool generation without deleting live controller flows.
+    pub async fn reset_transport_pools(&self, operation: u64) -> bool {
+        let Some(sess) = self.active_session().await else { return false };
+        if !self.operation_is_current(operation) { return false; }
+        self.http.post(format!("http://{}/cache/transport/reset", sess.controller_addr))
+            .bearer_auth(&sess.controller_secret)
+            .timeout(Duration::from_secs(1))
+            .send().await.is_ok_and(|r| r.status() == reqwest::StatusCode::NO_CONTENT)
+    }
+
+    /// Interface notifications can come from unrelated adapters. Mihomo owns socket
+    /// lifetimes. Never infer a dead connection from a route event or idle byte counters.
+    pub async fn on_network_changed(&self, operation: u64) -> (bool, bool) {
+        let Some(sess) = self.active_session().await else { return (false, false) };
+        if !self.operation_is_current(operation) { return (false, false); }
+        let reset = self.reset_transport_pools(operation).await;
+        if !self.operation_is_current(operation) { return (false, false); }
+        let flushed = self.flush_core_dns(&sess).await;
+        if !self.operation_is_current(operation) { return (false, false); }
         flush_windows_dns_cache();
-        let stale = connection_snapshot(&self.http, &sess, Cleanup::Proxied).await;
-        if !stale.is_empty() {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(1200),
-                close_connections(
-                    &self.http,
-                    &sess.controller_addr,
-                    &sess.controller_secret,
-                    stale,
-                ),
-            )
-            .await;
-        }
         let http = self.http.clone();
         tokio::spawn(async move {
             refresh_empty_rule_providers(&http, &sess.controller_addr, &sess.controller_secret)
                 .await;
         });
+        (reset, flushed)
     }
 
     /// Only act on the session that was active when the sleep gap was observed.
@@ -2311,12 +2302,8 @@ impl ProxyEngine {
             || !is_tun_adapter_up("Orbsi") {
             return false;
         }
-        let stale = connection_snapshot(&self.http, &sess, Cleanup::Proxied).await;
-        if !self.operation_is_current(operation) { return false; }
-        // Bound cleanup even with hundreds of stale sockets on a slow controller.
-        let _ = tokio::time::timeout(Duration::from_secs(2), close_connections(
-            &self.http, &sess.controller_addr, &sess.controller_secret, stale,
-        )).await;
+        // Do not invalidate live streams, even after a long sleep.
+        let _ = self.reset_transport_pools(operation).await;
         if !self.operation_is_current(operation) { return false; }
         flush_windows_dns_cache();
         self.flush_core_dns(&sess).await;
@@ -3217,7 +3204,6 @@ struct ReloadCleanupPlan<'a> {
 }
 
 enum Cleanup<'a> {
-    Proxied,
     Selector { node: &'a str, groups: &'a [&'a str] },
     Mode(ProxyMode),
     Reload(ReloadCleanupPlan<'a>),
@@ -3520,7 +3506,6 @@ fn stale_ids(conns: Vec<MihomoConnItem>, sess: &ActiveSession, scope: Cleanup<'_
             }
         };
         let close = match &scope {
-            Cleanup::Proxied => !direct,
             Cleanup::Mode(target) => mode_cleanup(*target),
             // Two selectors can share a node. Require both the old node and
             // the affected selector, including when nested in a custom group.
@@ -4054,6 +4039,23 @@ fn clean_profile_title(s: &str) -> String {
 pub const PRIMARY_TARGET: &str = "https://www.gstatic.com/generate_204";
 pub const ALTERNATE_TARGET: &str = "https://cp.cloudflare.com/generate_204";
 
+// Controller bodies may contain destinations and credentials. Retain only an
+// allowlisted category and leave generic HTTP failures unattributed.
+fn probe_failure(message: &str) -> DelayError {
+    let text = message.to_ascii_lowercase();
+    if text.contains("x509:") || text.contains("certificate") {
+        DelayError::Certificate
+    } else if text.contains("tls handshake") || text.contains("tls:") {
+        DelayError::Tls
+    } else if text.contains("no such host") || text.contains("dns lookup") || text.contains("resolve failed") {
+        DelayError::Dns
+    } else if text.contains("reset by peer") || text.contains("broken pipe") {
+        DelayError::Reset
+    } else {
+        DelayError::Failed
+    }
+}
+
 async fn probe_delay(
     http: &reqwest::Client,
     addr: &str,
@@ -4074,15 +4076,27 @@ async fn probe_delay(
             DelayError::Failed
         }
     };
-    let response = http
+    let mut response = http
         .get(url)
         .bearer_auth(secret)
         .timeout(Duration::from_millis(request_timeout_ms))
         .send()
         .await
-        .map_err(classify)?
-        .error_for_status()
-        .map_err(classify)?;
+        .map_err(|e| if e.is_connect() && !e.is_timeout() { DelayError::Controller } else { classify(e) })?;
+    if response.status() == reqwest::StatusCode::GATEWAY_TIMEOUT {
+        return Err(DelayError::TimedOut);
+    }
+    if !response.status().is_success() {
+        let mut bytes = Vec::new();
+        while let Ok(Some(chunk)) = response.chunk().await {
+            if bytes.len() + chunk.len() > 4096 { return Err(DelayError::Failed); }
+            bytes.extend_from_slice(&chunk);
+        }
+        #[derive(serde::Deserialize)]
+        struct Failure { message: String }
+        return Err(serde_json::from_slice::<Failure>(&bytes)
+            .map_or(DelayError::Failed, |body| probe_failure(&body.message)));
+    }
     response
         .json::<MihomoDelayResp>()
         .await
@@ -4128,7 +4142,6 @@ mod tests {
         assert_eq!(stale_ids(list(), &sess, Cleanup::Selector {
             node: "old", groups: &["PROXY", "GLOBAL"],
         }), vec!["one"]);
-        assert_eq!(stale_ids(list(), &sess, Cleanup::Proxied), vec!["one", "two"]);
     }
 
     #[tokio::test]
@@ -4245,6 +4258,39 @@ mod tests {
         let reply = format!("HTTP/1.1 {status} test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         io.get_mut().write_all(reply.as_bytes()).await.unwrap();
         request
+    }
+
+    #[tokio::test]
+    async fn stability_path_change_preserves_connections_and_rejects_stale_generation() {
+        let (engine, _dir, listener) = mock_engine().await;
+        let mock = async {
+            let req = answer(&listener, 204, "").await;
+            assert!(req.starts_with("POST /cache/transport/reset "));
+            assert!(req.to_ascii_lowercase().contains("authorization: bearer test"));
+            assert!(answer(&listener, 204, "").await.starts_with("POST /cache/dns/flush "));
+            assert!(answer(&listener, 200, "{}").await.starts_with("GET /providers/rules "));
+        };
+        let (_, ok) = tokio::join!(mock, engine.on_network_changed(0));
+        assert_eq!(ok, (true, true));
+        engine.reserve_tun_operation();
+        assert_eq!(engine.on_network_changed(0).await, (false, false));
+    }
+
+    #[tokio::test]
+    async fn stability_failed_fallback_keeps_only_sanitized_evidence() {
+        let (engine, _dir, listener) = mock_engine().await;
+        let mock = async {
+            assert!(answer(&listener, 504, "{}").await.contains(PRIMARY_TARGET));
+            assert!(answer(&listener, 503, r#"{"message":"x509: invalid certificate for private.invalid"}"#)
+                .await.contains(ALTERNATE_TARGET));
+        };
+        let names = ["sample".into()];
+        let (_, results) = tokio::join!(mock, engine.probe_failover_nodes(0, &names));
+        assert_eq!(results.unwrap(), vec![("sample".into(), Err(DelayError::Certificate))]);
+        assert_eq!(probe_failure("tls: handshake failure"), DelayError::Tls);
+        assert_eq!(probe_failure("no such host"), DelayError::Dns);
+        assert_eq!(probe_failure("connection reset by peer"), DelayError::Reset);
+        assert_eq!(probe_failure("unavailable"), DelayError::Failed);
     }
 
     #[tokio::test]

@@ -28,6 +28,15 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Install Go for the patched Mihomo core
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Test transport pools under the Go race detector
+        run: python3 scripts/build-mihomo.py test
+
       - name: Build macOS app bundle and verify signature (also stages Mihomo + helper)
         run: |
           ./scripts/run-macos.sh --no-open
@@ -74,20 +83,19 @@ jobs:
           "@
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Download and verify Mihomo core for routing integration tests
+      - name: Install Go for the patched Mihomo core
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Build and verify patched Mihomo core
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $manifest = Get-Content 'core/core-manifest.json' -Raw | ConvertFrom-Json
-          $url = "https://github.com/MetaCubeX/mihomo/releases/download/$($manifest.version)/$($manifest.asset_name)"
-          $zip = Join-Path $env:RUNNER_TEMP $manifest.asset_name
-          $extract = Join-Path $env:RUNNER_TEMP 'mihomo-extract'
-          Invoke-WebRequest -Uri $url -OutFile $zip
-          if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
-          Expand-Archive -Path $zip -DestinationPath $extract -Force
-          $exe = Get-ChildItem -Path $extract -Filter '*.exe' -Recurse | Select-Object -First 1
-          if (-not $exe) { throw 'mihomo exe not found inside archive' }
-          Copy-Item -LiteralPath $exe.FullName -Destination 'core/mihomo.exe' -Force
+          python scripts/build-mihomo.py windows core/mihomo.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $actual = (Get-FileHash -LiteralPath 'core/mihomo.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -ne $manifest.sha256.ToLowerInvariant()) {
             throw "SHA-256 mismatch: expected $($manifest.sha256), got $actual"

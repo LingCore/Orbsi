@@ -620,6 +620,11 @@ impl ProfileMeta {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DelayError {
+    Certificate,
+    Tls,
+    Dns,
+    Reset,
+    Controller,
     TimedOut,
     Failed,
 }
@@ -628,7 +633,7 @@ impl DelayError {
     pub fn label_zh(self) -> &'static str {
         match self {
             Self::TimedOut => "超时",
-            Self::Failed => "失败",
+            _ => "失败",
         }
     }
 }

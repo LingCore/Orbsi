@@ -145,24 +145,55 @@ pub(super) enum UpdateStage {
 #[cfg(target_os = "android")]
 type PickedYaml = Option<(String, Result<String, String>)>;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct NodeDelay {
-    pub ms: Option<u32>,
-    pub err: Option<DelayError>,
+pub use orbsi_core::quality::NodeDelay;
+use orbsi_core::quality::is_ai_restricted_region_code;
+
+fn ranked_probe(
+    nodes: &[NodeItem], delays: &[NodeDelay], probed: &[(String, DelayResult)], ai: bool,
+) -> Option<(String, u32)> {
+    probed.iter().filter_map(|(name, result)| {
+        let ms = result.ok()?;
+        let i = nodes.iter().position(|n| n.name == *name && !n.is_info_placeholder())?;
+        let restricted = ai && is_ai_restricted_region_code(&nodes[i].region_code);
+        Some(((restricted, delays.get(i)?.score()?, ms, i), name.clone()))
+    }).min_by_key(|v| v.0).map(|((_, _, ms, _), name)| (name, ms))
 }
 
-impl NodeDelay {
-    pub fn apply(&mut self, result: DelayResult) {
-        match result {
-            Ok(ms) => {
-                self.ms = Some(ms);
-                self.err = None;
-            }
-            Err(err) => {
-                self.ms = None;
-                self.err = Some(err);
-            }
+#[cfg(not(target_os = "android"))]
+#[derive(Clone, Default, PartialEq)]
+pub struct PhysicalPath {
+    address: Option<String>,
+    #[cfg(target_os = "macos")]
+    interface: Option<String>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl std::fmt::Debug for PhysicalPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PhysicalPath")
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+impl PhysicalPath {
+    fn read() -> Self {
+        Self {
+            address: orbsi_core::win_net::primary_lan_ipv4(),
+            #[cfg(target_os = "macos")]
+            interface: orbsi_core::macos::primary_physical_interface(),
         }
+    }
+
+    fn update(&mut self, next: Self) -> Option<bool> {
+        #[cfg(target_os = "macos")]
+        let changed = next.interface.is_some() && next.interface != self.interface;
+        #[cfg(not(target_os = "macos"))]
+        let changed = false;
+        let moved = next.address.is_some() && next.address != self.address;
+        self.address = next.address;
+        #[cfg(target_os = "macos")]
+        if changed { self.interface = next.interface; }
+        (changed || moved).then_some(changed)
     }
 }
 
@@ -208,6 +239,7 @@ pub enum Message {
         delay: DelayResult,
     },
     ActiveAiProbeDone {
+        token: u64,
         gen_id: u64,
         node_name: String,
         delay: DelayResult,
@@ -225,14 +257,12 @@ pub enum Message {
         #[cfg(not(target_os = "android"))]
         fallback_reason: Option<Reason>,
         reason_label: &'static str,
-        best: Option<(String, u32)>,
         probed: Vec<(String, DelayResult)>,
     },
     AiFailoverDone {
         gen_id: u64,
         failover_gen: u64,
         reason_label: &'static str,
-        best: Option<(String, u32)>,
         probed: Vec<(String, DelayResult)>,
     },
     ConfigReloaded {
@@ -432,6 +462,8 @@ pub enum Message {
     ResetPollClock,
     #[cfg(not(target_os = "android"))]
     OsNetworkChanged,
+    #[cfg(not(target_os = "android"))]
+    PathSettled(u64, Instant, PhysicalPath),
     TrafficSampleReady(u64, Option<TrafficSample>, bool),
     WakeRecoveryDone(u64, bool),
     Noop,
@@ -517,11 +549,11 @@ fn select_failover_candidates(
         out.len() >= 12
     };
 
-    // 1. Previously measured alive nodes sorted by lowest latency
+    // 1. Recent successes ordered by stability-adjusted latency
     let mut alive: Vec<(u32, &NodeItem)> = nodes
         .iter()
         .enumerate()
-        .filter_map(|(i, n)| delays.get(i).and_then(|d| d.ms).map(|ms| (ms, n)))
+        .filter_map(|(i, n)| delays.get(i).and_then(NodeDelay::score).map(|ms| (ms, n)))
         .collect();
     alive.sort_by_key(|(ms, _)| *ms);
     for (_, node) in alive {
@@ -554,13 +586,6 @@ fn select_failover_candidates(
     out
 }
 
-fn is_ai_restricted_region_code(code: &str) -> bool {
-    matches!(
-        code.trim().to_ascii_uppercase().as_str(),
-        "CN" | "HK" | "MO" | "RU" | "BY" | "KP" | "IR" | "SY" | "CU"
-    )
-}
-
 /// Prioritizes up to 12 healthy candidate AI nodes, strictly ranking non-AI-restricted regions
 /// (US/JP/SG/TW/GB/DE/etc.) ahead of restricted regions (CN/HK/MO/RU/...).
 fn select_ai_failover_candidates(
@@ -583,7 +608,7 @@ fn select_ai_failover_candidates(
         .iter()
         .enumerate()
         .filter(|(_, n)| !is_ai_restricted_region_code(&n.region_code))
-        .filter_map(|(i, n)| delays.get(i).and_then(|d| d.ms).map(|ms| (ms, n)))
+        .filter_map(|(i, n)| delays.get(i).and_then(NodeDelay::score).map(|ms| (ms, n)))
         .collect();
     alive_unrestricted.sort_by_key(|(ms, _)| *ms);
     for (_, node) in alive_unrestricted {
@@ -850,10 +875,10 @@ pub struct OrbsiApp {
     traffic_miss_count: u32,
     last_poll_mono: Option<Instant>,
     last_poll_wall: Option<SystemTime>,
-    #[cfg(target_os = "macos")]
-    active_mac_iface: Option<String>,
     #[cfg(not(target_os = "android"))]
     last_os_net_change: Option<Instant>,
+    #[cfg(not(target_os = "android"))]
+    physical_path: PhysicalPath,
     wake_recovering: bool,
     #[cfg(not(target_os = "android"))]
     network: network::Monitor,
@@ -1041,10 +1066,10 @@ impl OrbsiApp {
             traffic_miss_count: 0,
             last_poll_mono: None,
             last_poll_wall: None,
-            #[cfg(target_os = "macos")]
-            active_mac_iface: orbsi_core::macos::primary_physical_interface(),
             #[cfg(not(target_os = "android"))]
             last_os_net_change: None,
+            #[cfg(not(target_os = "android"))]
+            physical_path: PhysicalPath::default(),
             wake_recovering: false,
 
             paths,
@@ -1434,19 +1459,15 @@ impl OrbsiApp {
         let operation = engine.current_operation();
         self.set_banner_info(format!("{reason_label}，正在探测备用节点…"));
         self.perform(
-            async move { engine.find_best_failover_node(operation, &candidates).await },
+            async move { engine.probe_failover_nodes(operation, &candidates).await },
             move |res| {
-                let (best, probed) = match res {
-                    Some((name, ms, list)) => (Some((name, ms)), list),
-                    None => (None, Vec::new()),
-                };
+                let probed = res.unwrap_or_default();
                 Message::FailoverDone {
                     gen_id,
                     failover_gen,
                     #[cfg(not(target_os = "android"))]
                     fallback_reason,
                     reason_label,
-                    best,
                     probed,
                 }
             },
@@ -1492,17 +1513,13 @@ impl OrbsiApp {
         let operation = engine.current_operation();
         self.set_banner_info(format!("{reason_label}，正在探测备用 AI 节点…"));
         self.perform(
-            async move { engine.find_best_ai_failover_node(operation, &candidates).await },
+            async move { engine.probe_ai_failover_nodes(operation, &candidates).await },
             move |res| {
-                let (best, probed) = match res {
-                    Some((name, ms, list)) => (Some((name, ms)), list),
-                    None => (None, Vec::new()),
-                };
+                let probed = res.unwrap_or_default();
                 Message::AiFailoverDone {
                     gen_id,
                     failover_gen,
                     reason_label,
-                    best,
                     probed,
                 }
             },
@@ -1529,6 +1546,7 @@ impl OrbsiApp {
             self.start_connect(raw);
             return;
         }
+        self.probe_id = self.probe_id.wrapping_add(1);
         self.cancel_failover();
         self.cancel_ai_failover();
         self.invalidate_outlet_check();
@@ -1574,6 +1592,7 @@ impl OrbsiApp {
         let Some(ai_node) = self.active_ai_node().map(|n| n.name.clone()) else {
             return;
         };
+        let token = self.ai_failover_gen;
         let gen_id = self.connect_gen;
         let engine = self.engine.clone();
         let operation = engine.current_operation();
@@ -1583,6 +1602,7 @@ impl OrbsiApp {
                 (ai_node, delay)
             },
             move |(node_name, delay)| Message::ActiveAiProbeDone {
+                token,
                 gen_id,
                 node_name,
                 delay,
@@ -2058,6 +2078,14 @@ impl OrbsiApp {
                         self.core_version_label = Some(format!("Mihomo {ver}"));
                         self.refresh_env_status();
                         self.conn = ConnState::Connected { core_version: ver };
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let generation = self.connect_gen;
+                            self.last_os_net_change = None;
+                            self.perform(async { PhysicalPath::read() }, move |path| {
+                                Message::Network(network::Action::Baseline(generation, path))
+                            });
+                        }
                         if !self.settings.last_connected {
                             self.settings.last_connected = true;
                             self.save_settings_quiet();
@@ -2119,28 +2147,32 @@ impl OrbsiApp {
                     && self.settings.auto_failover
                     && self.settings.mode != ProxyMode::Direct
                 {
-                    let _ = self.trigger_auto_failover(
-                        false,
-                        #[cfg(not(target_os = "android"))]
-                        None,
-                        "当前节点不可用",
-                    );
+                    #[cfg(not(target_os = "android"))]
+                    self.check_network(Reason::ProbeFailed);
+                    #[cfg(target_os = "android")]
+                    let _ = self.trigger_auto_failover(false, "当前节点不可用");
                 }
             }
             Message::ActiveAiProbeDone {
+                token,
                 gen_id,
                 node_name,
                 delay,
             } => {
-                if gen_id != self.connect_gen || !self.is_connected() {
+                if gen_id != self.connect_gen || token != self.ai_failover_gen || !self.is_connected() {
                     return;
                 }
+                #[cfg(not(target_os = "android"))]
+                self.network.outlet_result(true, delay, false);
                 self.set_ai_node_delay_by_name(&node_name, delay);
                 if delay.is_err()
                     && self.settings.auto_failover
                     && self.has_dedicated_ai_outlet()
                     && self.settings.mode == ProxyMode::Rule
                 {
+                    #[cfg(not(target_os = "android"))]
+                    self.check_network(Reason::AiOutletTimeouts);
+                    #[cfg(target_os = "android")]
                     let _ = self.trigger_ai_auto_failover(false, "当前 AI 节点不可用");
                 }
             }
@@ -2189,13 +2221,13 @@ impl OrbsiApp {
                     .filter_map(|&i| {
                         self.node_delays
                             .get(i)
-                            .and_then(|d| d.ms)
-                            .map(|ms| (ms, self.nodes[i].name.clone()))
+                            .and_then(|d| Some((d.score()?, d.ms?, self.nodes[i].name.clone())))
                     })
-                    .min_by_key(|(ms, _)| *ms);
+                    .min_by_key(|v| v.0)
+                    .map(|(_, ms, name)| (ms, name));
                 if let Some((ms, name)) = best_known {
                     self.update(Message::SelectNode(name.clone()));
-                    self.set_banner_ok(format!("已切换至最快节点：{name} ({ms}ms)"));
+                    self.set_banner_ok(format!("已选用节点：{name} ({ms}ms)"));
                     return;
                 }
                 if self.is_connected() {
@@ -2209,7 +2241,7 @@ impl OrbsiApp {
                     }
                 } else if !self.nodes.is_empty() {
                     self.auto_pick_after_batch = true;
-                    self.set_banner_info("正在测速并自动选择最快节点…");
+                    self.set_banner_info("正在测速并自动选优…");
                     self.update(Message::StartDelayTest);
                 }
             }
@@ -2219,7 +2251,6 @@ impl OrbsiApp {
                 #[cfg(not(target_os = "android"))]
                 fallback_reason,
                 reason_label,
-                best,
                 probed,
             } => {
                 if gen_id != self.connect_gen
@@ -2231,9 +2262,12 @@ impl OrbsiApp {
                     return;
                 }
                 self.failover_in_flight = false;
-                for (name, delay) in probed {
-                    self.set_node_delay_by_name(&name, delay);
+                for (name, delay) in &probed {
+                    self.set_node_delay_by_name(name, *delay);
                 }
+                let best = ranked_probe(&self.nodes, &self.node_delays, &probed, false);
+                #[cfg(not(target_os = "android"))]
+                self.network.record_selection(false, &probed, best.as_ref().map(|v| v.1));
                 if let Some((best_name, best_ms)) = best {
                     self.set_banner_ok(format!(
                         "{reason_label}，已切换至 {best_name} ({best_ms}ms)"
@@ -2257,7 +2291,6 @@ impl OrbsiApp {
                 gen_id,
                 failover_gen,
                 reason_label,
-                best,
                 probed,
             } => {
                 if gen_id != self.connect_gen
@@ -2270,9 +2303,12 @@ impl OrbsiApp {
                     return;
                 }
                 self.ai_failover_in_flight = false;
-                for (name, delay) in probed {
-                    self.set_ai_node_delay_by_name(&name, delay);
+                for (name, delay) in &probed {
+                    self.set_ai_node_delay_by_name(name, *delay);
                 }
+                let best = ranked_probe(&self.ai_nodes, &self.ai_delays, &probed, true);
+                #[cfg(not(target_os = "android"))]
+                self.network.record_selection(true, &probed, best.as_ref().map(|v| v.1));
                 if let Some((best_name, best_ms)) = best {
                     self.set_banner_ok(format!(
                         "{reason_label}，AI 专线已切换至 {best_name} ({best_ms}ms)"
@@ -2546,15 +2582,15 @@ impl OrbsiApp {
                         .filter_map(|(i, n)| {
                             self.node_delays
                                 .get(i)
-                                .and_then(|d| d.ms)
-                                .map(|ms| (ms, n.name.clone()))
+                                .and_then(|d| Some((if auto_pick { d.score()? } else { d.ms? }, d.ms?, n.name.clone())))
                         })
-                        .min_by_key(|(ms, _)| *ms);
+                        .min_by_key(|v| v.0)
+                        .map(|(_, ms, name)| (ms, name));
                     let alive_cnt = self.node_delays.iter().filter(|d| d.ms.is_some()).count();
                     if auto_pick {
                         if let Some((ms, name)) = best {
                             self.update(Message::SelectNode(name.clone()));
-                            self.set_banner_ok(format!("已自动选择最快节点：{name} ({ms}ms)"));
+                            self.set_banner_ok(format!("已自动选用节点：{name} ({ms}ms)"));
                         } else {
                             self.set_banner_err("测速完成，未发现可用节点");
                         }
@@ -2717,10 +2753,10 @@ impl OrbsiApp {
                     .filter_map(|(i, n)| {
                         self.ai_delays
                             .get(i)
-                            .and_then(|d| d.ms)
-                            .map(|ms| (ms, n.name.clone()))
+                            .and_then(|d| Some((d.score()?, d.ms?, n.name.clone())))
                     })
-                    .min_by_key(|(ms, _)| *ms);
+                    .min_by_key(|v| v.0)
+                    .map(|(_, ms, name)| (ms, name));
                 if let Some((ms, name)) = best_unrestricted {
                     self.update(Message::SelectAiNode(name.clone()));
                     self.set_banner_ok(format!("AI 专线已切至最优非受限节点：{name} ({ms}ms)"));
@@ -2734,10 +2770,10 @@ impl OrbsiApp {
                     .filter_map(|(i, n)| {
                         self.ai_delays
                             .get(i)
-                            .and_then(|d| d.ms)
-                            .map(|ms| (ms, n.name.clone()))
+                            .and_then(|d| Some((d.score()?, d.ms?, n.name.clone())))
                     })
-                    .min_by_key(|(ms, _)| *ms);
+                    .min_by_key(|v| v.0)
+                    .map(|(_, ms, name)| (ms, name));
                 if let Some((ms, name)) = best_any {
                     self.update(Message::SelectAiNode(name.clone()));
                     self.set_banner_info(format!("AI 专线已切至 {name} ({ms}ms，建议选择非受限地区)"));
@@ -3216,6 +3252,7 @@ impl OrbsiApp {
                         }
                         self.settings.ai_profile_id = Some(id.clone());
                         if changed {
+                            self.ai_delays = Arc::default();
                             self.settings.ai_selected_node = None;
                             self.ai_node_query.clear();
                             self.ai_sort_by_delay = false;
@@ -4330,6 +4367,7 @@ impl OrbsiApp {
                     self.network.record(Event::Wake);
                     self.probe_id = self.probe_id.wrapping_add(1);
                     self.cancel_failover();
+                    self.cancel_ai_failover();
                     self.invalidate_outlet_check();
                     self.traffic_miss_count = 0;
                     self.traffic_pending = false;
@@ -4467,30 +4505,38 @@ impl OrbsiApp {
                     return;
                 }
                 let now = Instant::now();
-                if self
-                    .last_os_net_change
-                    .is_some_and(|prev| now.duration_since(prev) < Duration::from_secs(3))
-                {
+                self.last_os_net_change = Some(now);
+                let generation = self.connect_gen;
+                self.perform(
+                    async {
+                        tokio::time::sleep(Duration::from_millis(1600)).await;
+                        PhysicalPath::read()
+                    },
+                    move |path| Message::PathSettled(generation, now, path),
+                );
+            }
+            #[cfg(not(target_os = "android"))]
+            Message::PathSettled(generation, stamp, path) => {
+                if generation != self.connect_gen || self.last_os_net_change != Some(stamp)
+                    || !self.is_connected() || self.wake_recovering || self.refresh_busy() {
                     return;
                 }
-                self.last_os_net_change = Some(now);
-                // On macOS, if the primary physical interface switched (e.g. Wi-Fi `en0` <->
-                // Ethernet dock `en5`), hot-reload so `dhcp://<iface>` LAN DNS tracks the new NIC.
-                #[cfg(target_os = "macos")]
-                {
-                    let next_iface = orbsi_core::macos::primary_physical_interface();
-                    if next_iface.is_some() && next_iface != self.active_mac_iface {
-                        self.active_mac_iface = next_iface;
-                        if self.active_raw_yaml.is_some() {
-                            self.hot_reload_or_reconnect(ReloadCleanup::Proxied, None, false);
-                            return;
-                        }
-                    }
+                let Some(interface_changed) = self.physical_path.update(path) else { return };
+                self.network.record(Event::PathChanged { interface_changed });
+                self.probe_id = self.probe_id.wrapping_add(1);
+                self.cancel_failover();
+                self.cancel_ai_failover();
+                if interface_changed && self.active_raw_yaml.is_some() {
+                    // Refresh interface-bound DHCP without evicting surviving streams.
+                    self.hot_reload_or_reconnect(ReloadCleanup::None, None, false);
+                    return;
                 }
                 let engine = self.engine.clone();
+                let operation = engine.current_operation();
+                let probe = self.probe_id;
                 self.perform(
-                    async move { engine.on_network_changed().await },
-                    |_| Message::Noop,
+                    async move { engine.on_network_changed(operation).await },
+                    move |ok| Message::Network(network::Action::PathReady(generation, stamp, probe, ok)),
                 );
             }
             Message::OpenDeepLink(uri) => {
@@ -4885,6 +4931,9 @@ impl OrbsiApp {
         self.cancel_ai_failover();
         self.invalidate_outlet_check();
         self.loading_initial = false;
+        if self.settings.active_profile_id.as_deref() != Some(id.as_str()) {
+            self.node_delays = Arc::default();
+        }
         self.settings.active_profile_id = Some(id);
         self.settings.selected_node = profile.selected;
         self.set_nodes(profile.nodes);
@@ -5180,6 +5229,47 @@ mod batch_tests {
         assert!(!batch.finish(new));
     }
 
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn stability_path_only_reacts_to_changes_and_redacts_addresses() {
+        use super::PhysicalPath;
+        let mut first = PhysicalPath { address: Some("192.0.2.1".into()),
+            #[cfg(target_os = "macos")]
+            interface: Some("en0".into()),
+        };
+        assert!(!format!("{first:?}").contains("192.0.2"));
+        assert_eq!(first.update(first.clone()), None);
+        let mut next = first.clone();
+        next.address = Some("192.0.2.2".into());
+        assert_eq!(first.update(next.clone()), Some(false));
+        #[cfg(target_os = "macos")]
+        {
+            next.interface = Some("en1".into());
+            assert_eq!(first.update(next), Some(true));
+        }
+        assert_eq!(first.update(PhysicalPath::default()), None);
+    }
+
+    #[test]
+    fn stability_rank_requires_fresh_success_and_respects_ai_preference() {
+        use super::{DelayError, NodeDelay, NodeItem, ranked_probe};
+        let nodes = ["HK", "JP", "US"].map(|code| NodeItem {
+            name: code.into(), protocol: "test".into(), region_code: code.into(),
+            delay_ms: None, delay_error: None, is_info: false,
+        });
+        let mut delays = [NodeDelay::default(); 3];
+        delays[0].apply(Ok(10));
+        delays[1].apply(Ok(75));
+        delays[2].apply(Ok(1));
+        let probes = [("HK".into(), Ok(10)), ("JP".into(), Ok(75)), ("US".into(), Err(DelayError::Failed))];
+        assert_eq!(ranked_probe(&nodes, &delays, &probes, true), Some(("JP".into(), 75)));
+        assert_eq!(ranked_probe(&nodes, &delays, &probes, false), Some(("HK".into(), 10)));
+        delays[0].apply(Err(DelayError::TimedOut));
+        delays[0].apply(Ok(10));
+        assert_eq!(ranked_probe(&nodes, &delays, &probes, false), Some(("JP".into(), 75)));
+        assert!(ranked_probe(&nodes, &delays, &probes[2..], false).is_none());
+    }
+
     #[test]
     fn failover_candidates_prioritize_fastest_favorites_same_region_and_skip_placeholders() {
         use super::{NodeDelay, NodeItem, select_failover_candidates};
@@ -5201,10 +5291,10 @@ mod batch_tests {
             mk("DE-Other", "DE"),
         ];
         let delays = vec![
-            NodeDelay { ms: Some(5), err: None },
+            NodeDelay::from(Ok(5)),
             NodeDelay::default(),
-            NodeDelay { ms: Some(240), err: None },
-            NodeDelay { ms: Some(45), err: None },
+            NodeDelay::from(Ok(240)),
+            NodeDelay::from(Ok(45)),
             NodeDelay::default(),
             NodeDelay::default(),
             NodeDelay::default(),
@@ -5376,10 +5466,10 @@ mod batch_tests {
             traffic_miss_count: 0,
             last_poll_mono: None,
             last_poll_wall: None,
-            #[cfg(target_os = "macos")]
-            active_mac_iface: orbsi_core::macos::primary_physical_interface(),
             #[cfg(not(target_os = "android"))]
             last_os_net_change: None,
+            #[cfg(not(target_os = "android"))]
+            physical_path: PhysicalPath::default(),
             wake_recovering: false,
             paths,
             engine,
@@ -5501,10 +5591,10 @@ mod batch_tests {
             mk("SG-Fast", "SG"),
         ]));
         app.node_delays = Arc::new(vec![
-            NodeDelay { ms: Some(1), err: None },
-            NodeDelay { ms: Some(120), err: None },
-            NodeDelay { ms: Some(90), err: None },
-            NodeDelay { ms: Some(30), err: None },
+            NodeDelay::from(Ok(1)),
+            NodeDelay::from(Ok(120)),
+            NodeDelay::from(Ok(90)),
+            NodeDelay::from(Ok(30)),
         ]);
         app.settings.favorite_nodes = vec!["剩余流量：171 GB".into(), "JP-Fav".into()];
 
@@ -5614,11 +5704,11 @@ mod batch_tests {
             mk("RU-Backup", "RU"),
         ];
         let ai_delays = vec![
-            NodeDelay { ms: Some(15), err: None },
-            NodeDelay { ms: None, err: Some(DelayError::TimedOut) },
-            NodeDelay { ms: Some(70), err: None },
-            NodeDelay { ms: Some(45), err: None },
-            NodeDelay { ms: Some(25), err: None },
+            NodeDelay::from(Ok(15)),
+            NodeDelay::from(Err(DelayError::TimedOut)),
+            NodeDelay::from(Ok(70)),
+            NodeDelay::from(Ok(45)),
+            NodeDelay::from(Ok(25)),
         ];
         let cands = select_ai_failover_candidates(&ai_nodes, &ai_delays, "US-Active");
         assert_eq!(cands[0], "SG-Fast");
@@ -5747,9 +5837,9 @@ mod batch_tests {
             mk("US-140ms", "US"),
         ]));
         app.ai_delays = Arc::new(vec![
-            NodeDelay { ms: Some(10), err: None },
-            NodeDelay { ms: Some(80), err: None },
-            NodeDelay { ms: Some(140), err: None },
+            NodeDelay::from(Ok(10)),
+            NodeDelay::from(Ok(80)),
+            NodeDelay::from(Ok(140)),
         ]);
         app.update(Message::SelectBestAiNode);
         assert_eq!(app.settings.ai_selected_node.as_deref(), Some("JP-80ms"));

@@ -3,24 +3,21 @@ set -eu
 cd "$(dirname "$0")/.."
 app="$PWD/target/apps/Orbsi.app"
 core="$app/Contents/Resources/core/mihomo"
-archive=""
 icon_tmp=""
 cleanup() {
-    [ -n "$archive" ] && rm -f "$archive" "$core.next"
+    rm -f "$core.next"
     [ -n "$icon_tmp" ] && rm -rf "$icon_tmp"
 }
 trap cleanup EXIT
 mkdir -p "$app/Contents/MacOS" "$(dirname "$core")"
-digest=a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34
+digest=5e0855f9cd09d6a6d78bea6109f42117bcde81d0ad56ef0a43abe466041af2f2
 verify() { printf '%s  %s\n' "$digest" "$1" | shasum -a 256 -c - >/dev/null; }
 if ! test -f "$core" || ! verify "$core"; then
     if test -n "${ORBSI_MIHOMO_MACOS:-}"; then
         verify "$ORBSI_MIHOMO_MACOS"
         install -m 0755 "$ORBSI_MIHOMO_MACOS" "$core"
     else
-        archive=$(mktemp)
-        curl --fail --location --retry 3 'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-darwin-arm64-v1.19.34.gz' -o "$archive"
-        gzip -dc "$archive" > "$core.next"
+        python3 scripts/build-mihomo.py darwin "$core.next"
         verify "$core.next"
         chmod 0755 "$core.next"
         mv "$core.next" "$core"

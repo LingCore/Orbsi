@@ -476,8 +476,9 @@ pub extern "system" fn Java_dev_lingcore_orbsi_OrbsiVpn_nativeOnNetworkChanged(
         return;
     };
     let engine = ProxyEngine::for_android_service(paths);
+    let operation = engine.current_operation();
     tile_runtime().spawn(async move {
-        engine.on_network_changed().await;
+        engine.on_network_changed(operation).await;
     });
 }
 

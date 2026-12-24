@@ -15,10 +15,21 @@ const CURRENT: &str = "network.jsonl";
 const PREVIOUS: &str = "network.previous.jsonl";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct FailureCounts {
+    pub certificate: usize,
+    pub tls: usize,
+    pub dns: usize,
+    pub reset: usize,
+    pub controller: usize,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct Counts {
     pub ok: usize,
     pub timeout: usize,
     pub failed: usize,
+    #[serde(default)]
+    pub details: FailureCounts,
 }
 
 impl Counts {
@@ -26,7 +37,17 @@ impl Counts {
         match result {
             Ok(_) => self.ok += 1,
             Err(DelayError::TimedOut) => self.timeout += 1,
-            Err(DelayError::Failed) => self.failed += 1,
+            Err(error) => {
+                self.failed += 1;
+                match error {
+                    DelayError::Certificate => self.details.certificate += 1,
+                    DelayError::Tls => self.details.tls += 1,
+                    DelayError::Dns => self.details.dns += 1,
+                    DelayError::Reset => self.details.reset += 1,
+                    DelayError::Controller => self.details.controller += 1,
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -42,6 +63,12 @@ pub struct Errors {
     pub unreachable: u32,
     pub refused_or_reset: u32,
     pub tls: u32,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub certificate: u32,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub tls_timeout: u32,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub eof: u32,
     pub other: u32,
     pub proxy_timeouts: u32,
     #[serde(default)]
@@ -53,6 +80,8 @@ pub struct Errors {
     #[serde(default)]
     pub ai_proxy_routes: u32,
 }
+
+fn zero(v: &u32) -> bool { *v == 0 }
 
 impl Errors {
     pub(crate) fn ingest_event(&mut self, level: &str, payload: &str, ai_group: Option<&str>) {
@@ -87,6 +116,14 @@ impl Errors {
         let timeout = line.contains("timeout")
             || line.contains("deadline exceeded")
             || line.contains("timed out");
+        let certificate = line.contains("certificate") || line.contains("x509:");
+        let tls = certificate || line.contains("tls:") || line.contains("tls handshake")
+            || line.contains("tls alert") || line.contains("tls error");
+        let eof = line.ends_with("eof") || line.ends_with("eof\"");
+        // Detail counters overlap the primary category, e.g. a reset during TLS.
+        self.certificate += u32::from(certificate);
+        self.tls_timeout += u32::from(tls && timeout);
+        self.eof += u32::from(eof);
         let is_proxy_dial = line.contains("[tcp] dial ")
             && !line.contains("dial direct ")
             && !line.contains("dial reject");
@@ -98,7 +135,7 @@ impl Errors {
                 || line.contains("refused")
                 || line.contains("reset by peer")
                 || line.contains("eof")
-                || line.contains("tls")
+                || tls
                 || line.contains("handshake")
                 || line.contains("unreachable")
                 || line.contains("no route")
@@ -126,7 +163,7 @@ impl Errors {
             self.unreachable += 1;
         } else if line.contains("refused") || line.contains("reset by peer") {
             self.refused_or_reset += 1;
-        } else if line.contains("tls") || line.contains("certificate") {
+        } else if tls {
             self.tls += 1;
         } else if timeout {
             self.timeout += 1;
@@ -187,6 +224,9 @@ pub enum Reason {
     Wake,
     AdapterLost,
     NetworkReturned,
+    PathChanged,
+    FollowUp,
+    ProbeFailed,
     ProxyTimeouts,
     AiOutletTimeouts,
     Manual,
@@ -232,9 +272,16 @@ pub enum Event {
         reason: Reason,
         before: Option<Health>,
     },
+    TransportReset { ok: bool },
     DnsFlush {
         ok: bool,
     },
+    OutletUnavailable { ai: bool },
+    OutletRecovered { ai: bool, observed_ms: u64 },
+    ActiveStream { reason: Reason },
+    CheckDeferred { reason: Reason },
+    Selection { ai: bool, counts: Counts, selected_ms: Option<u32> },
+    PathChanged { interface_changed: bool },
     Recheck {
         reason: Reason,
         result: DelayResult,
@@ -423,6 +470,20 @@ fn export(root: &Path, dir: &Path, snapshot: &Snapshot) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stability_classifies_tls_without_exporting_payloads_or_counting_protocol_names() {
+        let mut e = Errors::default();
+        for msg in ["[TCP] dial proxy TLS handshake timeout", "x509: certificate invalid for private.invalid",
+            "AnyTLS connection reset by peer", "unexpected EOF"] {
+            e.ingest_event("warning", msg, None);
+        }
+        assert_eq!((e.tls, e.certificate, e.tls_timeout, e.eof), (2, 1, 1, 1));
+        assert_eq!((e.proxy_failures, e.proxy_timeouts, e.refused_or_reset), (1, 1, 1));
+        assert!(!serde_json::to_string(&e).unwrap().contains("private"));
+        let old: Counts = serde_json::from_str(r#"{"ok":1,"timeout":0,"failed":2}"#).unwrap();
+        assert_eq!(old.details, FailureCounts::default());
+    }
 
     #[test]
     fn log_sampling_tracks_only_new_errors_and_survives_truncation() {

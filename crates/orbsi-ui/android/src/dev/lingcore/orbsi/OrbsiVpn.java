@@ -181,12 +181,15 @@ public final class OrbsiVpn extends VpnService {
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build();
         ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
+            private boolean waitingForReturn;
+
             @Override public void onAvailable(Network network) {
                 try { setUnderlyingNetworks(new Network[]{ network }); } catch (Exception ignored) {}
                 long handle = network.getNetworkHandle();
-                if (lastNetworkHandle != -1L && lastNetworkHandle != handle) {
+                if (waitingForReturn || (lastNetworkHandle != -1L && lastNetworkHandle != handle)) {
                     notifyRustNetworkChanged();
                 }
+                waitingForReturn = false;
                 lastNetworkHandle = handle;
             }
             @Override public void onLost(Network network) {
@@ -200,6 +203,7 @@ public final class OrbsiVpn extends VpnService {
                         notifyRustNetworkChanged();
                     } else {
                         try { setUnderlyingNetworks(null); } catch (Exception ignored) {}
+                        waitingForReturn = true;
                         lastNetworkHandle = -1L;
                     }
                 }
