@@ -28,7 +28,7 @@
 
 ## 下载与更新
 
-[下载 Orbsi v0.4.0](https://github.com/LingCore/Orbsi/releases/tag/v0.4.0) · [查看更新记录](CHANGELOG.md)
+[下载最新正式版](https://github.com/LingCore/Orbsi/releases/latest) · [查看更新记录](CHANGELOG.md)
 
 | 平台 | 版本 | 安装说明 |
 | --- | --- | --- |
@@ -45,7 +45,7 @@
 
 - **纯 TUN 虚拟网卡 · 零系统代理侵入**：Windows 采用 LocalSystem 服务（`orbsi-helper.exe`），macOS 采用常驻 LaunchDaemon（`dev.lingcore.orbsi.helper`），首次开启 TUN 仅触发一次管理员授权安装，后续开关、重连与开机自启零弹窗；严格校验调用方身份（Windows SID / macOS `getpeereid` + `LOCAL_PEERPID`）与数据目录边界；主程序退出或崩溃后由 Job Object / `kqueue` 自动销毁内核与虚拟网卡，macOS 采用 `SCDynamicStoreAddTemporaryValue` 临时注册 DNS，异常退出零残留。
 - **内置全局分流、自定义规则与原生「AI 专线出口」**：用户只需导入订阅节点即可生效；首次启动自动生成 `global-rules.yaml`（基于 MetaCubeX `.mrs` 规则集），内置国内直连、海外代理、可热开关的去广告及 Claude / OpenAI / Gemini 防风控与防 QUIC 漏 IP 规则；支持结构化自定义规则（高于全局规则且不影响规则升级）、交互式「连接与分流」实时一键加规则、独立 AI 订阅/节点双出口分流及日常 / AI 出口 IP 按需核验。
-- **智能故障切换与零断流热重载**：当前节点断流或无响应时自动探测并无感切至最快可用节点；切换订阅、更新 AI 专线、调整规则 / 模式 / DNS 或开启可选本地混合代理端口（默认关闭）均优先在线热重载，不重建 TUN 虚拟网卡。
+- **智能故障切换与在线热重载**：开启自动故障切换后，当前节点异常时探测备用节点，结合近期延迟、反复慢响应和失败比例选优。桌面端会保护仍在传输的连接，网卡通知和唤醒不会直接清空代理连接；切换订阅、更新 AI 专线、调整规则 / 模式 / DNS 或开启可选本地混合代理端口（默认关闭）均优先在线热重载，不重建 TUN 虚拟网卡。
 - **原生桌面界面与高分屏适配**：四标签直达导航与快捷系统托盘菜单（含节点 / AI 专线二级切换），节点列表按可见区域虚拟滚动，网速变化独立刷新，输入框支持系统输入法；Windows 与 macOS 均支持自由拖拽调整窗口大小，自动对齐系统 DPI 并提供 `85%–125%` 五档界面缩放，避免系统文本缩放叠加导致文字溢出。
 - **昼夜双主题与悬浮网速条**：内置「瓷白 · 浅色」与「赤曜 · 暗色」双主题、交互式 3D 地球连接开关以及双形态悬浮网速条（紧凑单行 / 仪表卡，滚轮切换，自动回收工作集内存）。
 - **订阅导入与测速管理**：支持远程 URL 订阅、本地 `.yaml` / `.yml`（桌面端支持拖拽导入）、剪贴板一键导入、`clash://` 与 `orbsi://` 协议链接及常见节点 URI（VLESS REALITY / WS / gRPC、VMess、Trojan、Hysteria2、TUIC v5、AnyTLS、Shadowsocks）；支持全局与单订阅自定义 User-Agent、已有订阅在线改名 / 修改链接 / 自动更新间隔、地区筛选、隐藏超时节点、节点收藏置顶、单节点即点测速与一键智能选优。
@@ -86,6 +86,9 @@ orbsi/
 环境要求：Windows 10 1809 及以上 x64、Visual Studio C++ Build Tools、Rust 1.98.0（参见 `rust-toolchain.toml`）。
 
 ```powershell
+# 使用 Python 3、Git 和 Go 1.27.4 构建固定版本的内核
+python scripts/build-mihomo.py windows core/mihomo.exe
+
 # 运行工作区全部单元测试
 cargo test --locked --workspace
 
@@ -144,9 +147,11 @@ Orbsi is proud to be part of the [LINUX DO community](https://linux.do).
 
 ## macOS 和 Android 本地构建
 
-macOS Apple Silicon 使用 `scripts/run-macos.sh` 启动应用。Android ARM64 使用 `scripts/run-android.sh` 构建并启动。运行前连接设备或启动模拟器，并配置 Android SDK 35、Build Tools 35、NDK r27c、JDK 17、Go 与 NSH 0.8.1。Android 构建会校验 Mihomo v1.19.34 源码，并为系统 VPN 提供的虚拟网卡应用项目内的补丁，保留独立内核的模式切换接口。首次开启 TUN 时按系统提示完成授权。
+macOS 和 Android 从源码构建内核需要 Python 3、Git 和 Go 1.27.4。macOS Apple Silicon 使用 `scripts/run-macos.sh` 启动应用。Android ARM64 使用 `scripts/run-android.sh` 构建并启动。运行前连接设备或启动模拟器，并配置 Android SDK 35、Build Tools 35、NDK r27c、JDK 17、Go 与 NSH 0.8.1。Android 构建会校验 Mihomo v1.19.34 源码，并为系统 VPN 提供的虚拟网卡应用项目内的补丁，保留独立内核的模式切换接口。首次开启 TUN 时按系统提示完成授权。
 
 
 macOS 预览版使用 `scripts/run-macos.sh --release` 构建。Android 正式签名构建需要先在本地配置 `ORBSI_KEYSTORE`、`ORBSI_KEY_ALIAS` 和 `NSH_KEYSTORE_PASSWORD`，再运行 `scripts/run-android.sh --release`。请将签名材料保存在仓库之外。
+
+三个平台共用[连接池补丁](core/patches/transport-epoch.patch)和[内核构建脚本](scripts/build-mihomo.py)。网络切换后，新请求会绕开旧的 AnyTLS 空闲会话、gRPC 传输和 XHTTP 上下行复用池。旧传输仍有使用者时等最后一个使用者退出再关闭。AnyTLS 只在复用会话打开新流失败、尚未交付给调用方时重新拨号一次。macOS 可用 `python3 scripts/build-mihomo.py test` 运行连接池竞态测试。
 
 内核源码及许可证见 [Mihomo v1.19.34](https://github.com/MetaCubeX/mihomo/tree/v1.19.34)。Android 的修改见 [VPN 文件描述符补丁](core/patches/android-vpn-fd.patch) 和 [构建脚本](scripts/build-android-core.sh)。
