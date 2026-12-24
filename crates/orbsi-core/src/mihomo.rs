@@ -47,6 +47,14 @@ pub struct TrafficSample {
     pub down_bytes_per_sec: u64,
 }
 
+/// Shared path events guard both outlets in one observation window.
+#[derive(Clone, Copy, Debug)]
+pub enum ProxyFlowScope {
+    Daily,
+    Ai,
+    Both,
+}
+
 /// Declares which pre-existing connections should be retired when hot-reloading
 /// Mihomo via `PUT /configs?force=true`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1582,10 +1590,9 @@ impl ProxyEngine {
         Some((best.0, best.1, results))
     }
 
-    /// Detects whether any active proxied connection on the target outlet (`ai_only` vs daily) is
-    /// actively advancing bytes right now (e.g. a 60s+ AI SSE stream or download) so passive
-    /// error heuristics never falsely trigger failover or DNS flushes mid-stream.
-    pub async fn has_advancing_proxy_flow(&self, operation: u64, ai_only: bool) -> bool {
+    /// Compare the same connection IDs across two samples. Outlet-specific
+    /// failures must not be masked by a healthy stream on the other outlet.
+    pub async fn has_advancing_proxy_flow(&self, operation: u64, scope: ProxyFlowScope) -> bool {
         let Some(sess) = self.active_session().await else {
             return false;
         };
@@ -1618,12 +1625,14 @@ impl ProxyEngine {
                 {
                     continue;
                 }
-                let on_ai = sess
-                    .ai_group
-                    .as_deref()
-                    .is_some_and(|ai| chains.iter().any(|n| n == ai));
-                if ai_only != on_ai {
-                    continue;
+                if !matches!(scope, ProxyFlowScope::Both) {
+                    let on_ai = sess
+                        .ai_group
+                        .as_deref()
+                        .is_some_and(|ai| chains.iter().any(|n| n == ai));
+                    if matches!(scope, ProxyFlowScope::Ai) != on_ai {
+                        continue;
+                    }
                 }
                 if !c.id.is_empty() {
                     totals.insert(c.id, c.upload.saturating_add(c.download));
@@ -1644,9 +1653,10 @@ impl ProxyEngine {
         let Some(second) = snapshot_bytes().await else {
             return false;
         };
-        second
-            .into_iter()
-            .any(|(id, bytes)| first.get(&id).is_some_and(|&prev| bytes > prev))
+        self.operation_is_current(operation)
+            && second
+                .into_iter()
+                .any(|(id, bytes)| first.get(&id).is_some_and(|&prev| bytes > prev))
     }
 
     /// Tests a single dedicated AI node against the live controller (mapping display name -> runtime name).
@@ -5079,16 +5089,17 @@ rules:
             {"id":"ai-sse","chains":["US-AI","Orbsi-AI"],"upload":1024,"download":8192},
             {"id":"daily-idle","chains":["JP-01","PROXY"],"upload":200,"download":200}
         ]}"#;
-        // AI outlet has an advancing SSE stream -> protected (`true`), while daily outlet is idle (`false`).
         let mock = async {
-            assert!(answer(&listener, 200, first).await.starts_with("GET /connections "));
-            assert!(answer(&listener, 200, second).await.starts_with("GET /connections "));
-            assert!(answer(&listener, 200, first).await.starts_with("GET /connections "));
-            assert!(answer(&listener, 200, second).await.starts_with("GET /connections "));
+            for _ in 0..3 {
+                for body in [first, second] {
+                    assert!(answer(&listener, 200, body).await.starts_with("GET /connections "));
+                }
+            }
         };
         let check = async {
-            assert!(engine.has_advancing_proxy_flow(0, true).await);
-            assert!(!engine.has_advancing_proxy_flow(0, false).await);
+            assert!(engine.has_advancing_proxy_flow(0, ProxyFlowScope::Ai).await);
+            assert!(!engine.has_advancing_proxy_flow(0, ProxyFlowScope::Daily).await);
+            assert!(engine.has_advancing_proxy_flow(0, ProxyFlowScope::Both).await);
         };
         tokio::join!(mock, check);
     }

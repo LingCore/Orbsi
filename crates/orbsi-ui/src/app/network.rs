@@ -3,6 +3,7 @@ use super::{Message, OrbsiApp};
 use orbsi_core::{
     config::{DelayError, DelayResult, ProxyMode},
     diagnostics::{Counts, Event, Health, Journal, Reason},
+    mihomo::ProxyFlowScope,
 };
 use std::time::{Duration, Instant};
 
@@ -243,7 +244,7 @@ impl OrbsiApp {
         self.perform(
             async move {
                 // Active-stream guard: never disturb an actively transferring AI SSE/gRPC stream.
-                if engine.has_advancing_proxy_flow(operation, true).await {
+                if engine.has_advancing_proxy_flow(operation, ProxyFlowScope::Ai).await {
                     return Action::AiChecked {
                         generation,
                         result: Ok(0),
@@ -310,12 +311,14 @@ impl OrbsiApp {
             async move {
                 let before = engine.network_health(offset).await.map(|(state, _)| state);
                 journal.record(Event::Check { reason, before });
-                // Active-stream guard: before flushing DNS or declaring an outage on passive
-                // heuristics, verify no existing proxied connection is actively streaming bytes
-                // (protects 60s+ AI SSE streams and downloads from false-positive failovers).
-                if matches!(reason, Reason::ProxyTimeouts | Reason::AllTimeout)
-                    && engine.has_advancing_proxy_flow(operation, false).await
-                {
+                // A wake or link return affects both outlets. Sample once so
+                // a quiet daily outlet cannot delay the AI stream check.
+                let scope = if matches!(reason, Reason::Wake | Reason::NetworkReturned) {
+                    ProxyFlowScope::Both
+                } else {
+                    ProxyFlowScope::Daily
+                };
+                if engine.has_advancing_proxy_flow(operation, scope).await {
                     return Action::Checked {
                         generation,
                         probe,
