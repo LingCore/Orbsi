@@ -1224,6 +1224,7 @@ rules:
         },
         &RuntimePolicyOverrides {
             block_ads: false,
+            claude_us_only: false,
             local_proxy_port: Some(7897),
             allow_lan: false,
             user_rules: vec![
@@ -2046,4 +2047,51 @@ a6: &a6 [*a5, *a5, *a5, *a5, *a5, *a5, *a5, *a5]
             "helper validator must reject malicious YAML:\n{evil}"
         );
     }
+}
+
+#[test]
+fn claude_protection_is_local_and_independent_of_mode_and_subscription() {
+    for mode in [ProxyMode::Rule, ProxyMode::Global, ProxyMode::Direct] {
+        for enabled in [false, true] {
+            let settings = AppSettings { claude_us_only: enabled, ..Default::default() };
+            let source = format!("{SAMPLE_YAML}\norbsi-claude-us: {}\n", !enabled);
+            let opts = RuntimeConfigOptions {
+                controller_addr: "127.0.0.1:12345".into(),
+                controller_secret: "test".into(),
+                mode,
+                override_dns: false,
+                ipv6: true,
+                tun_enable: true,
+                selected_node: None,
+                global_rules_yaml: None,
+                ai_outlet: None,
+            };
+            let built = build_runtime_config_with_policy(
+                &source, &opts, &RuntimePolicyOverrides::from_settings(&settings),
+            ).unwrap();
+            let config: Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
+            assert_eq!(config["orbsi-claude-us"].as_bool(), enabled.then_some(true));
+            if enabled {
+                assert_eq!(config["find-process-mode"], "always");
+                assert_eq!(config["sniffer"]["enable"], true);
+            }
+        }
+    }
+}
+
+#[test]
+fn claude_protection_keeps_native_android_client_inside_vpn() {
+    use crate::config::AppProxyMode;
+    let mut settings = AppSettings {
+        android_app_proxy_mode: AppProxyMode::OnlySelected,
+        android_app_proxy_packages: vec!["test.example".into()],
+        ..Default::default()
+    };
+    assert_eq!(settings.vpn_packages(), ["test.example"]);
+    settings.claude_us_only = true;
+    assert_eq!(settings.vpn_packages(), ["test.example", "com.anthropic.claude"]);
+    settings.android_app_proxy_mode = AppProxyMode::BypassSelected;
+    settings.android_app_proxy_packages.push("com.anthropic.claude".into());
+    assert_eq!(settings.vpn_packages(), ["test.example"]);
+    assert_eq!(settings.android_app_proxy_packages.len(), 2);
 }

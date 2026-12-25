@@ -473,6 +473,9 @@ pub struct AppSettings {
     /// without dropping TUN when the active daily node dies or times out.
     #[serde(default = "default_true")]
     pub auto_failover: bool,
+    /// Opt-in. Only applies while Orbsi controls the route.
+    #[serde(default)]
+    pub claude_us_only: bool,
     /// Built-in ad-blocking toggle (`RULE-SET,ads,REJECT`) without needing to hand-edit YAML.
     #[serde(default = "default_true")]
     pub block_ads: bool,
@@ -519,6 +522,7 @@ impl Default for AppSettings {
             android_app_proxy_mode: AppProxyMode::All,
             android_app_proxy_packages: Vec::new(),
             auto_failover: true,
+            claude_us_only: false,
             block_ads: true,
             local_proxy_port: None,
             allow_lan: false,
@@ -528,6 +532,23 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Keep the native client inside the VPN without changing saved per-app preferences.
+    #[cfg(any(test, target_os = "android"))]
+    pub(crate) fn vpn_packages(&self) -> Vec<String> {
+        const CLIENT: &str = "com.anthropic.claude";
+        let mut packages = self.android_app_proxy_packages.clone();
+        if self.claude_us_only {
+            match self.android_app_proxy_mode {
+                AppProxyMode::BypassSelected => packages.retain(|p| p.trim() != CLIENT),
+                AppProxyMode::OnlySelected if !packages.iter().any(|p| p.trim() == CLIENT) => {
+                    packages.push(CLIENT.into());
+                }
+                _ => {}
+            }
+        }
+        packages
+    }
+
     pub fn is_favorite_node(&self, name: &str) -> bool {
         self.favorite_nodes.iter().any(|n| n == name)
     }
@@ -1098,6 +1119,7 @@ mod tests {
         // Legacy settings.json gets safe 10x UX defaults
         let legacy: AppSettings = serde_json::from_str(r#"{"mode":"rule"}"#).unwrap();
         assert!(legacy.auto_failover);
+        assert!(!legacy.claude_us_only);
         assert!(legacy.block_ads);
         assert_eq!(legacy.local_proxy_port, None);
         assert!(!legacy.allow_lan);

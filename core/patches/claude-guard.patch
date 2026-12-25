@@ -1,0 +1,716 @@
+--- a/adapter/outboundgroup/selector.go
++++ b/adapter/outboundgroup/selector.go
+@@ -4,6 +4,7 @@
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
++	"sync"
+ 
+ 	C "github.com/metacubex/mihomo/constant"
+ 	P "github.com/metacubex/mihomo/constant/provider"
+@@ -16,6 +17,7 @@
+ type Selector struct {
+ 	*GroupBase
+ 	disableUDP bool
++	mu         sync.RWMutex
+ 	selected   string
+ 	testUrl    string
+ }
+@@ -83,7 +85,7 @@
+ func (s *Selector) Set(name string) error {
+ 	for _, proxy := range s.GetProxies(false) {
+ 		if proxy.Name() == name {
+-			s.selected = name
++			s.ForceSet(name)
+ 			return nil
+ 		}
+ 	}
+@@ -92,7 +94,9 @@
+ }
+ 
+ func (s *Selector) ForceSet(name string) {
++	s.mu.Lock()
+ 	s.selected = name
++	s.mu.Unlock()
+ }
+ 
+ // Unwrap implements C.ProxyAdapter
+@@ -102,6 +106,8 @@
+ 
+ func (s *Selector) selectedProxy(touch bool) C.Proxy {
+ 	proxies := s.GetProxies(touch)
++	s.mu.RLock()
++	defer s.mu.RUnlock()
+ 	for _, proxy := range proxies {
+ 		if proxy.Name() == s.selected {
+ 			return proxy
+--- a/config/config.go
++++ b/config/config.go
+@@ -46,6 +46,7 @@
+ 
+ // General config
+ type General struct {
++	OrbsiClaudeUS bool `json:"-"`
+ 	Inbound
+ 	Mode              T.TunnelMode            `json:"mode"`
+ 	UnifiedDelay      bool                    `json:"unified-delay"`
+@@ -402,6 +403,7 @@
+ }
+ 
+ type RawConfig struct {
++	OrbsiClaudeUS                 bool                    `yaml:"orbsi-claude-us" json:"orbsi-claude-us"`
+ 	Port                          int                     `yaml:"port" json:"port"`
+ 	SocksPort                     int                     `yaml:"socks-port" json:"socks-port"`
+ 	RedirPort                     int                     `yaml:"redir-port" json:"redir-port"`
+@@ -797,6 +799,7 @@
+ 		GeodataLoader:     cfg.GeodataLoader,
+ 		GeositeMatcher:    cfg.GeositeMatcher,
+ 		TCPConcurrent:     cfg.TCPConcurrent,
++		OrbsiClaudeUS:     cfg.OrbsiClaudeUS,
+ 		FindProcessMode:   cfg.FindProcessMode,
+ 		GlobalUA:          cfg.GlobalUA,
+ 		ETagSupport:       cfg.ETagSupport,
+--- a/hub/executor/executor.go
++++ b/hub/executor/executor.go
+@@ -87,6 +87,7 @@
+ 	log.SetLevel(cfg.General.LogLevel)
+ 
+ 	tunnel.OnSuspend()
++	tunnel.ConfigureClaudeGuard(cfg.General.OrbsiClaudeUS)
+ 
+ 	ca.ResetCertificate()
+ 	for _, c := range cfg.TLS.CustomTrustCert {
+--- a/hub/route/cache.go
++++ b/hub/route/cache.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"github.com/metacubex/mihomo/component/resolver"
+ 	"github.com/metacubex/mihomo/component/transportepoch"
++	"github.com/metacubex/mihomo/tunnel"
+ 
+ 	"github.com/metacubex/chi"
+ 	"github.com/metacubex/chi/render"
+@@ -13,6 +14,7 @@
+ 	r := chi.NewRouter()
+ 	r.Post("/transport/reset", func(w http.ResponseWriter, r *http.Request) {
+ 		transportepoch.Advance()
++		tunnel.ResetClaudeGuard()
+ 		render.NoContent(w, r)
+ 	})
+ 	r.Post("/fakeip/flush", flushFakeIPPool)
+--- a/hub/route/proxies.go
++++ b/hub/route/proxies.go
+@@ -29,6 +29,14 @@
+ 		r.Use(parseProxyName, findProxyByName)
+ 		r.Get("/", getProxy)
+ 		r.Get("/delay", getProxyDelay)
++		r.Get("/orbsi-us", func(w http.ResponseWriter, r *http.Request) {
++			proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
++			if !tunnel.VerifyUSCandidate(r.Context(), proxy) {
++				w.WriteHeader(http.StatusForbidden)
++				return
++			}
++			render.NoContent(w, r)
++		})
+ 		r.Put("/", updateProxy)
+ 		r.Delete("/", unfixedProxy)
+ 	})
+@@ -95,6 +103,7 @@
+ 		return
+ 	}
+ 
++	tunnel.ClaudeSelectorChanged(proxy.Name())
+ 	cachefile.Cache().SetSelected(proxy.Name(), req.Name)
+ 	if SwitchProxiesCallback != nil {
+ 		// refresh tray menu
+--- a/hub/route/server.go
++++ b/hub/route/server.go
+@@ -20,6 +20,7 @@
+ 	C "github.com/metacubex/mihomo/constant"
+ 	"github.com/metacubex/mihomo/log"
+ 	"github.com/metacubex/mihomo/ntp"
++	"github.com/metacubex/mihomo/tunnel"
+ 	"github.com/metacubex/mihomo/tunnel/statistic"
+ 
+ 	"github.com/metacubex/chi"
+@@ -46,10 +47,11 @@
+ }
+ 
+ type Traffic struct {
+-	Up        int64 `json:"up"`
+-	Down      int64 `json:"down"`
+-	UpTotal   int64 `json:"upTotal"`
+-	DownTotal int64 `json:"downTotal"`
++	ClaudeBlocked bool  `json:"claudeBlocked,omitempty"`
++	Up            int64 `json:"up"`
++	Down          int64 `json:"down"`
++	UpTotal       int64 `json:"upTotal"`
++	DownTotal     int64 `json:"downTotal"`
+ }
+ 
+ type Memory struct {
+@@ -393,10 +395,11 @@
+ 		up, down := t.Now()
+ 		upTotal, downTotal := t.Total()
+ 		if err := json.NewEncoder(buf).Encode(Traffic{
+-			Up:        up,
+-			Down:      down,
+-			UpTotal:   upTotal,
+-			DownTotal: downTotal,
++			ClaudeBlocked: tunnel.ClaudeBlocked(),
++			Up:            up,
++			Down:          down,
++			UpTotal:       upTotal,
++			DownTotal:     downTotal,
+ 		}); err != nil {
+ 			break
+ 		}
+--- /dev/null
++++ b/tunnel/orbsi_guard.go
+@@ -0,0 +1,256 @@
++package tunnel
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/netip"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++	"golang.org/x/sync/singleflight"
++)
++
++// Do not rely on subscription rules, user overrides, or the active routing mode.
++var claudeDomains = map[string]bool{
++	"anthropic.com": true, "anthropic.ai": true, "anthropic.team": true,
++	"anthropicusercontent.com": true, "anthropic.com.cdn.cloudflare.net": true,
++	"anthropic-com.ghost.io": true, "servd-anthropic-website.b-cdn.net": true,
++	"ant.dev": true, "antspace.dev": true, "claude.ai": true, "claude.com": true,
++	"claude.app": true, "claude.dev": true, "claude.gg": true, "claude.new": true,
++	"claude.site": true, "clau.de": true, "chatbotclaude.com": true, "claudeacademy.com": true,
++	"claudeusercontent.com": true, "claudemcpclient.com": true, "claudemcpcontent.com": true,
++	"claudepages.dev": true, "claudestudio.com": true,
++}
++
++func claudeTarget(m *C.Metadata) bool {
++	for _, host := range []string{m.Host, m.SniffHost} {
++		host = strings.TrimRight(strings.ToLower(host), ".")
++		for host != "" {
++			if claudeDomains[host] {
++				return true
++			}
++			_, host, _ = strings.Cut(host, ".")
++		}
++	}
++	switch strings.ToLower(m.Process) {
++	case "claude", "claude.exe", "claude helper", "claude helper (renderer)", "claude helper (gpu)", "claude helper (plugin)", "com.anthropic.claude":
++		return true
++	}
++	return strings.Contains(strings.ToLower(m.ProcessPath), "/claude.app/contents/")
++}
++
++var (
++	errClaudeBlocked   = errors.New("protected route unavailable")
++	claudeGuardEnabled atomic.Bool
++	claudeBlocked      atomic.Bool
++	claudeGeneration   atomic.Uint64
++	claudeMu           sync.Mutex
++	protected          = make(map[*claudeFlow]C.Conn)
++	checks             singleflight.Group
++)
++
++func ConfigureClaudeGuard(enabled bool) {
++	claudeGuardEnabled.Store(enabled)
++	ResetClaudeGuard()
++}
++
++func ClaudeBlocked() bool { return claudeBlocked.Load() }
++
++func ResetClaudeGuard() { ClaudeSelectorChanged("") }
++
++// Retire the affected protected streams only. A late verification or dial from
++// an earlier generation cannot register a new stream after this point.
++func ClaudeSelectorChanged(name string) {
++	retireClaude(name, nil)
++}
++
++// If a previously healthy node loses verification, also retire long-lived
++// streams using that exact node. Never close unrelated application streams.
++func retireClaude(name string, failed *claudeFlow) {
++	claudeMu.Lock()
++	if failed != nil && !failed.current() {
++		claudeMu.Unlock()
++		return
++	}
++	claudeGeneration.Add(1)
++	claudeBlocked.Store(failed != nil)
++	var retire []C.Conn
++	for flow, conn := range protected {
++		if (failed != nil && flow.leaf == failed.leaf) || (failed == nil && (name == "" || flow.uses(name))) {
++			delete(protected, flow)
++			retire = append(retire, conn)
++		}
++	}
++	claudeMu.Unlock()
++	for _, conn := range retire {
++		_ = conn.Close()
++	}
++}
++
++type claudeFlow struct {
++	epoch  uint64
++	leaf   C.Proxy
++	groups []C.Proxy
++}
++
++func (f *claudeFlow) uses(name string) bool {
++	for _, group := range f.groups {
++		if group.Name() == name {
++			return true
++		}
++	}
++	return false
++}
++
++func (f *claudeFlow) release() {
++	claudeMu.Lock()
++	delete(protected, f)
++	claudeMu.Unlock()
++}
++
++// Never dial through a selector twice. Reject mutable chains and built-in
++// adapters (including DIRECT and COMPATIBLE), even on a custom rule.
++func pinClaudeFlow(p C.Proxy, m *C.Metadata, epoch uint64) *claudeFlow {
++	f := &claudeFlow{epoch: epoch}
++	for p != nil && p.Type() == C.Selector {
++		if len(f.groups) >= 8 {
++			return nil
++		}
++		f.groups = append(f.groups, p)
++		p = p.Unwrap(m, false)
++	}
++	if p == nil || p.Type() < C.Shadowsocks || p.ProxyInfo().DialerProxy != "" {
++		return nil
++	}
++	f.leaf = p
++	return f
++}
++
++func (f *claudeFlow) current() bool {
++	return claudeGuardEnabled.Load() && Status() == Running && f.epoch == claudeGeneration.Load()
++}
++
++// Only overlapping checks on the identical runtime proxy may share a result.
++// No positive cache persists between requests, retries, or network changes.
++func (f *claudeFlow) verified(ctx context.Context, check func(context.Context, C.Proxy) bool) bool {
++	if !f.current() {
++		return false
++	}
++	key := fmt.Sprintf("%d:%p", f.epoch, f.leaf)
++	result := checks.DoChan(key, func() (any, error) {
++		probe, cancel := context.WithTimeout(context.Background(), 4*time.Second)
++		defer cancel()
++		return check(probe, f.leaf), nil
++	})
++	select {
++	case r := <-result:
++		return r.Err == nil && r.Val == true && f.current()
++	case <-ctx.Done():
++		return false
++	}
++}
++
++func VerifyUSCandidate(ctx context.Context, p C.Proxy) bool {
++	f := pinClaudeFlow(p, &C.Metadata{}, claudeGeneration.Load())
++	return f != nil && len(f.groups) == 0 && f.verified(ctx, checkUS)
++}
++
++func (f *claudeFlow) dial(ctx context.Context, m *C.Metadata, check func(context.Context, C.Proxy) bool) (C.Conn, error) {
++	if !f.verified(ctx, check) {
++		if ctx.Err() == nil {
++			retireClaude("", f)
++		}
++		return nil, errClaudeBlocked
++	}
++	conn, err := f.leaf.DialContext(ctx, m)
++	if err != nil {
++		return nil, errClaudeBlocked
++	}
++	for i := len(f.groups) - 1; i >= 0; i-- {
++		conn.AppendToChains(f.groups[i])
++	}
++	claudeMu.Lock()
++	prior := protected[f]
++	ok := f.current()
++	if ok {
++		protected[f] = conn
++	}
++	claudeMu.Unlock()
++	if prior != nil {
++		_ = prior.Close()
++	}
++	if !ok {
++		_ = conn.Close()
++		return nil, errClaudeBlocked
++	}
++	return conn, nil
++}
++
++const checkHost = "www.cloudflare.com"
++
++// Independent, certificate-verified HTTPS. No system proxy, redirects,
++// shared HTTP pool, controller credentials, or requests to Claude.
++func checkUS(ctx context.Context, p C.Proxy) bool {
++	t := &http.Transport{
++		DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 16384,
++		DialContext: func(_ context.Context, _ string, addr string) (net.Conn, error) {
++			if addr != checkHost+":443" {
++				return nil, errClaudeBlocked
++			}
++			// net/http detaches its dial context from request cancellation.
++			// Bound the adapter itself as well as the HTTP round trip.
++			return p.DialContext(ctx, &C.Metadata{NetWork: C.TCP, Type: C.INNER, Host: checkHost, DstPort: 443})
++		},
++	}
++	defer t.CloseIdleConnections()
++	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+checkHost+"/cdn-cgi/trace", nil)
++	if err != nil {
++		return false
++	}
++	resp, err := t.RoundTrip(req)
++	if err != nil {
++		return false
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != 200 || resp.TLS == nil || len(resp.TLS.VerifiedChains) == 0 {
++		return false
++	}
++	body, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
++	return err == nil && len(body) <= 4096 && validUSTrace(string(body))
++}
++
++func validUSTrace(body string) bool {
++	seen := map[string]bool{}
++	for _, line := range strings.Split(body, "\n") {
++		k, v, _ := strings.Cut(strings.TrimSuffix(line, "\r"), "=")
++		switch k {
++		case "ip":
++			ip, err := netip.ParseAddr(v)
++			if err != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Zone() != "" {
++				return false
++			}
++		case "loc":
++			if v != "US" {
++				return false
++			}
++		case "h":
++			if v != checkHost {
++				return false
++			}
++		default:
++			continue
++		}
++		if seen[k] {
++			return false
++		}
++		seen[k] = true
++	}
++	return len(seen) == 3
++}
+--- /dev/null
++++ b/tunnel/orbsi_guard_test.go
+@@ -0,0 +1,139 @@
++package tunnel
++
++import (
++	"context"
++	"errors"
++	C "github.com/metacubex/mihomo/constant"
++	"sync/atomic"
++	"testing"
++)
++
++type guardNode struct {
++	C.Proxy
++	name  string
++	kind  C.AdapterType
++	child C.Proxy
++	calls atomic.Int32
++	last  *guardConn
++}
++
++func (p *guardNode) Name() string                     { return p.name }
++func (p *guardNode) Type() C.AdapterType              { return p.kind }
++func (p *guardNode) ProxyInfo() C.ProxyInfo           { return C.ProxyInfo{} }
++func (p *guardNode) Unwrap(*C.Metadata, bool) C.Proxy { return p.child }
++func (p *guardNode) DialContext(_ context.Context, m *C.Metadata) (C.Conn, error) {
++	p.calls.Add(1)
++	if m.Host == checkHost {
++		return nil, errors.New("offline")
++	}
++	p.last = &guardConn{}
++	return p.last, nil
++}
++
++type guardConn struct {
++	C.Conn
++	closed atomic.Bool
++}
++
++func (c *guardConn) Close() error                  { c.closed.Store(true); return nil }
++func (c *guardConn) AppendToChains(C.ProxyAdapter) {}
++
++func TestOrbsiClaudeClassification(t *testing.T) {
++	for _, m := range []C.Metadata{{Host: "API.ANTHROPIC.COM."}, {SniffHost: "claude.ai"}, {Process: "Claude.exe"}, {Process: "com.anthropic.claude"}, {ProcessPath: "/Applications/Claude.app/Contents/Helper"}} {
++		if !claudeTarget(&m) {
++			t.Fatal("missed protected connection")
++		}
++	}
++	for _, m := range []C.Metadata{{Host: "notclaude.ai"}, {Host: "claude.ai.example"}, {Host: "openai.com"}, {Process: "browser"}, {Host: "modelcontextprotocol.io"}} {
++		if claudeTarget(&m) {
++			t.Fatal("unrelated connection blocked")
++		}
++	}
++	const trace = "h=www.cloudflare.com\nip=203.0.113.1\nloc=US\n"
++	if !validUSTrace(trace) {
++		t.Fatal("rejected valid trace")
++	}
++	for _, body := range []string{"", "loc=US", trace + "loc=JP", trace + "loc=US", trace + "ip=127.0.0.1", "h=www.cloudflare.com\nip=203.0.113.1\nloc=JP\n"} {
++		if validUSTrace(body) {
++			t.Fatal("accepted malformed or non-US trace")
++		}
++	}
++}
++
++func TestOrbsiClaudeSwitchAndDeny(t *testing.T) {
++	OnRunning()
++	ConfigureClaudeGuard(true)
++	defer ConfigureClaudeGuard(false)
++	defer OnSuspend()
++	ctx := context.Background()
++	m := &C.Metadata{Host: "claude.ai", NetWork: C.TCP, DstPort: 443}
++	us := &guardNode{name: "A", kind: C.Vless}
++	other := &guardNode{name: "B", kind: C.Vless}
++	group := &guardNode{name: "ai", kind: C.Selector, child: us}
++	for _, kind := range []C.AdapterType{C.Direct, C.Reject, C.LoadBalance, C.Compatible, C.Fallback, C.Relay} {
++		if pinClaudeFlow(&guardNode{kind: kind}, m, claudeGeneration.Load()) != nil {
++			t.Fatal("unsafe route")
++		}
++	}
++	if VerifyUSCandidate(ctx, us) || us.calls.Load() != 1 {
++		t.Fatal("offline proxy admitted")
++	}
++	check := func(_ context.Context, p C.Proxy) bool { return p == us }
++	flow := pinClaudeFlow(group, m, claudeGeneration.Load())
++	defer flow.release()
++	if _, err := flow.dial(ctx, m, check); err != nil || us.calls.Load() != 2 {
++		t.Fatal("US not reached")
++	}
++	ClaudeSelectorChanged("daily")
++	if us.last.closed.Load() {
++		t.Fatal("unrelated switch closed active stream")
++	}
++	group.child = other
++	ClaudeSelectorChanged("ai")
++	if !us.last.closed.Load() {
++		t.Fatal("old protected stream survived")
++	}
++	flow = pinClaudeFlow(group, m, claudeGeneration.Load())
++	if _, err := flow.dial(ctx, m, check); err == nil || other.calls.Load() != 0 {
++		t.Fatal("dialed non-US")
++	}
++	group.child = us
++	ClaudeSelectorChanged("ai")
++	flow = pinClaudeFlow(group, m, claudeGeneration.Load())
++	if _, err := flow.dial(ctx, m, check); err != nil {
++		t.Fatal("recovery failed")
++	}
++	otherFlow := pinClaudeFlow(group, m, claudeGeneration.Load())
++	if _, err := otherFlow.dial(ctx, m, func(context.Context, C.Proxy) bool { return false }); err == nil || !us.last.closed.Load() || !ClaudeBlocked() {
++		t.Fatal("lost verification did not retire old flow")
++	}
++	flow = pinClaudeFlow(group, m, claudeGeneration.Load())
++	if _, err := flow.dial(ctx, m, check); err != nil {
++		t.Fatal("recovery failed")
++	}
++	ResetClaudeGuard()
++	if !us.last.closed.Load() {
++		t.Fatal("network reset did not retire stale flow")
++	}
++}
++
++func TestOrbsiClaudeLateResult(t *testing.T) {
++	OnRunning()
++	ConfigureClaudeGuard(true)
++	defer ConfigureClaudeGuard(false)
++	defer OnSuspend()
++	node := &guardNode{name: "A", kind: C.Trojan}
++	m := &C.Metadata{Host: "claude.ai"}
++	flow := pinClaudeFlow(node, m, claudeGeneration.Load())
++	started, finish, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
++	go func() {
++		_, err := flow.dial(context.Background(), m, func(context.Context, C.Proxy) bool { close(started); <-finish; return true })
++		done <- err
++	}()
++	<-started
++	ClaudeSelectorChanged("ai")
++	close(finish)
++	if <-done == nil || node.calls.Load() != 0 {
++		t.Fatal("stale positive result escaped")
++	}
++}
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -57,7 +57,7 @@
+ 	udpInOnce sync.Once
+ 
+ 	// Outbound Rule
+-	mode = Rule
++	mode = atomic.NewInt32Enum(Rule)
+ 
+ 	// default timeout for UDP session
+ 	udpTimeout = 60 * time.Second
+@@ -249,12 +249,15 @@
+ 
+ // Mode return current mode
+ func Mode() TunnelMode {
+-	return mode
++	return mode.Load()
+ }
+ 
+ // SetMode change the mode of tunnel
+ func SetMode(m TunnelMode) {
+-	mode = m
++	if mode.Load() != m {
++		mode.Store(m)
++		ResetClaudeGuard()
++	}
+ }
+ 
+ func FindProcessMode() process.FindProcessMode {
+@@ -398,7 +401,7 @@
+ 		helper.FindProcess = nil
+ 	}
+ 
+-	switch mode {
++	switch Mode() {
+ 	case Direct:
+ 		proxy = proxies["DIRECT"]
+ 	case Global:
+@@ -431,13 +434,23 @@
+ 	}
+ 	fixMetadata(metadata) // fix some metadata not set via metadata.SetRemoteAddr or metadata.SetRemoteAddress
+ 
+-	if err := preHandleMetadata(metadata.Clone()); err != nil { // precheck without modify metadata
++	checked := metadata.Clone()
++	if err := preHandleMetadata(checked); err != nil { // precheck without modify metadata
+ 		packet.Drop()
+ 		log.Debugln("[Metadata PreHandle] error: %s", err)
+ 		return
+ 	}
+ 
++	// UDP NAT entries are keyed by source socket. Check every destination before reuse.
++	if claudeGuardEnabled.Load() && claudeTarget(checked) {
++		packet.Drop()
++		return
++	}
+ 	key := packet.Key()
++	// A different QUIC destination must be sniffed even on the same source socket.
++	if claudeGuardEnabled.Load() && metadata.DstPort == 443 {
++		key += "|" + metadata.RemoteAddress()
++	}
+ 	sender, loaded := natTable.GetOrCreate(key, func() C.PacketSender {
+ 		sender := newPacketSender()
+ 		if sniffingEnable && snifferDispatcher.Enable() {
+@@ -463,6 +476,9 @@
+ 				return nil, nil, err
+ 			}
+ 
++			if claudeGuardEnabled.Load() && claudeTarget(metadata) {
++				return nil, nil, errClaudeBlocked
++			}
+ 			dialMetadata := metadata.Pure()
+ 			ctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)
+ 			defer cancel()
+@@ -516,12 +532,14 @@
+ 	}
+ 	fixMetadata(metadata) // fix some metadata not set via metadata.SetRemoteAddr or metadata.SetRemoteAddress
+ 
++	guardEpoch := claudeGeneration.Load()
+ 	preHandleFailed := false
+ 	if err := preHandleMetadata(metadata); err != nil {
+ 		log.Debugln("[Metadata PreHandle] error: %s", err)
+ 		preHandleFailed = true
+ 	}
+ 
++	protectedHost := claudeGuardEnabled.Load() && claudeTarget(metadata)
+ 	conn := connCtx.Conn()
+ 	conn.ResetPeeked() // reset before sniffer
+ 	if sniffingEnable && snifferDispatcher.Enable() {
+@@ -557,6 +575,15 @@
+ 		return
+ 	}
+ 
++	var guard *claudeFlow
++	if claudeGuardEnabled.Load() && (protectedHost || claudeTarget(metadata)) {
++		guard = pinClaudeFlow(proxy, metadata, guardEpoch)
++		if guard == nil {
++			claudeBlocked.Store(true)
++			return
++		}
++		defer guard.release()
++	}
+ 	dialMetadata := metadata
+ 	if len(metadata.Host) > 0 {
+ 		if node, ok := resolver.DefaultHosts.Search(metadata.Host, false); ok {
+@@ -574,7 +601,19 @@
+ 	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
+ 	defer cancel()
+ 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
+-		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
++		if guard != nil {
++			// Never retry protected traffic via a mutable group, or reuse a prior verdict.
++			remoteConn, err = guard.dial(ctx, dialMetadata, checkUS)
++			if guard.current() {
++				claudeBlocked.Store(err != nil)
++			}
++			if err != nil {
++				cancel()
++				return nil, err
++			}
++		} else {
++			remoteConn, err = proxy.DialContext(ctx, dialMetadata)
++		}
+ 		if err != nil {
+ 			return
+ 		}
+@@ -605,7 +644,9 @@
+ 		}
+ 		return
+ 	}, func(err error) {
+-		logMetadataErr(metadata, rule, proxy, err)
++		if guard == nil {
++			logMetadataErr(metadata, rule, proxy, err)
++		}
+ 	})
+ 	if err != nil {
+ 		return
+@@ -642,9 +683,9 @@
+ 		} else {
+ 			log.Infoln("[%s] %s --> %s match %s using %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), rule.RuleType().String(), remoteConn.Chains().String())
+ 		}
+-	case mode == Global:
++	case Mode() == Global:
+ 		log.Infoln("[%s] %s --> %s using GLOBAL", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
+-	case mode == Direct:
++	case Mode() == Direct:
+ 		log.Infoln("[%s] %s --> %s using DIRECT", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
+ 	default:
+ 		log.Infoln("[%s] %s --> %s doesn't match any rule using %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), remoteConn.Chains().String())

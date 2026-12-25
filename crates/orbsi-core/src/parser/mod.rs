@@ -866,6 +866,7 @@ fn normalize(mut map: Mapping) -> Result<(Mapping, Vec<NodeItem>, String), Strin
 pub struct RuntimePolicyOverrides {
     pub user_rules: Vec<UserRule>,
     pub block_ads: bool,
+    pub claude_us_only: bool,
     pub local_proxy_port: Option<u16>,
     pub allow_lan: bool,
 }
@@ -875,6 +876,7 @@ impl Default for RuntimePolicyOverrides {
         Self {
             user_rules: Vec::new(),
             block_ads: true,
+            claude_us_only: false,
             local_proxy_port: None,
             allow_lan: false,
         }
@@ -886,6 +888,7 @@ impl RuntimePolicyOverrides {
         Self {
             user_rules: settings.user_rules.clone(),
             block_ads: settings.block_ads,
+            claude_us_only: settings.claude_us_only,
             local_proxy_port: settings.local_proxy_port,
             allow_lan: settings.allow_lan,
         }
@@ -1125,11 +1128,23 @@ pub fn build_runtime_config_with_policy(
             );
         }
 
-        // Only enable OS socket-table process inspection if compiled rules actually match PROCESS-*.
+        // Local policy is inserted only after stripping subscription-controlled top-level keys.
+        // The core checks process and destination even when rule matching is bypassed.
+        if policy.claude_us_only {
+            map.insert("orbsi-claude-us".into(), true.into());
+            // Do not inherit skip-domain/skip-port overrides from an untrusted subscription.
+            map.remove("sniffer");
+        }
         let has_proc_rules = rules_use_process_matching(&map);
         map.insert(
             Value::String("find-process-mode".into()),
-            Value::String(if has_proc_rules { "strict" } else { "off" }.into()),
+            Value::String(if policy.claude_us_only {
+                "always"
+            } else if has_proc_rules {
+                "strict"
+            } else {
+                "off"
+            }.into()),
         );
     }
 

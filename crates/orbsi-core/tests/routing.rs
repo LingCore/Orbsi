@@ -899,6 +899,7 @@ proxy-groups:
             },
             &RuntimePolicyOverrides {
                 block_ads: true,
+                claude_us_only: false,
                 local_proxy_port: Some(mixed),
                 allow_lan: false,
                 user_rules,
@@ -1420,4 +1421,93 @@ async fn dedicated_ai_outlet_routes_ai_vs_daily_vs_direct_and_blocks_quic() {
     let _ = probe(relay, &log, "alkalimakersuite-pa.clients6.google.com", 443, "REJECT");
     let _ = probe(relay, &log, "www.youtube.com", 443, "REJECT");
     eprintln!("Live Mihomo dual-outlet (Orbsi-AI vs Daily vs DIRECT + QUIC REJECT) OK");
+}
+
+// A local CONNECT sink sees the destination before any TLS payload. Neither
+// the independent region service nor a protected site is contacted for real.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_guard_rechecks_live_switches_and_never_dials_on_failed_verification() {
+    let binary = std::env::var_os("ORBSI_TEST_MIHOMO").map(PathBuf::from).unwrap_or_else(|| {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(if cfg!(target_os = "macos") {
+            "target/apps/Orbsi.app/Contents/Resources/core/mihomo"
+        } else {
+            "core/mihomo.exe"
+        })
+    });
+    if !binary.is_file() {
+        assert!(!require_live_core(), "required local core missing");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control = format!("127.0.0.1:{}", tcp_port());
+    let mixed = tcp_port();
+    let config = json!({
+        "mixed-port": mixed, "bind-address": "127.0.0.1", "allow-lan": false,
+        "external-controller": control, "secret": "local-test",
+        "tun": {"enable": false}, "dns": {"enable": false},
+        "orbsi-claude-us": true, "find-process-mode": "always",
+        "hosts": {"api.anthropic.com": "127.0.0.1"},
+        "proxies": [
+            {"name":"A","type":"http","server":"127.0.0.1","port":a.local_addr().unwrap().port()},
+            {"name":"B","type":"http","server":"127.0.0.1","port":b.local_addr().unwrap().port()}
+        ],
+        "proxy-groups": [{"name":"AI","type":"select","proxies":["A","B"]}],
+        "rules": ["MATCH,AI"]
+    });
+    let file = dir.path().join("config.yaml");
+    fs::write(&file, config.to_string()).unwrap();
+    let _child = Core(Command::new(binary).arg("-d").arg(dir.path()).arg("-f").arg(file)
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+    let base = format!("http://{control}");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while http.get(format!("{base}/version")).bearer_auth("local-test").send().await.is_err() {
+        assert!(Instant::now() < deadline, "core not ready");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    async fn open(mixed: u16, host: &str, port: u16) -> tokio::net::TcpStream {
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1",mixed)).await.unwrap();
+        let req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+        socket.write_all(req.as_bytes()).await.unwrap();
+        socket
+    }
+    async fn target(listener: &tokio::net::TcpListener, expected: &str) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut socket).read_line(&mut line).await.unwrap();
+            assert!(line.starts_with(&format!("CONNECT {expected} ")), "expected {expected}, got {line}");
+            if expected == "ordinary.example:443" {
+                socket.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nok\n").await.unwrap();
+            }
+        }).await.unwrap();
+    }
+    let probe = http.get(format!("{base}/proxies/A/orbsi-us")).bearer_auth("local-test");
+    let (reply, ()) = tokio::join!(probe.send(), target(&a, "www.cloudflare.com:443"));
+    assert_eq!(reply.unwrap().status(), reqwest::StatusCode::FORBIDDEN);
+    for (name, listener) in [("A", &a), ("B", &b)] {
+        http.put(format!("{base}/proxies/AI")).bearer_auth("local-test")
+            .json(&json!({"name":name})).send().await.unwrap().error_for_status().unwrap();
+        let mut protected = open(mixed, "api.anthropic.com", 443).await;
+        target(listener, "www.cloudflare.com:443").await;
+        let mut discarded = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), protected.read_to_end(&mut discarded))
+            .await.expect("unverified connection must close");
+        let mut daily = open(mixed, "ordinary.example", 443).await;
+        target(listener, "ordinary.example:443").await;
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), daily.read_to_end(&mut reply))
+            .await.unwrap().unwrap();
+        assert!(reply.ends_with(b"ok\n"));
+    }
+    http.patch(format!("{base}/configs")).bearer_auth("local-test")
+        .json(&json!({"mode":"direct"})).send().await.unwrap().error_for_status().unwrap();
+    let mut client = open(mixed, "api.anthropic.com", direct.local_addr().unwrap().port()).await;
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut buf)).await
+        .expect("direct attempt was not closed").ok();
+    assert!(tokio::time::timeout(Duration::from_millis(100), direct.accept()).await.is_err());
 }

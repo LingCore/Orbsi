@@ -518,6 +518,14 @@ pub fn settings(s: Style) -> AnyElement {
         ))
         .child(toggle(
             s,
+            "Claude 美国出口保护",
+            "仅在 Orbsi 连接时生效 · 经 Cloudflare 核验，非美国或核验失败时拦截",
+            (I::ShieldCheckDuotone, I::ShieldCheckFill),
+            |a| a.claude_us_only,
+            Message::ToggleClaudeProtection,
+        ))
+        .child(toggle(
+            s,
             "全局分流规则",
             "默认开 · 国内直连、海外与 AI 防风控自动分流 · 热生效",
             (I::SlidersHorizontalDuotone, I::SlidersHorizontalFill),

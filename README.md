@@ -141,6 +141,12 @@ Orbsi is proud to be part of the [LINUX DO community](https://linux.do).
 
 在规则模式下，内置规则命中 `PROXY` 时，若所选节点不支持 UDP，该 UDP 请求会被拦截，避免转为直连。明确标为 `DIRECT` 的局域网和国内流量仍可直连。未改动的旧版默认模板会自动升级，自定义文件会保留。关闭内置分流后，订阅自带规则由订阅方维护。
 
+**Claude 美国出口保护**默认关闭。先退出 Claude，在 Orbsi 未连接时打开「偏好设置 → Claude 美国出口保护」，连接 Orbsi 后再启动 Claude。Android 会将原生 Claude 应用纳入 VPN，其他应用的分应用设置不变。被排除在 VPN 外的浏览器不受保护。
+
+开启后，[内核](core/patches/claude-guard.patch)按域名、嗅探结果和可获得的进程信息识别 Claude。每次新建 TCP 连接时，内核通过选定的实际代理向 Cloudflare 发起独立 HTTPS 地区核验，仅并发请求可以共用本次结果。Cloudflare 会看到代理出口 IP，核验不发送 Claude 请求内容。直连、无法固定的代理链、非美国出口、核验失败和识别到的 Claude UDP 流量均被拦截。AI 专线选优也会核验候选节点。自动故障切换找不到美国出口时，其他应用仍可使用普通备用节点，Claude 仍须通过核验。日常节点选优不受地区限制。
+
+保护范围仅限 Orbsi 接管且能识别的连接。退出、断开或系统撤销 VPN 后无法继续拦截。请使用固定出口节点，代理服务商按目标分流或轮换 IP 时，核验请求与目标连接可能使用不同出口。地区核验也无法保证目标服务采用相同的地区判断。
+
 运行 `cargo test --locked -p orbsi-core --test routing -- --nocapture` 可验证离线启动、节点切换和实际收发。测试使用本地回环地址和合成节点，不修改系统路由。默认使用项目内的 macOS 或 Windows 内核，其他位置可设置环境变量 `ORBSI_TEST_MIHOMO`。
 
 维护离线快照时，使用 `scripts/update-rule-bundle.py` 从固定提交下载并逐项解码校验，再用支持 7zip 的 bsdtar 打包。更新版本时同步修改脚本中的提交号和上方来源链接。

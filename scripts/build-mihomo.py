@@ -40,9 +40,10 @@ def main():
             run("git", "apply", "--no-index", "--whitespace=error", str(ROOT / "core/patches" / name))
 
         apply("transport-epoch.patch")
+        apply("claude-guard.patch")
         if args.target == "test":
             run("go", "test", "-mod=readonly", "-race", "-tags=with_gvisor", "-timeout=60s",
-                "./transport/anytls/session", "./transport/gun", "./transport/xhttp", "-run", "TestOrbsi")
+                "./transport/anytls/session", "./transport/gun", "./transport/xhttp", "./tunnel", "-run", "TestOrbsi")
             return
 
         env.update(GOOS=args.target, GOARCH="amd64" if args.target == "windows" else "arm64",

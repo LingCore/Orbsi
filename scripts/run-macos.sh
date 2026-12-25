@@ -10,7 +10,7 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir -p "$app/Contents/MacOS" "$(dirname "$core")"
-digest=5e0855f9cd09d6a6d78bea6109f42117bcde81d0ad56ef0a43abe466041af2f2
+digest=e857cbdb74f02008fd21c023a11460c12fce78088c492408d7c2474723fc0a90
 verify() { printf '%s  %s\n' "$digest" "$1" | shasum -a 256 -c - >/dev/null; }
 if ! test -f "$core" || ! verify "$core"; then
     if test -n "${ORBSI_MIHOMO_MACOS:-}"; then

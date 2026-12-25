@@ -134,6 +134,8 @@ pub fn Orbsi() -> impl IntoElement {
                 | Message::WindowMinimized(_)
                 | Message::Noop
                 | Message::FlushMiniStyleSave(_) => 0,
+                Message::TrafficSampleReady(_, Some(sample), _)
+                    if model.settings.claude_us_only && sample.claude_blocked && !model.claude_blocked => 3,
                 Message::MiniSpeedPollTick | Message::TrafficSampleReady(..) => 1,
                 Message::DelayProgress(..)
                 | Message::AiDelayProgress(..)

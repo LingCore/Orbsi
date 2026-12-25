@@ -45,6 +45,7 @@ pub struct FetchedSubscription {
 pub struct TrafficSample {
     pub up_bytes_per_sec: u64,
     pub down_bytes_per_sec: u64,
+    pub claude_blocked: bool,
 }
 
 /// Shared path events guard both outlets in one observation window.
@@ -140,6 +141,8 @@ struct MihomoDelayResp {
 
 #[derive(Debug, Deserialize)]
 struct MihomoTrafficResp {
+    #[serde(default, rename = "claudeBlocked")]
+    claude_blocked: bool,
     up: u64,
     down: u64,
 }
@@ -272,6 +275,7 @@ pub struct ProxyEngine {
 }
 
 struct TrafficStreamShared {
+    claude_blocked: AtomicBool,
     up_bps: AtomicU64,
     down_bps: AtomicU64,
     /// Monotonic base instant (immune to NTP/wall-clock jumps).
@@ -286,6 +290,7 @@ struct TrafficStreamShared {
 impl TrafficStreamShared {
     fn new() -> Self {
         Self {
+            claude_blocked: AtomicBool::new(false),
             up_bps: AtomicU64::new(0),
             down_bps: AtomicU64::new(0),
             started: Instant::now(),
@@ -802,7 +807,7 @@ impl ProxyEngine {
             let vpn = crate::android::Lease::acquire(
                 settings.ipv6,
                 settings.android_app_proxy_mode,
-                &settings.android_app_proxy_packages,
+                &settings.vpn_packages(),
             )?;
             let (child, job) = spawn_mihomo_direct(&core.path, &launch_home_dir, &launch_cfg_path, &launch_log_path,
                 #[cfg(target_os = "android")] Some(&vpn.fd))?;
@@ -1520,6 +1525,7 @@ impl ProxyEngine {
         &self,
         operation: u64,
         display_candidates: &[String],
+        us_only: bool,
     ) -> Option<Vec<(String, DelayResult)>> {
         if display_candidates.is_empty() {
             return None;
@@ -1542,6 +1548,26 @@ impl ProxyEngine {
         }
         let addr = sess.controller_addr.clone();
         let secret = sess.controller_secret.clone();
+        if us_only {
+            // A failed region check is not a latency failure for unrelated services.
+            // Return only confirmed candidates. Each real dial is verified independently.
+            let verified = stream::iter(pairs)
+                .map(|(display, runtime)| {
+                    let url = format!("http://{addr}/proxies/{}/orbsi-us", urlencoding_path_segment(&runtime));
+                    let request = self.http.get(url).bearer_auth(&secret).timeout(Duration::from_secs(5));
+                    async move {
+                        let start = Instant::now();
+                        let reply = request.send().await.ok()?;
+                        (reply.status() == reqwest::StatusCode::NO_CONTENT)
+                            .then(|| (display, Ok(start.elapsed().as_millis().max(1) as u32)))
+                    }
+                })
+                .buffer_unordered(12)
+                .filter_map(async |v| v)
+                .collect()
+                .await;
+            return self.operation_is_current(operation).then_some(verified);
+        }
         let mut results: Vec<(String, DelayResult)> = stream::iter(pairs.clone())
             .map(|(disp, rt)| {
                 let http = self.http.clone();
@@ -1670,7 +1696,7 @@ impl ProxyEngine {
     /// - `claude.ai/cdn-cgi/trace` travels through the `AI` outlet (`Orbsi-AI` or `PROXY`).
     ///
     /// Never runs automatically; only invoked when explicitly requested by the user.
-    pub async fn verify_outlets(&self) -> OutletVerification {
+    pub async fn verify_outlets(&self, claude_us_only: bool) -> OutletVerification {
         let client = reqwest::Client::builder()
             .no_proxy()
             .user_agent("Orbsi-OutletCheck/1.0")
@@ -1686,7 +1712,14 @@ impl ProxyEngine {
         };
         let (daily, ai) = tokio::join!(
             fetch_cf_trace(&client, "https://www.cloudflare.com/cdn-cgi/trace"),
-            fetch_cf_trace(&client, "https://claude.ai/cdn-cgi/trace"),
+            async {
+                if claude_us_only {
+                    // Orbsi itself may be outside the VPN (especially on Android).
+                    Err("出口保护已开启，跳过主动访问，连接时由内核核验".into())
+                } else {
+                    fetch_cf_trace(&client, "https://claude.ai/cdn-cgi/trace").await
+                }
+            },
         );
         OutletVerification { daily, ai }
     }
@@ -2183,6 +2216,7 @@ impl ProxyEngine {
             return None;
         }
         Some(TrafficSample {
+            claude_blocked: shared.claude_blocked.load(Ordering::Relaxed),
             up_bytes_per_sec: shared.up_bps.load(Ordering::Relaxed),
             down_bytes_per_sec: shared.down_bps.load(Ordering::Relaxed),
         })
@@ -2757,6 +2791,7 @@ fn spawn_persistent_traffic_reader(
                                 consecutive_failures = 0;
                                 shared.alive.store(true, Ordering::Release);
                             }
+                            shared.claude_blocked.store(parsed.claude_blocked, Ordering::Relaxed);
                             shared.up_bps.store(parsed.up, Ordering::Relaxed);
                             shared.down_bps.store(parsed.down, Ordering::Relaxed);
                             shared.mark_seen();
@@ -4258,6 +4293,27 @@ mod tests {
         let reply = format!("HTTP/1.1 {status} test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         io.get_mut().write_all(reply.as_bytes()).await.unwrap();
         request
+    }
+
+    #[tokio::test]
+    async fn claude_protection_ai_failover_requires_explicit_verification() {
+        let (engine, _dir, listener) = mock_engine().await;
+        {
+            let mut inner = engine.inner.lock().await;
+            let session = inner.session.as_mut().unwrap();
+            session.ai_group = Some("AI".into());
+            session.ai_node_map.insert("A".into(), "runtime-A".into());
+        }
+        let names = vec!["A".to_string()];
+        for status in [403, 404, 200, 204] {
+            let (req, result) = tokio::join!(
+                answer(&listener, status, ""),
+                engine.probe_ai_failover_nodes(0, &names, true)
+            );
+            assert!(req.starts_with("GET /proxies/runtime-A/orbsi-us "));
+            assert!(req.to_ascii_lowercase().contains("authorization: bearer test"));
+            assert_eq!(result.unwrap().len(), usize::from(status == 204));
+        }
     }
 
     #[tokio::test]

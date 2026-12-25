@@ -260,6 +260,7 @@ pub enum Message {
         probed: Vec<(String, DelayResult)>,
     },
     AiFailoverDone {
+        shared_fallback: bool,
         gen_id: u64,
         failover_gen: u64,
         reason_label: &'static str,
@@ -339,6 +340,7 @@ pub enum Message {
     SubmitUserRule,
     ReloadGlobalRules,
     ToggleAutoFailover,
+    ToggleClaudeProtection,
     ToggleBlockAds,
     ToggleLocalProxy,
     LocalProxyPortDraftChanged(String),
@@ -592,6 +594,7 @@ fn select_ai_failover_candidates(
     nodes: &[NodeItem],
     delays: &[NodeDelay],
     exclude: &str,
+    prefer_us: bool,
 ) -> Vec<String> {
     let mut out = Vec::with_capacity(12);
     let mut seen = std::collections::HashSet::new();
@@ -604,6 +607,12 @@ fn select_ai_failover_candidates(
         }
         out.len() >= 12
     };
+    if prefer_us {
+        // The label only affects probe order, never authorization.
+        for node in nodes.iter().filter(|n| n.region_code.eq_ignore_ascii_case("US")) {
+            if push_if_valid(node) { return out; }
+        }
+    }
     let mut alive_unrestricted: Vec<(u32, &NodeItem)> = nodes
         .iter()
         .enumerate()
@@ -748,6 +757,7 @@ pub struct OrbsiApp {
     quitting: bool,
     traffic_pending: bool,
     env_check_ticks: u32,
+    pub(super) claude_blocked: bool,
     paths: AppPaths,
     engine: ProxyEngine,
     pub(super) settings: AppSettings,
@@ -955,6 +965,7 @@ impl OrbsiApp {
             quitting: false,
             traffic_pending: false,
             env_check_ticks: 0,
+            claude_blocked: false,
             conn: ConnState::Disconnected,
             connect_gen: 0,
             mode_request: None,
@@ -1501,7 +1512,14 @@ impl OrbsiApp {
             .active_ai_node()
             .map(|n| n.name.clone())
             .unwrap_or_default();
-        let candidates = select_ai_failover_candidates(&self.ai_nodes, &self.ai_delays, &current);
+        let us_only = self.settings.claude_us_only;
+        let exclude = if manual && us_only { "" } else { &current };
+        let candidates = select_ai_failover_candidates(&self.ai_nodes, &self.ai_delays, exclude, us_only);
+        // Other clients use the same AI selector. Preserve their normal recovery options
+        // when no US candidate verifies. The kernel still checks every Claude dial.
+        let shared = (us_only && !manual).then(|| {
+            select_ai_failover_candidates(&self.ai_nodes, &self.ai_delays, &current, false)
+        });
         if candidates.is_empty() {
             return false;
         }
@@ -1513,15 +1531,21 @@ impl OrbsiApp {
         let operation = engine.current_operation();
         self.set_banner_info(format!("{reason_label}，正在探测备用 AI 节点…"));
         self.perform(
-            async move { engine.probe_ai_failover_nodes(operation, &candidates).await },
-            move |res| {
-                let probed = res.unwrap_or_default();
-                Message::AiFailoverDone {
-                    gen_id,
-                    failover_gen,
-                    reason_label,
-                    probed,
+            async move {
+                let first = engine.probe_ai_failover_nodes(operation, &candidates, us_only).await;
+                if first.as_ref().is_some_and(Vec::is_empty)
+                    && let Some(shared) = shared
+                {
+                    return (engine.probe_ai_failover_nodes(operation, &shared, false).await, true);
                 }
+                (first, false)
+            },
+            move |(res, shared_fallback)| Message::AiFailoverDone {
+                gen_id,
+                failover_gen,
+                reason_label,
+                shared_fallback,
+                probed: res.unwrap_or_default(),
             },
         );
         true
@@ -2288,6 +2312,7 @@ impl OrbsiApp {
                 }
             }
             Message::AiFailoverDone {
+                shared_fallback,
                 gen_id,
                 failover_gen,
                 reason_label,
@@ -2310,12 +2335,18 @@ impl OrbsiApp {
                 #[cfg(not(target_os = "android"))]
                 self.network.record_selection(true, &probed, best.as_ref().map(|v| v.1));
                 if let Some((best_name, best_ms)) = best {
-                    self.set_banner_ok(format!(
-                        "{reason_label}，AI 专线已切换至 {best_name} ({best_ms}ms)"
-                    ));
+                    if shared_fallback {
+                        self.set_banner_info("正在为其他应用切换 AI 专线，Claude 仍需核验美国出口");
+                    } else {
+                        self.set_banner_ok(format!("{reason_label}，正在切换 AI 专线 ({best_ms}ms)"));
+                    }
                     self.update(Message::SelectAiNode(best_name));
                 } else {
-                    self.set_banner_err("备用 AI 节点均不可达，已保持日常出口不受影响");
+                    self.set_banner_err(if self.settings.claude_us_only {
+                        "未找到经核验的美国出口，Claude 将继续受保护"
+                    } else {
+                        "备用 AI 节点均不可达，已保持日常出口不受影响"
+                    });
                 }
             }
             Message::ConfigReloaded {
@@ -2362,8 +2393,9 @@ impl OrbsiApp {
                 self.outlet_check_gen = self.outlet_check_gen.wrapping_add(1);
                 let check_gen = self.outlet_check_gen;
                 let engine = self.engine.clone();
+                let protected = self.settings.claude_us_only;
                 self.perform(
-                    async move { engine.verify_outlets().await },
+                    async move { engine.verify_outlets(protected).await },
                     move |res| Message::OutletsVerified(check_gen, res),
                 );
             }
@@ -2743,6 +2775,15 @@ impl OrbsiApp {
                 if !self.has_dedicated_ai_outlet() {
                     return;
                 }
+                if self.settings.claude_us_only {
+                    // Cached latency or a region label cannot authorize an AI smart pick.
+                    if !self.is_connected() || self.settings.mode != ProxyMode::Rule {
+                        self.set_banner_info("请先在规则模式下连接，再核验 AI 专线出口");
+                    } else if !self.trigger_ai_auto_failover(true, "正在为 AI 专线智能选优") {
+                        self.set_banner_info("暂无可核验的其他 AI 节点");
+                    }
+                    return;
+                }
                 let best_unrestricted = self
                     .ai_nodes
                     .iter()
@@ -2981,6 +3022,25 @@ impl OrbsiApp {
                 } else {
                     self.set_banner_ok("全局分流规则将在下次连接时生效");
                 }
+            }
+            Message::ToggleClaudeProtection => {
+                // Never show a new policy while an old TUN session can still forward traffic.
+                if self.is_connected() || self.is_connecting() {
+                    self.set_banner_info("请先断开 Orbsi，再更改 Claude 出口保护");
+                    return;
+                }
+                self.settings.claude_us_only = !self.settings.claude_us_only;
+                if self.paths.save_settings(&self.settings).is_err() {
+                    self.settings.claude_us_only = !self.settings.claude_us_only;
+                    self.set_banner_err("无法保存出口保护设置，已保留原设置");
+                    return;
+                }
+                self.claude_blocked = false;
+                self.set_banner_info(if self.settings.claude_us_only {
+                    "连接后仅允许 Claude 使用经核验的美国出口"
+                } else {
+                    "Claude 出口保护已关闭"
+                });
             }
             Message::ToggleAutoFailover => {
                 self.settings.auto_failover = !self.settings.auto_failover;
@@ -4446,6 +4506,10 @@ impl OrbsiApp {
                 }
                 let lost = missed_health_check(&mut self.traffic_miss_count, alive || maybe_sample.is_some());
                 if let Some(sample) = maybe_sample {
+                    if self.settings.claude_us_only && sample.claude_blocked && !self.claude_blocked {
+                        self.set_banner_info("Claude 连接已拦截，当前未确认可用的美国出口");
+                    }
+                    self.claude_blocked = sample.claude_blocked;
                     self.speed_down_bps = sample.down_bytes_per_sec;
                     self.speed_up_bps = sample.up_bytes_per_sec;
                     self.total_down_bytes = self
@@ -5355,6 +5419,7 @@ mod batch_tests {
             quitting: false,
             traffic_pending: false,
             env_check_ticks: 0,
+            claude_blocked: false,
             conn: ConnState::Disconnected,
             connect_gen: 0,
             mode_request: None,
@@ -5710,11 +5775,30 @@ mod batch_tests {
             NodeDelay::from(Ok(45)),
             NodeDelay::from(Ok(25)),
         ];
-        let cands = select_ai_failover_candidates(&ai_nodes, &ai_delays, "US-Active");
+        let cands = select_ai_failover_candidates(&ai_nodes, &ai_delays, "US-Active", false);
+        let preferred = select_ai_failover_candidates(&ai_nodes, &ai_delays, "HK-Fast", true);
+        assert_eq!(preferred[0], "US-Active");
         assert_eq!(cands[0], "SG-Fast");
         assert_eq!(cands[1], "JP-Clean");
         assert!(!cands.contains(&"US-Active".to_string()));
         assert!(cands.iter().position(|n| n == "JP-Clean").unwrap() < cands.iter().position(|n| n == "HK-Fast").unwrap());
+    }
+
+    #[test]
+    fn claude_protection_never_claims_a_pending_policy_is_live() {
+        use super::{ConnState, Message};
+        let (dir, mut app) = make_test_app();
+        app.update(Message::ToggleClaudeProtection);
+        assert!(app.settings.claude_us_only && app.paths.load_settings().claude_us_only);
+        for state in [ConnState::Connecting, ConnState::Connected { core_version: "test".into() }] {
+            app.conn = state;
+            app.update(Message::ToggleClaudeProtection);
+            assert!(app.settings.claude_us_only);
+        }
+        app.conn = ConnState::Disconnected;
+        app.update(Message::ToggleClaudeProtection);
+        assert!(!app.paths.load_settings().claude_us_only);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -5841,6 +5925,10 @@ mod batch_tests {
             NodeDelay::from(Ok(80)),
             NodeDelay::from(Ok(140)),
         ]);
+        app.settings.claude_us_only = true;
+        app.update(Message::SelectBestAiNode);
+        assert!(app.settings.ai_selected_node.is_none(), "cached delays do not verify a region");
+        app.settings.claude_us_only = false;
         app.update(Message::SelectBestAiNode);
         assert_eq!(app.settings.ai_selected_node.as_deref(), Some("JP-80ms"));
 
