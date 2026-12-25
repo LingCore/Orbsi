@@ -1,4 +1,4 @@
-# Orbsi v0.4.1 · 发布候选
+# Orbsi v0.4.1 · 2026-12-25
 
 本次更新重点改善网络切换、电脑唤醒和节点异常时的连接恢复。Windows、macOS 和 Android 继续使用带 Orbsi 连接池修复的 Mihomo v1.19.34。
 
