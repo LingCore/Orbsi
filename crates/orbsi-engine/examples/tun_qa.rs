@@ -16,12 +16,14 @@ async fn main() {
     use tokio::signal::unix::{SignalKind, signal};
     std::panic::set_hook(Box::new(|_| eprintln!("test host stopped")));
     let raw = std::fs::read_to_string("profile.yaml").unwrap();
+    let command = std::env::args().nth(1);
     let settings = AppSettings {
+        claude_us_only: command.as_deref() == Some("prepare-service"),
         use_global_rules: false,
         override_dns: true,
         ..Default::default()
     };
-    if std::env::args().nth(1).as_deref() == Some("prepare") {
+    if matches!(command.as_deref(), Some("prepare" | "prepare-service")) {
         let mut secret = String::new();
         std::io::stdin()
             .take(65)

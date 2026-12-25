@@ -262,6 +262,7 @@ async fn live_subscription_isolated_verification() {
     let core_pid = helper_start_at(
         &sock,
         &HelperStartRequest {
+            rust_engine: false,
             home_dir: runtime.to_string_lossy().into_owned(),
             config_path: runtime_cfg.to_string_lossy().into_owned(),
             client_pid: std::process::id(),
@@ -623,6 +624,7 @@ async fn live_dual_subscription_daily_and_ai_isolated() {
     helper_start_at(
         &sock,
         &HelperStartRequest {
+            rust_engine: false,
             home_dir: runtime.to_string_lossy().into_owned(),
             config_path: cfg_path.to_string_lossy().into_owned(),
             client_pid: std::process::id(),

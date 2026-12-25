@@ -81,3 +81,16 @@ python3 scripts/qa/tun/overnight.py "$apk" "$digest" "$PWD/target/night-full"
 - 原始结果只保存固定类别和数字，不采集配置、地址、凭据、流量内容或原始内核日志。独立 APK 没有生产 App 的 VPN 底层套接字保护和全局路由职责，不能作为正式版本安装。
 
 见[快速恢复与防抖](FAST_RECOVERY.md)、[同条件丢包与静默恢复](STALLS.md)、[首次对照](RESULTS.md)、[生命周期复测](LIFECYCLE.md)和[断流恢复实测](RECOVERY.md)。
+
+## v0.5.0 双内核回归
+
+沿用上文的环境和临时 AVD。先运行 `scripts/run-android.sh --build-only`、`python3 scripts/build-engine.py build --release --android --tun-qa`，再运行以下命令。输出目录必须尚不存在。
+
+```sh
+SUITE=service scripts/qa/tun/build.sh
+python3 scripts/qa/tun/overnight.py "$PWD/target/tun-qa.apk" "$(shasum -a 256 target/tun-qa.apk | cut -d' ' -f1)" "$PWD/target/service-qa" --service
+```
+
+同一虚拟机依次用两个客户端内核的实际启动参数、VPN 文件描述符和认证控制接口，检查断流、新旧连接、24 次切换、DNS、UDP 和拒绝规则。地区核验目标在模拟节点上被故意断开，测试要求切换前后都观察到核验请求且未向受保护目标发起连接。本测试不证明真实出口的地理位置。
+
+[0.5.0 开发版实测记录](service-0.5.0.jsonl)来自 Android 15 ARM64 空白模拟器。两个内核各 24 次选择和 24 次切换后拨号均成功，断网、恢复、拒绝、UDP、DNS 和旧连接保持检查通过。两个模拟节点均未收到受保护目标的请求。测试程序通过控制接口显式切换节点，生产客户端的自动选优另做状态机和候选核验测试。单轮回环数据不能用于推断公网延迟。

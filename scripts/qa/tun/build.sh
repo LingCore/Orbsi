@@ -22,6 +22,9 @@ cd "$work"
 mkdir -p lib/arm64-v8a classes dex
 abi="$work/lib/arm64-v8a"
 cp "$root/target/orbsi-engine/aarch64-linux-android/release/examples/tun_qa" "$abi/librust.so"
+if [[ "${SUITE:-base}" == service ]]; then
+    cp "$root/target/orbsi-engine/aarch64-linux-android/release/orbsi-engine" "$abi/liborbsi_engine.so"
+fi
 if [[ -n "$previous" ]]; then
     cp "$previous" "$abi/libprevious.so"
     previous=yes

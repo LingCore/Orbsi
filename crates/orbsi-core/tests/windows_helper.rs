@@ -80,6 +80,7 @@ fn fake_gui_client_starts_core_then_waits() {
     let home = std::env::var("ORBSI_TEST_HOME").expect("ORBSI_TEST_HOME");
     let cfg = std::env::var("ORBSI_TEST_CFG").expect("ORBSI_TEST_CFG");
     let req = HelperStartRequest {
+        rust_engine: false,
         home_dir: home,
         config_path: cfg,
         client_pid: std::process::id(),
@@ -151,6 +152,7 @@ async fn windows_helper_enforces_named_pipe_security_and_crash_teardown() {
     let spoof = helper_start_at(
         &pipe_name,
         &HelperStartRequest {
+            rust_engine: false,
             home_dir: runtime.to_string_lossy().into_owned(),
             config_path: valid_cfg.to_string_lossy().into_owned(),
             client_pid: std::process::id().wrapping_add(1),
@@ -162,6 +164,7 @@ async fn windows_helper_enforces_named_pipe_security_and_crash_teardown() {
     let escaped = helper_start_at(
         &pipe_name,
         &HelperStartRequest {
+            rust_engine: false,
             home_dir: outside.to_string_lossy().into_owned(),
             config_path: outside_cfg.to_string_lossy().into_owned(),
             client_pid: std::process::id(),
@@ -182,6 +185,7 @@ async fn windows_helper_enforces_named_pipe_security_and_crash_teardown() {
     let junction_attempt = helper_start_at(
         &pipe_name,
         &HelperStartRequest {
+            rust_engine: false,
             home_dir: junction.to_string_lossy().into_owned(),
             config_path: junction.join("config.yaml").to_string_lossy().into_owned(),
             client_pid: std::process::id(),
@@ -204,6 +208,7 @@ async fn windows_helper_enforces_named_pipe_security_and_crash_teardown() {
     let evil_attempt = helper_start_at(
         &pipe_name,
         &HelperStartRequest {
+            rust_engine: false,
             home_dir: runtime.to_string_lossy().into_owned(),
             config_path: evil_cfg.to_string_lossy().into_owned(),
             client_pid: std::process::id(),
@@ -219,6 +224,7 @@ async fn windows_helper_enforces_named_pipe_security_and_crash_teardown() {
     let core_pid = helper_start_at(
         &pipe_name,
         &HelperStartRequest {
+            rust_engine: false,
             home_dir: runtime.to_string_lossy().into_owned(),
             config_path: valid_cfg.to_string_lossy().into_owned(),
             client_pid: std::process::id(),
@@ -255,6 +261,33 @@ async fn windows_helper_enforces_named_pipe_security_and_crash_teardown() {
     helper_stop_at(&pipe_name).expect("helper stop should succeed");
     let stopped = helper_ping_at(&pipe_name).unwrap();
     assert!(!stopped.core_running);
+
+    // The same helper can launch the pinned Rust sidecar. The request carries
+    // only a backend choice, never a path or digest supplied by an IPC client.
+    let request = HelperStartRequest {
+        rust_engine: true,
+        home_dir: runtime.to_string_lossy().into_owned(),
+        config_path: valid_cfg.to_string_lossy().into_owned(),
+        client_pid: std::process::id(),
+    };
+    if stopped.rust_sha256.is_some() {
+        helper_start_at(&pipe_name, &request).expect("verified Rust helper start");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(r) = client.get(format!("http://127.0.0.1:{port}/version"))
+                .bearer_auth("win-helper-test-sec").send().await
+                && let Ok(data) = r.json::<serde_json::Value>().await
+                && data["engine"] == "orbsi-rust"
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Rust was not the running backend");
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        helper_stop_at(&pipe_name).expect("stop Rust");
+    } else {
+        assert!(helper_start_at(&pipe_name, &request).is_err(), "never fall back to Mihomo");
+    }
 
     // 5. Real client-crash teardown via OpenProcess(SYNCHRONIZE) + WaitForSingleObject:
     // Spawn a separate process that starts Mihomo via the Named Pipe, then terminate it.

@@ -408,6 +408,9 @@ pub fn normalize_subscription_url(raw: &str) -> Result<String, String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
+    /// Persist only an explicit compatibility choice. Old profiles start on Rust.
+    #[serde(default)]
+    pub use_mihomo: bool,
     #[serde(default)]
     pub mode: ProxyMode,
     /// Whether Orbsi applies its built-in global routing rules (`global-rules.yaml`) instead of
@@ -501,6 +504,7 @@ fn is_false(v: &bool) -> bool {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            use_mihomo: false,
             mode: ProxyMode::Rule,
             use_global_rules: true,
             override_dns: false,
@@ -532,6 +536,10 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub fn engine_name(&self) -> &'static str {
+        if self.use_mihomo { "Mihomo" } else { "Orbsi Rust" }
+    }
+
     /// Keep the native client inside the VPN without changing saved per-app preferences.
     #[cfg(any(test, target_os = "android"))]
     pub(crate) fn vpn_packages(&self) -> Vec<String> {
@@ -1120,6 +1128,7 @@ mod tests {
         let legacy: AppSettings = serde_json::from_str(r#"{"mode":"rule"}"#).unwrap();
         assert!(legacy.auto_failover);
         assert!(!legacy.claude_us_only);
+        assert!(!legacy.use_mihomo);
         assert!(legacy.block_ads);
         assert_eq!(legacy.local_proxy_port, None);
         assert!(!legacy.allow_lan);

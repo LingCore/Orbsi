@@ -1,5 +1,5 @@
 use crate::security::{self, ClientSlotGuard, MAX_CONCURRENT_CLIENTS};
-use orbsi_core::core_binary::{sha256_file, WINDOWS_MIHOMO_SHA256};
+use orbsi_core::core_binary::{rust_pin, ENGINE_FILE, hash_open_file, WINDOWS_MIHOMO_SHA256};
 use orbsi_core::helper_proto::{
     HelperPingResponse, HelperStartRequest, HelperStartResponse, HelperStopResponse,
     HELPER_DISPLAY_NAME, HELPER_INSTALL_DIR_REL, HELPER_PROTOCOL_VERSION,
@@ -16,7 +16,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING,
     ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -246,26 +246,6 @@ impl Write for &PipeStream {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct CoreMetaStamp {
-    len: u64,
-    mtime_nanos: u128,
-}
-
-fn core_meta_stamp(path: &Path) -> Option<CoreMetaStamp> {
-    let meta = fs::metadata(path).ok()?;
-    let mtime_nanos = meta
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_nanos();
-    Some(CoreMetaStamp {
-        len: meta.len(),
-        mtime_nanos,
-    })
-}
-
 fn reject_reparse_segment(path: &Path) -> Result<(), String> {
     let wide = to_wide(&path.to_string_lossy());
     let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
@@ -406,7 +386,6 @@ struct ServiceState {
     core_exe: PathBuf,
     staged_config: PathBuf,
     lifecycle: Mutex<()>,
-    verified_core: Mutex<Option<CoreMetaStamp>>,
     managed: Mutex<Option<ManagedCore>>,
     generation: AtomicU64,
     active_clients: Arc<AtomicUsize>,
@@ -527,27 +506,15 @@ impl ServiceState {
         validate_helper_runtime_yaml(&cfg_yaml)?;
         write_staged_config_win(&self.staged_config, &cfg_yaml)?;
 
-        if !self.core_exe.is_file() {
-            let _ = fs::remove_file(&self.staged_config);
-            return Err(format!("内核文件缺失: {}", self.core_exe.display()));
-        }
-        let stamp = core_meta_stamp(&self.core_exe);
-        let already_verified = stamp.is_some()
-            && self
-                .verified_core
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                == stamp.as_ref();
-        if !already_verified {
-            let actual_sha = sha256_file(&self.core_exe)?;
-            if !actual_sha.eq_ignore_ascii_case(WINDOWS_MIHOMO_SHA256) {
-                let _ = fs::remove_file(&self.staged_config);
-                return Err("Mihomo 内核 SHA-256 校验不匹配，拒绝启动".to_string());
-            }
-            if let Some(s) = stamp {
-                *self.verified_core.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
-            }
+        // IPC can only select one of two fixed, independently pinned binaries.
+        let (executable, pin) = if req.rust_engine {
+            (self.core_exe.with_file_name(ENGINE_FILE), rust_pin().ok_or("服务缺少 Rust 内核校验信息")?)
+        } else {
+            (self.core_exe.clone(), WINDOWS_MIHOMO_SHA256)
+        };
+        let mut binary = open_core_binary(&executable)?;
+        if !hash_open_file(&mut binary)?.eq_ignore_ascii_case(pin) {
+            return Err("内核 SHA-256 校验不匹配，拒绝启动".into());
         }
 
         let log_path = home_canon_real.join("mihomo.log");
@@ -562,7 +529,7 @@ impl ServiceState {
             .try_clone()
             .map_err(|e| format!("复制日志句柄失败: {e}"))?;
 
-        let mut child = Command::new(&self.core_exe)
+        let mut child = Command::new(&executable)
             .arg("-d")
             .arg(&home_canon_real)
             .arg("-f")
@@ -916,7 +883,6 @@ fn run_server_loop(
         core_exe,
         staged_config,
         lifecycle: Mutex::new(()),
-        verified_core: Mutex::new(None),
         managed: Mutex::new(None),
         generation: AtomicU64::new(0),
         active_clients: Arc::new(AtomicUsize::new(0)),
@@ -1080,6 +1046,7 @@ fn handle_client(state: Arc<ServiceState>, stream: PipeStream) {
                 core_running: running,
                 core_pid: pid,
                 helper_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                rust_sha256: rust_pin().map(str::to_owned),
                 core_sha256: Some(WINDOWS_MIHOMO_SHA256.to_string()),
             };
             let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
@@ -1220,24 +1187,25 @@ fn install_service(owner_sid: &str, core_src: &Path) -> Result<(), String> {
     fs::create_dir_all(&install_dir)
         .map_err(|e| format!("创建安装目录 {} 失败: {e}", install_dir.display()))?;
 
-    // Copy core into trusted admin-owned install_dir first, then verify SHA-256 against
-    // compiled-in pin before replacing `mihomo.exe` (eliminates TOCTOU on `core_src`).
     let dst_helper = install_dir.join("orbsi-helper.exe");
-    let dst_core = install_dir.join("mihomo.exe");
-    let tmp_core = install_dir.join(format!("mihomo.exe.next.{}", std::process::id()));
-    let _ = fs::remove_file(&tmp_core);
-    fs::copy(core_src, &tmp_core).map_err(|e| format!("复制待校验 Mihomo 内核失败: {e}"))?;
-    let core_sha = sha256_file(&tmp_core);
-    match core_sha {
-        Ok(hex) if hex.eq_ignore_ascii_case(WINDOWS_MIHOMO_SHA256) => {}
-        Ok(_) => {
-            let _ = fs::remove_file(&tmp_core);
-            return Err("Mihomo 内核 SHA-256 校验失败，拒绝安装".to_string());
+    let mut staged = Vec::new();
+    let mut binaries = vec![(core_src.to_owned(), "mihomo.exe", WINDOWS_MIHOMO_SHA256)];
+    if let Some(pin) = rust_pin() {
+        binaries.push((core_src.with_file_name(ENGINE_FILE), ENGINE_FILE, pin));
+    }
+    for (src, name, expected) in binaries {
+        let mut input = open_core_binary(&src)?;
+        let tmp = install_dir.join(format!("{name}.next.{}", std::process::id()));
+        let mut output = OpenOptions::new().write(true).create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&tmp).map_err(|_| "无法暂存内核")?;
+        std::io::copy(&mut input, &mut output).map_err(|_| "无法复制内核")?;
+        drop(output);
+        if !hash_open_file(&mut open_core_binary(&tmp)?)?.eq_ignore_ascii_case(expected) {
+            let _ = fs::remove_file(&tmp);
+            return Err("内核 SHA-256 校验失败，拒绝安装".into());
         }
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_core);
-            return Err(e);
-        }
+        staged.push((tmp, install_dir.join(name)));
     }
 
     // Stop & remove existing service before replacing binaries
@@ -1249,11 +1217,10 @@ fn install_service(owner_sid: &str, core_src: &Path) -> Result<(), String> {
     if normalize_path(&self_exe) != normalize_path(&dst_helper) {
         fs::copy(&self_exe, &dst_helper).map_err(|e| format!("复制服务程序失败: {e}"))?;
     }
-    let _ = fs::remove_file(&dst_core);
-    fs::rename(&tmp_core, &dst_core).map_err(|e| {
-        let _ = fs::remove_file(&tmp_core);
-        format!("部署 Mihomo 内核失败: {e}")
-    })?;
+    for (tmp_core, dst_core) in staged {
+        let _ = fs::remove_file(&dst_core);
+        fs::rename(&tmp_core, &dst_core).map_err(|_| "部署内核失败")?;
+    }
 
     let bin_cmd = format!(
         "\"{}\" --service --owner-sid \"{}\"",
@@ -1483,4 +1450,17 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn open_core_binary(path: &Path) -> Result<File, String> {
+    let parent = path.parent().ok_or("内核路径无效")?;
+    let root = path.ancestors().last().ok_or("无效的卷")?;
+    reject_reparse_chain(root, path)?;
+    let file = OpenOptions::new().read(true).share_mode(1)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path).map_err(|_| "无法打开内核文件")?;
+    let canonical = fs::canonicalize(parent).map_err(|_| "内核目录无效")?;
+    let allowed = PathBuf::from(canonical.to_string_lossy().to_lowercase().trim_start_matches(r"\\?\"));
+    verify_opened_file_handle(&file, &allowed, "内核")?;
+    Ok(file)
 }

@@ -40,7 +40,15 @@ if (-not $Iscc -or -not (Test-Path -LiteralPath $Iscc)) {
     throw 'Inno Setup 6 ISCC.exe not found. Install Inno Setup 6 or pass -Iscc.'
 }
 
+$engine = Join-Path $root 'target\orbsi-engine\release\orbsi-engine.exe'
 if (-not $SkipBuild) {
+    Push-Location $root
+    try {
+        Remove-Item Env:ORBSI_ENGINE_SHA256 -ErrorAction SilentlyContinue
+        python scripts/build-engine.py build --release
+        if ($LASTEXITCODE -ne 0) { throw "Rust engine build failed" }
+        $env:ORBSI_ENGINE_SHA256 = (Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash.ToLowerInvariant()
+    } finally { Pop-Location }
     Push-Location $root
     try {
         cargo build --release --locked --workspace
@@ -80,6 +88,10 @@ New-Item -ItemType Directory -Path (Join-Path $deployDir 'core') -Force | Out-Nu
 foreach ($b in $requiredBins) {
     Copy-Item -LiteralPath (Join-Path $releaseDir $b) -Destination (Join-Path $deployDir $b) -Force
 }
+if (-not $env:ORBSI_ENGINE_SHA256 -or (Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash -ne $env:ORBSI_ENGINE_SHA256) {
+    throw 'Rust engine pin missing or stale, rebuild without -SkipBuild.'
+}
+Copy-Item -LiteralPath $engine -Destination (Join-Path $deployDir 'core\orbsi-engine.exe') -Force
 Copy-Item -LiteralPath $coreExe -Destination (Join-Path $deployDir 'core\mihomo.exe') -Force
 if (Test-Path -LiteralPath $coreManifest) {
     Copy-Item -LiteralPath $coreManifest -Destination (Join-Path $deployDir 'core\core-manifest.json') -Force

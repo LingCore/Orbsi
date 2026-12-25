@@ -1,7 +1,7 @@
 # Orbsi
 
 > **Orbsi** — 适用于 Windows、macOS 和 Android 的纯 TUN 代理客户端。
-> 基于 **Rust + Native Shell 0.8.1** 与 **Mihomo v1.19.34** 构建。Windows 使用 Win32、Direct2D 和 DirectWrite，macOS 使用 AppKit，Android 使用系统原生视图。三端共享订阅、节点、设置和 Mihomo 配置生成逻辑。
+> 基于 **Rust + Native Shell 0.8.1** 与 **Orbsi Rust 内核** 构建。Windows 使用 Win32、Direct2D 和 DirectWrite，macOS 使用 AppKit，Android 使用系统原生视图。三端共享订阅、节点、设置和分流策略，保留 Mihomo v1.19.34 供手动切换。
 
 <p align="center">
   <img src="assets/orbsi-256.png" width="112" alt="Orbsi Logo" />
@@ -61,9 +61,13 @@
 
 正常运行时只做本机状态检查。测速超时会在重试预算内换目标复测。已连接时整批测速全部超时，或近期反复出现代理拨号超时且未见成功代理记录时，程序会清理 DNS 缓存并复查当前节点。物理网络可用且复查仍超时，或隧道连续两次检查异常时，会尝试重连。自动重连间隔至少五分钟，上次重连后仍未测速成功时暂停再次尝试。需要手动恢复时，可打开「查看连接命中」并点击「重新连接」。
 
-## 实验性 Rust 内核
+## 默认内核与手动回退
 
-[Orbsi Engine](crates/orbsi-engine/README.md) 复用 Concord 的 Rust 转发栈和 Orbsi 现有订阅、规则、选优逻辑，可独立检查配置、进行本地转发和接收宿主提供的 TUN 描述符。它使用单独的工具链构建。已安装客户端仍由 Mihomo 提供转发。
+v0.5.0 开发版默认通过 [Orbsi Engine](crates/orbsi-engine/README.md) 转发，沿用原有订阅、节点和自定义规则。升级时保留原有的 Claude 保护开关。Rust 内核复用 Concord 的传输、DNS、路由和 TUN 实现。
+
+遇到协议兼容问题，请先关闭敏感应用，断开 Orbsi 并结束测速，在「偏好设置」打开「手动切换到 Mihomo」，再连接。关闭此开关即可恢复 Rust。选择保存在本机，「关于」页显示内核和版本。内核缺失、校验失败或运行异常时不会自动切换到另一内核。
+
+两个内核分别构建，应用与桌面权限助手在编译时固定对应的 SHA-256。请使用下方各平台的完整构建脚本。单独运行工作区的 Cargo 命令仅供开发检查，不能生成包含两个内核的完整发行包。Rust 内核额外需要 Rust 1.100.1、CMake、Ninja 和 LLVM，Windows x64 还需要 NASM 和 MSVC。构建命令及授权信息见[内核说明](crates/orbsi-engine/README.md)。
 
 ## 目录结构
 
@@ -72,7 +76,8 @@ orbsi/
 ├── assets/               # 「日冕」日全食图标、托盘双态图标、Phosphor 矢量图标
 ├── core/                 # core-manifest.json（构建时校验 Mihomo v1.19.34 SHA-256）
 ├── crates/
-│   ├── orbsi-core/       # 订阅解析、全局分流规则、纯 TUN 运行配置生成、Mihomo 生命周期与更新器
+│   ├── orbsi-engine/     # 默认 Rust 转发内核及本机控制接口
+│   ├── orbsi-core/       # 订阅解析、全局分流规则、纯 TUN 运行配置生成、双内核生命周期与更新器
 │   ├── orbsi-helper/     # Windows LocalSystem / macOS LaunchDaemon TUN 权限助手服务
 │   ├── orbsi-updater/    # 安装版 / 便携版安全原子更新执行器
 │   └── orbsi-ui/         # Native Shell 原生 Rust 界面、悬浮窗与系统托盘
@@ -143,7 +148,7 @@ Orbsi is proud to be part of the [LINUX DO community](https://linux.do).
 
 **Claude 美国出口保护**默认关闭。先退出 Claude，在 Orbsi 未连接时打开「偏好设置 → Claude 美国出口保护」，连接 Orbsi 后再启动 Claude。Android 会将原生 Claude 应用纳入 VPN，其他应用的分应用设置不变。被排除在 VPN 外的浏览器不受保护。
 
-开启后，[内核](core/patches/claude-guard.patch)按域名、嗅探结果和可获得的进程信息识别 Claude。每次新建 TCP 连接时，内核通过选定的实际代理向 Cloudflare 发起独立 HTTPS 地区核验，仅并发请求可以共用本次结果。Cloudflare 会看到代理出口 IP，核验不发送 Claude 请求内容。直连、无法固定的代理链、非美国出口、核验失败和识别到的 Claude UDP 流量均被拦截。AI 专线选优也会核验候选节点。自动故障切换找不到美国出口时，其他应用仍可使用普通备用节点，Claude 仍须通过核验。日常节点选优不受地区限制。
+开启后，[Rust 内核](core/patches/concord-orbsi.patch)和 [Mihomo 兼容内核](core/patches/claude-guard.patch)按域名、嗅探结果和可获得的进程信息识别 Claude。每次新建 TCP 连接时，内核通过选定的实际代理向 Cloudflare 发起独立 HTTPS 地区核验。Cloudflare 会看到代理出口 IP，核验不发送 Claude 请求内容。直连、无法固定的代理链、非美国出口、核验失败和识别到的 Claude UDP 流量均被拦截。AI 专线选优也会核验候选节点。自动故障切换找不到美国出口时，其他应用仍可使用普通备用节点，Claude 仍须通过核验。日常节点选优不受地区限制。
 
 保护范围仅限 Orbsi 接管且能识别的连接。退出、断开或系统撤销 VPN 后无法继续拦截。请使用固定出口节点，代理服务商按目标分流或轮换 IP 时，核验请求与目标连接可能使用不同出口。地区核验也无法保证目标服务采用相同的地区判断。
 
@@ -158,6 +163,6 @@ macOS 和 Android 从源码构建内核需要 Python 3、Git 和 Go 1.27.4。mac
 
 macOS 预览版使用 `scripts/run-macos.sh --release` 构建。Android 正式签名构建需要先在本地配置 `ORBSI_KEYSTORE`、`ORBSI_KEY_ALIAS` 和 `NSH_KEYSTORE_PASSWORD`，再运行 `scripts/run-android.sh --release`。请将签名材料保存在仓库之外。
 
-三个平台共用[连接池补丁](core/patches/transport-epoch.patch)和[内核构建脚本](scripts/build-mihomo.py)。网络切换后，新请求会绕开旧的 AnyTLS 空闲会话、gRPC 传输和 XHTTP 上下行复用池。旧传输仍有使用者时等最后一个使用者退出再关闭。AnyTLS 只在复用会话打开新流失败、尚未交付给调用方时重新拨号一次。macOS 可用 `python3 scripts/build-mihomo.py test` 运行连接池竞态测试。
+三个平台的 Mihomo 兼容内核共用[连接池补丁](core/patches/transport-epoch.patch)和[内核构建脚本](scripts/build-mihomo.py)。网络切换后，新请求会绕开旧的 AnyTLS 空闲会话、gRPC 传输和 XHTTP 上下行复用池。旧传输仍有使用者时等最后一个使用者退出再关闭。AnyTLS 只在复用会话打开新流失败、尚未交付给调用方时重新拨号一次。macOS 可用 `python3 scripts/build-mihomo.py test` 运行连接池竞态测试。
 
-内核源码及许可证见 [Mihomo v1.19.34](https://github.com/MetaCubeX/mihomo/tree/v1.19.34)。Android 的修改见 [VPN 文件描述符补丁](core/patches/android-vpn-fd.patch) 和 [构建脚本](scripts/build-android-core.sh)。
+兼容内核源码及许可证见 [Mihomo v1.19.34](https://github.com/MetaCubeX/mihomo/tree/v1.19.34)。Android 的修改见 [VPN 文件描述符补丁](core/patches/android-vpn-fd.patch) 和 [构建脚本](scripts/build-android-core.sh)。

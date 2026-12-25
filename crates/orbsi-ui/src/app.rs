@@ -13,6 +13,7 @@ use orbsi_core::config::{
 use orbsi_core::android::InstalledApp;
 #[cfg(target_os = "android")]
 use orbsi_core::config::{AppProxyMode, normalize_package_list};
+#[cfg(any(windows, target_os = "macos"))]
 use orbsi_core::core_binary::locate_and_verify_core;
 #[cfg(any(windows, target_os = "macos"))]
 use orbsi_core::core_binary::locate_helper_exe;
@@ -200,7 +201,7 @@ impl PhysicalPath {
 #[derive(Debug, Clone)]
 pub enum Message {
     Navigate(ActivePane),
-    CoreLabelReady(String),
+    CoreLabelReady(bool, String),
     EnvStatusReady(HelperServiceState, Option<String>),
     FlushMiniStyleSave(u64),
     OpenPane(ActivePane),
@@ -341,6 +342,7 @@ pub enum Message {
     ReloadGlobalRules,
     ToggleAutoFailover,
     ToggleClaudeProtection,
+    ToggleMihomo,
     ToggleBlockAds,
     ToggleLocalProxy,
     LocalProxyPortDraftChanged(String),
@@ -1824,12 +1826,14 @@ impl OrbsiApp {
                 if pane == ActivePane::About && self.core_version_label.is_none() {
                     self.core_version_label = Some("正在校验内核…".into());
                     let paths = self.paths.clone();
+                    let use_mihomo = self.settings.use_mihomo;
+                    let engine_name = self.settings.engine_name();
                     self.perform(async move {
-                        tokio::task::spawn_blocking(move || locate_and_verify_core(&paths))
+                        tokio::task::spawn_blocking(move || orbsi_core::core_binary::locate_backend(&paths, use_mihomo))
                             .await.ok().and_then(Result::ok)
-                            .map(|core| format!("Mihomo {}", core.version))
+                            .map(|core| format!("{engine_name} {}", core.version))
                             .unwrap_or_else(|| "内核未就绪".into())
-                    }, Message::CoreLabelReady);
+                    }, move |label| Message::CoreLabelReady(use_mihomo, label));
                 }
                 if pane == ActivePane::Settings {
                     self.refresh_env_status();
@@ -1842,9 +1846,9 @@ impl OrbsiApp {
                     self.load_installed_apps();
                 }
             }
-            Message::CoreLabelReady(label) => {
+            Message::CoreLabelReady(use_mihomo, label) => {
                 // A successful connection may have supplied the live version in the meantime.
-                if !self.is_connected() {
+                if !self.is_connected() && use_mihomo == self.settings.use_mihomo {
                     self.core_version_label = Some(label);
                 }
             }
@@ -1981,7 +1985,7 @@ impl OrbsiApp {
             #[cfg(target_os = "android")]
             Message::ExistingVpn(version) => {
                 if self.connect_gen == 0 && let Some(core_version) = version {
-                    self.core_version_label = Some(format!("Mihomo {core_version}"));
+                    self.core_version_label = Some(format!("{} {core_version}", self.settings.engine_name()));
                     self.conn = ConnState::Connected { core_version };
                 }
             }
@@ -1992,9 +1996,9 @@ impl OrbsiApp {
                 };
                 match snap.state {
                     ANDROID_STATE_CONNECTED => {
-                        let ver = snap.core_version.unwrap_or_else(|| "v1.19.34".to_string());
+                        let ver = snap.core_version.unwrap_or_default();
                         if !self.is_connected() {
-                            self.core_version_label = Some(format!("Mihomo {ver}"));
+                            self.core_version_label = Some(format!("{} {ver}", self.settings.engine_name()));
                             self.conn = ConnState::Connected { core_version: ver };
                             self.banner_msg = None;
                             self.traffic_miss_count = 0;
@@ -2099,7 +2103,7 @@ impl OrbsiApp {
                 self.network.record(if result.is_ok() { Event::Connected } else { Event::ConnectFailed });
                 match result {
                     Ok(ver) => {
-                        self.core_version_label = Some(format!("Mihomo {ver}"));
+                        self.core_version_label = Some(format!("{} {ver}", self.settings.engine_name()));
                         self.refresh_env_status();
                         self.conn = ConnState::Connected { core_version: ver };
                         #[cfg(not(target_os = "android"))]
@@ -3022,6 +3026,25 @@ impl OrbsiApp {
                 } else {
                     self.set_banner_ok("全局分流规则将在下次连接时生效");
                 }
+            }
+            Message::ToggleMihomo => {
+                if self.is_connecting() || self.is_connected() || self.applying_providers
+                    || self.testing_delays() || self.testing_ai_delays()
+                {
+                    self.set_banner_info("请先断开连接并结束测速，再切换内核");
+                    return;
+                }
+                self.settings.use_mihomo = !self.settings.use_mihomo;
+                if self.paths.save_settings(&self.settings).is_err() {
+                    self.settings.use_mihomo = !self.settings.use_mihomo;
+                    self.set_banner_err("无法保存内核选择，已保留原设置");
+                    return;
+                }
+                self.core_version_label = None;
+                self.cancel_failover();
+                self.cancel_ai_failover();
+                self.invalidate_outlet_check();
+                self.set_banner_info(format!("下次连接将使用 {} 内核", self.settings.engine_name()));
             }
             Message::ToggleClaudeProtection => {
                 // Never show a new policy while an old TUN session can still forward traffic.
@@ -4531,13 +4554,13 @@ impl OrbsiApp {
                         && allow_crash_restart_slot(&mut self.core_crash_restarts, Instant::now())
                     {
                         self.start_connect_internal(raw, false);
-                        self.set_banner_info("Mihomo 内核意外退出，正在自动拉起恢复连接…");
+                        self.set_banner_info("代理内核意外退出，正在自动拉起恢复连接…");
                         return;
                     }
                     self.traffic_pending = false;
                     self.settle_mode_preference();
                     self.new_connection_generation();
-                    let err_text = "Mihomo 内核意外退出，已清理并释放 TUN 网卡".to_string();
+                    let err_text = "代理内核意外退出，已清理并释放 TUN 网卡".to_string();
                     self.set_banner_err(err_text.clone());
                     self.conn = ConnState::Error(err_text);
                     self.speed_down_bps = 0;
@@ -5782,6 +5805,26 @@ mod batch_tests {
         assert_eq!(cands[1], "JP-Clean");
         assert!(!cands.contains(&"US-Active".to_string()));
         assert!(cands.iter().position(|n| n == "JP-Clean").unwrap() < cands.iter().position(|n| n == "HK-Fast").unwrap());
+    }
+
+    #[test]
+    fn engine_selection_is_manual_and_retains_guard() {
+        use super::{ConnState, Message};
+        let (dir, mut app) = make_test_app();
+        assert!(!app.settings.use_mihomo);
+        app.settings.claude_us_only = true;
+        app.conn = ConnState::Connecting;
+        app.update(Message::ToggleMihomo);
+        assert!(!app.settings.use_mihomo);
+        app.conn = ConnState::Disconnected;
+        app.update(Message::ToggleMihomo);
+        assert!(app.paths.load_settings().use_mihomo);
+        app.update(Message::CoreLabelReady(false, "stale".into()));
+        assert!(app.core_version_label.is_none());
+        app.update(Message::ToggleMihomo);
+        let prefs = app.paths.load_settings();
+        assert!(prefs.claude_us_only && !prefs.use_mihomo);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

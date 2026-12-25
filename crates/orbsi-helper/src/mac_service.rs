@@ -1,5 +1,5 @@
 use crate::security::{self, ClientSlotGuard, MAX_CONCURRENT_CLIENTS};
-use orbsi_core::core_binary::{sha256_file, MACOS_MIHOMO_SHA256};
+use orbsi_core::core_binary::{rust_pin, ENGINE_FILE, hash_open_file, sha256_file, MACOS_MIHOMO_SHA256};
 use orbsi_core::helper_proto::{
     HelperPingResponse, HelperStartRequest, HelperStartResponse, HelperStopResponse,
     HELPER_PROTOCOL_VERSION, MACOS_HELPER_INSTALL_DIR, MACOS_HELPER_LABEL,
@@ -35,25 +35,6 @@ extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct CoreMetaStamp {
-    len: u64,
-    mtime_secs: i64,
-    mtime_nanos: i64,
-    ino: u64,
-}
-
-fn core_meta_stamp(path: &Path) -> Option<CoreMetaStamp> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = fs::metadata(path).ok()?;
-    Some(CoreMetaStamp {
-        len: meta.len(),
-        mtime_secs: meta.mtime(),
-        mtime_nanos: meta.mtime_nsec(),
-        ino: meta.ino(),
-    })
-}
-
 struct ManagedCore {
     child: Child,
     generation: u64,
@@ -68,7 +49,6 @@ struct ServiceState {
     pid_file: PathBuf,
     staged_config: PathBuf,
     lifecycle: Mutex<()>,
-    verified_core: Mutex<Option<CoreMetaStamp>>,
     managed: Mutex<Option<ManagedCore>>,
     generation: AtomicU64,
     active_clients: Arc<AtomicUsize>,
@@ -151,25 +131,15 @@ impl ServiceState {
         let cfg_norm = normalize_macos_system_prefix(Path::new(&req.config_path))?;
 
         security::validate_contained_paths(&allowed_norm, &home_norm, &cfg_norm)?;
-        if !self.core_exe.is_file() {
-            return Err(format!("内核文件缺失: {}", self.core_exe.display()));
-        }
-        let stamp = core_meta_stamp(&self.core_exe);
-        let already_verified = stamp.is_some()
-            && self
-                .verified_core
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                == stamp.as_ref();
-        if !already_verified {
-            let actual_sha = sha256_file(&self.core_exe)?;
-            if !actual_sha.eq_ignore_ascii_case(MACOS_MIHOMO_SHA256) {
-                return Err("Mihomo 内核 SHA-256 校验不匹配，拒绝启动".to_string());
-            }
-            if let Some(s) = stamp {
-                *self.verified_core.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
-            }
+        // IPC can only select one of two fixed, independently pinned binaries.
+        let (executable, pin) = if req.rust_engine {
+            (self.core_exe.with_file_name(ENGINE_FILE), rust_pin().ok_or("服务缺少 Rust 内核校验信息")?)
+        } else {
+            (self.core_exe.clone(), MACOS_MIHOMO_SHA256)
+        };
+        let mut binary = open_core_binary(&executable)?;
+        if !hash_open_file(&mut binary)?.eq_ignore_ascii_case(pin) {
+            return Err("内核 SHA-256 校验不匹配，拒绝启动".into());
         }
 
         // Walk `home_norm` and `cfg_norm` strictly via openat(O_NOFOLLOW) anchored at `allowed_fd`.
@@ -193,7 +163,7 @@ impl ServiceState {
             .try_clone()
             .map_err(|e| format!("复制内核日志句柄失败: {e}"))?;
 
-        let mut cmd = Command::new(&self.core_exe);
+        let mut cmd = Command::new(&executable);
         cmd.arg("-d")
             .arg(&home_norm)
             .arg("-f")
@@ -217,7 +187,7 @@ impl ServiceState {
         })?;
         let pid = child.id();
         let gen_id = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        write_core_pidfile(&self.pid_file, pid, &self.core_exe);
+        write_core_pidfile(&self.pid_file, pid, &executable);
 
         {
             let mut guard = self.managed.lock().unwrap_or_else(|e| e.into_inner());
@@ -386,7 +356,6 @@ fn run_server_loop(
         pid_file,
         staged_config,
         lifecycle: Mutex::new(()),
-        verified_core: Mutex::new(None),
         managed: Mutex::new(None),
         generation: AtomicU64::new(0),
         active_clients: Arc::new(AtomicUsize::new(0)),
@@ -528,6 +497,7 @@ fn handle_client(state: Arc<ServiceState>, mut stream: UnixStream) {
                 core_running: running,
                 core_pid: pid,
                 helper_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                rust_sha256: rust_pin().map(str::to_owned),
                 core_sha256: Some(MACOS_MIHOMO_SHA256.to_string()),
             };
             let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
@@ -1239,6 +1209,9 @@ fn install_service(
     atomic_install_binary(&self_exe, &dst_helper, None)?;
     // Copy core into root-owned 0700 temp file first, verify SHA-256 on that file, then rename.
     atomic_install_binary(core_src, &dst_core, Some(MACOS_MIHOMO_SHA256))?;
+    if let Some(pin) = rust_pin() {
+        atomic_install_binary(&core_src.with_file_name(ENGINE_FILE), &install_dir.join(ENGINE_FILE), Some(pin))?;
+    }
 
     let plist = security::render_launchd_plist(
         MACOS_HELPER_LABEL,
@@ -1302,11 +1275,12 @@ fn atomic_install_binary(
     dst: &Path,
     expected_sha256: Option<&str>,
 ) -> Result<(), String> {
-    if fs::canonicalize(src).ok() == fs::canonicalize(dst).ok() {
+    let mut src_file = open_core_binary(src)?;
+    if src == dst {
         if let Some(expected) = expected_sha256 {
-            let actual = sha256_file(dst)?;
+            let actual = hash_open_file(&mut src_file)?;
             if !actual.eq_ignore_ascii_case(expected) {
-                return Err("Mihomo 内核 SHA-256 校验失败，拒绝安装".to_string());
+                return Err("内核 SHA-256 校验失败，拒绝安装".to_string());
             }
         }
         let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o755));
@@ -1331,10 +1305,6 @@ fn atomic_install_binary(
         ));
     }
     let mut dst_file = unsafe { File::from_raw_fd(raw_fd) };
-    let mut src_file = File::open(src).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("打开源文件失败: {e}")
-    })?;
     if let Err(e) = std::io::copy(&mut src_file, &mut dst_file) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("复制 {} 失败: {e}", dst.display()));
@@ -1347,7 +1317,7 @@ fn atomic_install_binary(
             Ok(actual) if actual.eq_ignore_ascii_case(expected) => {}
             Ok(_) => {
                 let _ = fs::remove_file(&tmp);
-                return Err("Mihomo 内核 SHA-256 校验失败，拒绝安装".to_string());
+                return Err("内核 SHA-256 校验失败，拒绝安装".to_string());
             }
             Err(e) => {
                 let _ = fs::remove_file(&tmp);
@@ -1377,6 +1347,17 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2)
         .find(|w| w[0] == flag)
         .map(|w| w[1].clone())
+}
+
+fn open_core_binary(path: &Path) -> Result<File, String> {
+    let file = OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path).map_err(|_| "无法打开内核文件")?;
+    let meta = file.metadata().map_err(|_| "无法校验内核文件")?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err("内核文件类型或链接数异常".into());
+    }
+    Ok(file)
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@ use crate::config::{
     AppPaths, AppSettings, DEFAULT_SUBSCRIPTION_USER_AGENT, DelayError, DelayResult, NodeItem,
     ProxyMode, SubscriptionInfo, UserRule, UserRuleAction, UserRuleKind, normalize_user_agent,
 };
-use crate::core_binary::locate_and_verify_core;
+use crate::core_binary::locate_backend;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::core_binary::locate_helper_exe;
 use crate::helper_proto::HelperPingResponse;
@@ -131,6 +131,7 @@ pub struct OutletVerification {
 
 #[derive(Debug, Deserialize)]
 struct MihomoVersionResp {
+    engine: Option<String>,
     version: Option<String>,
 }
 
@@ -718,7 +719,7 @@ impl ProxyEngine {
         allow_uac: bool,
     ) -> Result<ActiveSession, String> {
 
-        let core = locate_and_verify_core(&self.paths)?;
+        let core = locate_backend(&self.paths, settings.use_mihomo)?;
         let port = pick_ephemeral_port()?;
         let controller_addr = format!("127.0.0.1:{port}");
         let controller_secret = generate_secret()?;
@@ -750,7 +751,10 @@ impl ProxyEngine {
         #[cfg(not(any(windows, target_os = "macos")))]
         let helper_port = { let _ = allow_uac; None::<u16> };
         #[cfg(any(windows, target_os = "macos"))]
-        let helper_port = self.ensure_helper_if_needed(&core.path, allow_uac).await?;
+        let helper_port = {
+            let compatibility = crate::core_binary::locate_and_verify_core(&self.paths)?;
+            self.ensure_helper_if_needed(&compatibility.path, allow_uac).await?
+        };
 
         // When using the LocalSystem helper service from Portable mode OR a custom ORBSI_DATA_DIR
         // outside `%LOCALAPPDATA%\Orbsi`, stage ONLY the ephemeral runtime dir inside
@@ -798,7 +802,7 @@ impl ProxyEngine {
         // maintenance. Child writers use append mode so a trim cannot create a sparse hole.
         let log_guard = create_session_log(&launch_log_path)?;
         let using_helper = if let Some(hport) = helper_port {
-            self.helper_start(hport, &launch_home_dir, &launch_cfg_path)
+            self.helper_start(hport, &launch_home_dir, &launch_cfg_path, !settings.use_mihomo)
                 .await?;
             true
         } else {
@@ -809,7 +813,7 @@ impl ProxyEngine {
                 settings.android_app_proxy_mode,
                 &settings.vpn_packages(),
             )?;
-            let (child, job) = spawn_mihomo_direct(&core.path, &launch_home_dir, &launch_cfg_path, &launch_log_path,
+            let (child, job) = spawn_core_direct(&core.path, &launch_home_dir, &launch_cfg_path, &launch_log_path,
                 #[cfg(target_os = "android")] Some(&vpn.fd))?;
             let mut guard = self.inner.lock().await;
             guard.direct_child = Some(child);
@@ -930,6 +934,7 @@ impl ProxyEngine {
                 Some(operation),
                 &controller_addr,
                 &controller_secret,
+                settings.use_mihomo,
                 Duration::from_secs(20),
             )
             .await
@@ -2050,7 +2055,7 @@ impl ProxyEngine {
         }
 
         // Give overlapping generations separate files while the cancelled child exits.
-        let core = locate_and_verify_core(&self.paths)?;
+        let core = locate_backend(&self.paths, settings.use_mihomo)?;
         let port = pick_ephemeral_port()?;
         let addr = format!("127.0.0.1:{port}");
         let secret = generate_secret()?;
@@ -2078,9 +2083,9 @@ impl ProxyEngine {
             .map_err(|e| format!("写入测速配置失败: {e}"))?;
 
         let log_guard = create_session_log(&log_path)?;
-        let (child, _job) = spawn_mihomo_direct(&core.path, probe_dir, &cfg_path, &log_path, #[cfg(target_os = "android")] None)?;
+        let (child, _job) = spawn_core_direct(&core.path, probe_dir, &cfg_path, &log_path, #[cfg(target_os = "android")] None)?;
         let _child = ProbeChild(child);
-        self.wait_controller_ready(None, &addr, &secret, Duration::from_secs(6)).await
+        self.wait_controller_ready(None, &addr, &secret, settings.use_mihomo, Duration::from_secs(6)).await
             .map_err(|_| "启动临时测速内核失败".to_owned())?;
         tokio::select! {
             _ = self.measure_delays_against(&addr, &secret, nodes, first, progress) => Ok(()),
@@ -2349,6 +2354,7 @@ impl ProxyEngine {
         operation: Option<u64>,
         addr: &str,
         secret: &str,
+        use_mihomo: bool,
         timeout: Duration,
     ) -> Result<String, String> {
         let deadline = tokio::time::Instant::now() + timeout;
@@ -2367,16 +2373,16 @@ impl ProxyEngine {
                 .send()
                 .await
                 && resp.status().is_success() {
-                    let ver = resp
-                        .json::<MihomoVersionResp>()
-                        .await
-                        .ok()
-                        .and_then(|v| v.version)
-                        .unwrap_or_else(|| "v1.19.34".to_string());
-                    return Ok(ver);
+                    let reply = resp.json::<MihomoVersionResp>().await
+                        .map_err(|_| "内核身份响应无效")?;
+                    let expected = if use_mihomo { None } else { Some("orbsi-rust") };
+                    if reply.engine.as_deref() != expected {
+                        return Err("实际运行内核与所选内核不一致，已终止连接".into());
+                    }
+                    return reply.version.ok_or_else(|| "未收到内核版本".to_string());
                 }
             if tokio::time::Instant::now() >= deadline {
-                return Err("Mihomo 内核启动超时，未能打开控制接口".to_string());
+                return Err("代理内核启动超时，未能打开控制接口".to_string());
             }
             tokio::time::sleep(Duration::from_millis(poll_ms)).await;
             poll_ms = (poll_ms * 2).min(100);
@@ -2542,10 +2548,11 @@ impl ProxyEngine {
         _port: u16,
         home_dir: &Path,
         config_path: &Path,
+        rust_engine: bool,
     ) -> Result<u32, String> {
         let home = home_dir.to_path_buf();
         let cfg = config_path.to_path_buf();
-        tokio::task::spawn_blocking(move || crate::macos::helper_start(&home, &cfg))
+        tokio::task::spawn_blocking(move || crate::macos::helper_start(&home, &cfg, rust_engine))
             .await
             .map_err(|e| format!("请求 TUN 服务启动线程异常: {e}"))?
     }
@@ -2556,10 +2563,11 @@ impl ProxyEngine {
         _port: u16,
         home_dir: &Path,
         config_path: &Path,
+        rust_engine: bool,
     ) -> Result<u32, String> {
         let home = home_dir.to_path_buf();
         let cfg = config_path.to_path_buf();
-        tokio::task::spawn_blocking(move || crate::win_net::helper_start(&home, &cfg))
+        tokio::task::spawn_blocking(move || crate::win_net::helper_start(&home, &cfg, rust_engine))
             .await
             .map_err(|e| format!("请求 TUN 服务启动线程异常: {e}"))?
     }
@@ -2570,6 +2578,7 @@ impl ProxyEngine {
         _port: u16,
         _home_dir: &Path,
         _config_path: &Path,
+        _rust_engine: bool,
     ) -> Result<u32, String> {
         Err("当前平台不使用 TUN 权限服务".to_string())
     }
@@ -3169,8 +3178,9 @@ fn format_diagnostic_summary_inner(
             std::env::consts::OS,
             std::env::consts::ARCH
         ),
+        format!("Engine: {}", settings.engine_name()),
         format!("Core: {}", core_version
-            .and_then(|v| v.trim_start_matches("Mihomo ").strip_prefix('v'))
+            .and_then(|v| v.trim_start_matches("Mihomo ").trim_start_matches("Orbsi Rust ").strip_prefix('v'))
             .filter(|v| v.len() < 24 && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
             .unwrap_or("—")),
         format!(
@@ -3679,7 +3689,7 @@ async fn maintain_log(file: &fs::File) {
     }
 }
 
-fn spawn_mihomo_direct(
+fn spawn_core_direct(
     core_exe: &Path,
     home_dir: &Path,
     config_path: &Path,
@@ -3716,6 +3726,10 @@ fn spawn_mihomo_direct(
     #[cfg(target_os = "android")]
     {
         use std::os::{fd::AsRawFd, unix::process::CommandExt};
+        if core_exe.file_name().is_some_and(|n| n == crate::core_binary::ENGINE_FILE) {
+            cmd.env("LD_LIBRARY_PATH", core_exe.parent().ok_or("缺少应用库目录")?);
+            cmd.env("TMPDIR", home_dir);
+        }
         let tun = tunnel.map(|fd| fd.as_raw_fd());
         let parent = std::process::id();
         unsafe { cmd.pre_exec(move || {
@@ -3730,7 +3744,7 @@ fn spawn_mihomo_direct(
     }
     let child = cmd
         .spawn()
-        .map_err(|e| format!("启动 Mihomo 内核进程失败: {e}"))?;
+        .map_err(|e| format!("启动代理内核进程失败: {e}"))?;
 
     #[cfg(windows)]
     let job = attach_kill_on_close_job(&child);
@@ -3771,13 +3785,18 @@ fn attach_kill_on_close_job(child: &Child) -> Option<WinJobHandle> {
 /// Only node and group definitions reach the parser. No TUN, listeners, remote
 /// rules, or subscription-supplied paths are activated by this validation.
 pub fn validate_provider_nodes(paths: &AppPaths, raw: &str) -> Result<(), String> {
-    let core = locate_and_verify_core(paths)?;
+    let core = locate_backend(paths, paths.load_settings().use_mihomo)?;
     let dir = tempfile::Builder::new().prefix("nodes-").tempdir_in(&paths.runtime_dir)
         .map_err(|_| "创建节点校验目录失败")?;
     let yaml = crate::parser::build_validation_config(raw)?;
     let config = dir.path().join("config.yaml");
     fs::write(&config, yaml).map_err(|_| "无法写入校验配置")?;
-    let mut cmd = Command::new(core.path);
+    let mut cmd = Command::new(&core.path);
+    #[cfg(target_os = "android")]
+    if core.path.file_name().is_some_and(|name| name == crate::core_binary::ENGINE_FILE) {
+        cmd.env("LD_LIBRARY_PATH", core.path.parent().ok_or("缺少应用库目录")?);
+        cmd.env("TMPDIR", dir.path());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -4293,6 +4312,24 @@ mod tests {
         let reply = format!("HTTP/1.1 {status} test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         io.get_mut().write_all(reply.as_bytes()).await.unwrap();
         request
+    }
+
+    #[tokio::test]
+    async fn unexpected_engine_identity_never_counts_as_a_fallback() {
+        let (engine, _dir, listener) = mock_engine().await;
+        let addr = listener.local_addr().unwrap().to_string();
+        for (legacy, body, accepted) in [
+            (false, r#"{"version":"v1.19.34"}"#, false),
+            (false, r#"{"engine":"orbsi-rust","version":"v0.5.0"}"#, true),
+            (true, r#"{"engine":"orbsi-rust","version":"v0.5.0"}"#, false),
+            (true, r#"{"version":"v1.19.34"}"#, true),
+        ] {
+            let (_, reply) = tokio::join!(
+                answer(&listener, 200, body),
+                engine.wait_controller_ready(None, &addr, "test", legacy, Duration::from_secs(1))
+            );
+            assert_eq!(reply.is_ok(), accepted);
+        }
     }
 
     #[tokio::test]

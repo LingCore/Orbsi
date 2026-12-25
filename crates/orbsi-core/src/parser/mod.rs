@@ -484,6 +484,7 @@ pub fn validate_helper_runtime_yaml(raw: &str) -> Result<(), String> {
 
     const ALLOWED_TOP_KEYS: &[&str] = &[
         "external-controller",
+        "orbsi-claude-us",
         "secret",
         "port",
         "socks-port",
@@ -524,6 +525,9 @@ pub fn validate_helper_runtime_yaml(raw: &str) -> Result<(), String> {
         }
     }
 
+    if map.get("orbsi-claude-us").is_some_and(|v| !v.is_bool()) {
+        return Err("出口保护配置必须是布尔值".into());
+    }
     // Controller MUST bind strictly to 127.0.0.1:<port> with a non-trivial secret.
     let controller = map
         .get("external-controller")
@@ -1417,7 +1421,7 @@ fn inject_ai_outlet(
     })
 }
 
-fn build_tun_value(enable: bool, ipv6: bool) -> Value {
+pub fn build_tun_value(enable: bool, ipv6: bool) -> Value {
     let mut tun = Mapping::new();
     tun.insert(Value::String("enable".into()), Value::Bool(enable));
     #[cfg(not(any(target_os = "macos", target_os = "android")))]

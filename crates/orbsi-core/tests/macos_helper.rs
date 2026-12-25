@@ -117,6 +117,7 @@ async fn macos_helper_enforces_security_boundaries_and_kqueue_crash_teardown() {
     let spoof = helper_start_at(
         &sock,
         &HelperStartRequest {
+            rust_engine: false,
             home_dir: runtime.to_string_lossy().into_owned(),
             config_path: valid_cfg.to_string_lossy().into_owned(),
             client_pid: 1,
@@ -128,6 +129,7 @@ async fn macos_helper_enforces_security_boundaries_and_kqueue_crash_teardown() {
     let escaped = helper_start_at(
         &sock,
         &HelperStartRequest {
+            rust_engine: false,
             home_dir: outside.to_string_lossy().into_owned(),
             config_path: outside_cfg.to_string_lossy().into_owned(),
             client_pid: std::process::id(),
@@ -139,6 +141,7 @@ async fn macos_helper_enforces_security_boundaries_and_kqueue_crash_teardown() {
     let sym = helper_start_at(
         &sock,
         &HelperStartRequest {
+            rust_engine: false,
             home_dir: runtime.to_string_lossy().into_owned(),
             config_path: symlink_cfg.to_string_lossy().into_owned(),
             client_pid: std::process::id(),
@@ -156,6 +159,7 @@ async fn macos_helper_enforces_security_boundaries_and_kqueue_crash_teardown() {
     let evil_res = helper_start_at(
         &sock,
         &HelperStartRequest {
+            rust_engine: false,
             home_dir: runtime.to_string_lossy().into_owned(),
             config_path: evil_yaml_cfg.to_string_lossy().into_owned(),
             client_pid: std::process::id(),
@@ -167,6 +171,7 @@ async fn macos_helper_enforces_security_boundaries_and_kqueue_crash_teardown() {
     let core_pid = helper_start_at(
         &sock,
         &HelperStartRequest {
+            rust_engine: false,
             home_dir: runtime.to_string_lossy().into_owned(),
             config_path: valid_cfg.to_string_lossy().into_owned(),
             client_pid: std::process::id(),
@@ -204,6 +209,33 @@ async fn macos_helper_enforces_security_boundaries_and_kqueue_crash_teardown() {
     helper_stop_at(&sock).expect("helper stop should succeed");
     let stopped = helper_ping_at(&sock).unwrap();
     assert!(!stopped.core_running);
+
+    // The same helper can launch the pinned Rust sidecar. The request carries
+    // only a backend choice, never a path or digest supplied by an IPC client.
+    let request = HelperStartRequest {
+        rust_engine: true,
+        home_dir: runtime.to_string_lossy().into_owned(),
+        config_path: valid_cfg.to_string_lossy().into_owned(),
+        client_pid: std::process::id(),
+    };
+    if stopped.rust_sha256.is_some() {
+        helper_start_at(&sock, &request).expect("verified Rust helper start");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(r) = client.get(format!("http://127.0.0.1:{port}/version"))
+                .bearer_auth("helper-test-sec").send().await
+                && let Ok(data) = r.json::<serde_json::Value>().await
+                && data["engine"] == "orbsi-rust"
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Rust was not the running backend");
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        helper_stop_at(&sock).expect("stop Rust");
+    } else {
+        assert!(helper_start_at(&sock, &request).is_err(), "never fall back to Mihomo");
+    }
 
     // 5. Real kqueue EVFILT_PROC NOTE_EXIT crash-teardown test:
     // Spawn a separate child process that calls POST /start with its own PID, then SIGKILL it.

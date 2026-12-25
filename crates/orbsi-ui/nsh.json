@@ -4,8 +4,8 @@
   "rust": ".",
   "root": "desktop::Orbsi",
   "icon": "../../assets/orbsi-256.png",
-  "version": "0.4.1",
-  "build": 16,
+  "version": "0.5.0",
+  "build": 17,
   "schemes": [
     "orbsi",
     "clash"

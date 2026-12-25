@@ -115,6 +115,18 @@ def guest(opts, engine, port):
                 if done:
                     end = rows[-1]
                     require(done == "0" and end.get("stop") is True, "abnormal exit")
+                    if engine == "service":
+                        for backend in ("service", "mihomo"):
+                            result, = [r for r in rows if r.get("engine") == backend]
+                            require(all(result.get(k) is True for k in (
+                                "blocked_before", "blocked_after", "switch_ok", "switch_kept",
+                                "switch_new", "reject", "network_ok", "network_kept", "outage_seen",
+                                "dns_ok", "udp_ok", "stop")), "service workload failed")
+                            require(result["leaks"] == 0 and result["checks"] >= 2, "guard failure")
+                            for metric in ("select", "churn"):
+                                require(result[metric]["ok"] == result[metric]["n"] == 24,
+                                        "selector or fresh connection failed")
+                        return
                     ticks = 65 if opts.smoke else 28800
                     require(end["ticks"] == ticks and not end.get("interrupted")
                             and end["duration_ms"] >= ticks * 1000, "incomplete duration")
@@ -141,8 +153,11 @@ def main():
     parser.add_argument("sha256")
     parser.add_argument("out", type=Path)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--service", action="store_true", help="test production sidecars on one scoped VPN")
     parser.add_argument("--at", type=dt.datetime.fromisoformat, help="one local ISO timestamp with offset")
     opts = parser.parse_args()
+    if opts.service:
+        opts.smoke = True
     os.umask(0o077)
     opts.out.mkdir(parents=True, exist_ok=False)
     status = opts.out / "status.json"
@@ -168,7 +183,8 @@ def main():
     if not opts.smoke:
         subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        jobs = {pool.submit(guest, opts, e, p): e for e, p in (("rust", 5572), ("mihomo", 5574))}
+        runs = [("service", 5576)] if opts.service else [("rust", 5572), ("mihomo", 5574)]
+        jobs = {pool.submit(guest, opts, e, p): e for e, p in runs}
         for job in concurrent.futures.as_completed(jobs):
             try:
                 job.result()

@@ -62,6 +62,7 @@ def prepare():
             "concord-udp-roam.patch",
             "concord-stalls.patch",
             "concord-fast-recovery.patch",
+            "concord-orbsi.patch",
         ):
             patch = ["git", "apply", "--no-index", "--whitespace=error",
                      str(ROOT / "core/patches" / name)]
@@ -88,6 +89,7 @@ def main():
         parser.error("--tun-qa requires --android")
     prepare()
     env = os.environ.copy()
+    env.pop("ORBSI_ENGINE_SHA256", None)
     env["PATH"] = str(TARGET / "engine-tools/bin") + os.pathsep + env["PATH"]
     # Orbsi does not admit mesh adapters. Keep their optional Go bridge out.
     env["GO"] = str(TARGET / "disabled-go")

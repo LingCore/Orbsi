@@ -1,4 +1,5 @@
 //! Orbsi owns profile policy and outlet selection. Concord owns packet forwarding.
+pub mod service;
 use concord_common::{CoreEvent, EventSink};
 use concord_engine::{Engine, EngineConfig, HostProfile, ProfileSource, SetupRequest, TunOwner};
 use orbsi_core::{
@@ -77,11 +78,12 @@ pub struct Kernel {
     _home: TempDir,
     daily: Outlet,
     ai: Option<Outlet>,
+    protected: bool,
 }
 
 // Resolve only trusted bundled rules. Never pass an arbitrary file provider,
 // path, controller, or LAN listener through to the second YAML parser.
-fn offline_rules(cfg: &mut Value, home: &Path) -> Result<()> {
+fn prepare_rules(cfg: &mut Value, home: &Path, allow_refresh: bool) -> Result<()> {
     let Some(providers) = cfg
         .get_mut("rule-providers")
         .and_then(Value::as_mapping_mut)
@@ -92,14 +94,30 @@ fn offline_rules(cfg: &mut Value, home: &Path) -> Result<()> {
         if provider["type"].as_str() == Some("inline") {
             continue;
         }
-        let key = provider["path-in-bundle"].as_str().ok_or(Error::RuleSet)?;
+        let Some(key) = provider.get("path-in-bundle").and_then(Value::as_str) else {
+            // The host has checked the URL and confined the path to ./ruleset/.
+            if allow_refresh && provider["type"].as_str() == Some("http") {
+                continue;
+            }
+            return Err(Error::RuleSet);
+        };
         let (idx, (_, bytes)) = SNAPSHOT
             .iter()
             .enumerate()
             .find(|(_, (name, _))| *name == key)
             .ok_or(Error::RuleSet)?;
         let file = format!("rule-{idx}.mrs");
-        std::fs::write(home.join(&file), bytes).map_err(|_| Error::Storage)?;
+        // Seed the verified local MRS cache without replacing a newer in-session update.
+        let path = home.join(&file);
+        if !path.exists() {
+            std::fs::write(&path, bytes).map_err(|_| Error::Storage)?;
+        }
+        if allow_refresh && provider["type"].as_str() == Some("http") {
+            let map = provider.as_mapping_mut().ok_or(Error::RuleSet)?;
+            map.remove("path-in-bundle");
+            map.insert("path".into(), file.into());
+            continue;
+        }
         *provider = serde_yaml_ng::to_value(serde_json::json!({
             "type":"file","format":"mrs","path":file,
             "behavior":if key.starts_with("geoip/") {"ipcidr"} else {"domain"}
@@ -151,7 +169,7 @@ impl Kernel {
         if let Some(dns) = cfg.get_mut("dns").and_then(Value::as_mapping_mut) {
             dns.remove("listen");
         }
-        offline_rules(&mut cfg, home.path())?;
+        prepare_rules(&mut cfg, home.path(), false)?;
         let data = serde_yaml_ng::to_string(&cfg)
             .map_err(|_| Error::Profile)?
             .into_bytes();
@@ -218,7 +236,13 @@ impl Kernel {
             _home: home,
             daily,
             ai,
+            protected: settings.claude_us_only,
         };
+        kernel
+            .engine
+            .orbsi_tunnel()
+            .orbsi_guard()
+            .enable(settings.claude_us_only);
         let setup = SetupRequest {
             source: ProfileSource::Text(data),
             selected,
@@ -309,6 +333,10 @@ impl Kernel {
     pub async fn select(&mut self, ai: bool, index: usize) -> Result<()> {
         let outlet = self.outlet(ai)?;
         let name = outlet.nodes.get(index).ok_or(Error::Selection)?;
+        self.engine
+            .orbsi_tunnel()
+            .orbsi_guard()
+            .invalidate(Some(&outlet.group));
         // Only the host owns the durable choice. This profile is discarded on shutdown.
         self.engine
             .select_transient(&outlet.group, &name.name)
@@ -353,8 +381,18 @@ impl Kernel {
         let mut results = Vec::new();
         for url in targets {
             results = stream::iter(candidates.iter().copied().map(|i| {
+                let node = &nodes[i].name;
+                let engine = &self.engine;
+                let verify = ai && self.protected;
                 let future = self.delay(ai, i, url);
-                async move { (i, future.await) }
+                async move {
+                    let mut result = future.await;
+                    if verify && result.is_ok() && !engine.orbsi_tunnel().orbsi_verified(node).await
+                    {
+                        result = Err(DelayError::Failed);
+                    }
+                    (i, result)
+                }
             }))
             .buffer_unordered(6)
             .collect::<Vec<_>>()
@@ -391,6 +429,7 @@ impl Kernel {
             node.delay = NodeDelay::default();
         }
 
+        self.engine.orbsi_tunnel().orbsi_guard().invalidate(None);
         if self.engine.open_connection_count() == 0 {
             self.engine.reset_network()
         } else {

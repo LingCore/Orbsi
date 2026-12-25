@@ -1,6 +1,6 @@
 [package]
 name = "orbsi-engine"
-version = "0.1.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-only"
@@ -10,6 +10,14 @@ publish = false
 resolver = "3"
 
 [dependencies]
+concord-api = { path = "../../target/concord-src/crates/api" }
+concord-controller = { path = "../../target/concord-src/crates/controller" }
+concord-tunnel = { path = "../../target/concord-src/crates/tunnel" }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-util = "0.7"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 orbsi-core = { path = "../orbsi-core" }
 concord-engine = { path = "../../target/concord-src/crates/engine", default-features = false }
 concord-common = { path = "../../target/concord-src/crates/common", default-features = false }

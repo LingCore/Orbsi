@@ -1,0 +1,444 @@
+--- a/crates/controller/src/lib.rs
++++ b/crates/controller/src/lib.rs
+@@ -3,11 +3,11 @@
+ //! the answer to the JSON mihomo's controller writes; the controller keeps no
+ //! state beyond its listener and the sessions on it.
+
+-mod http;
++pub mod http;
+ mod patch;
+-mod routes;
++pub mod routes;
+ mod shapes;
+-mod stream;
++pub mod stream;
+ #[cfg(test)]
+ #[path = "lib_tests.rs"]
+ mod tests;
+--- a/crates/engine/src/engine.rs
++++ b/crates/engine/src/engine.rs
+@@ -458,6 +458,10 @@
+         }
+     }
+
++    pub fn orbsi_tunnel(&self) -> &concord_tunnel::Tunnel {
++        &self.shared.tunnel
++    }
++
+     fn runtime(&self) -> Option<Arc<concord_tunnel::Runtime>> {
+         self.shared.tunnel.runtime()
+     }
+--- a/crates/tunnel/src/lib.rs
++++ b/crates/tunnel/src/lib.rs
+@@ -4,6 +4,7 @@
+ mod dns_upstream;
+ mod fixed;
+ mod flow;
++pub mod orbsi;
+ mod route;
+ mod runtime;
+ mod smart;
+--- a/crates/tunnel/src/runtime.rs
++++ b/crates/tunnel/src/runtime.rs
+@@ -268,6 +268,7 @@
+ pub(crate) struct InterceptorSlot(pub Arc<dyn ConnInterceptor>);
+
+ pub(crate) struct Inner {
++    pub guard: crate::orbsi::Guard,
+     pub table: Arc<ConnTable>,
+     pub loopback: Arc<LoopbackGuard>,
+     pub nat: UdpNat,
+@@ -323,6 +324,10 @@
+ }
+
+ impl Tunnel {
++    pub fn orbsi_guard(&self) -> &crate::orbsi::Guard {
++        &self.inner.guard
++    }
++
+     pub fn live_dns(&self) -> Arc<impl HostResolver + DnsHijack + use<>> {
+         let inner = Arc::downgrade(&self.inner);
+         Resolver::live(move || inner.upgrade()?.runtime.load_full().map(ActiveDns))
+@@ -340,6 +345,7 @@
+             udp_flows.map_or_else(UdpNat::default, |flows| UdpNat::with_max_flows(flows.get()));
+         Tunnel {
+             inner: Arc::new(Inner {
++                guard: Default::default(),
+                 table,
+                 loopback,
+                 nat,
+--- a/crates/tunnel/src/flow.rs
++++ b/crates/tunnel/src/flow.rs
+@@ -42,6 +42,8 @@
+ /// mihomo's `Metadata`: what a flow has learned about where it is going.
+ #[derive(Clone, Debug)]
+ pub(crate) struct FlowState {
++    pub orbsi_protected: bool,
++    pub orbsi_epoch: u64,
+     pub meta: FlowMeta,
+     pub host: Option<Host>,
+     pub dst_ip: Option<IpAddr>,
+@@ -122,6 +124,8 @@
+         let special_proxy = special.and_then(|special| special.proxy.clone());
+         let special_rules = special.and_then(|special| special.rules.clone());
+         FlowState {
++            orbsi_protected: false,
++            orbsi_epoch: 0,
+             meta,
+             host,
+             dst_ip,
+--- a/crates/tunnel/src/tcp.rs
++++ b/crates/tunnel/src/tcp.rs
+@@ -64,11 +64,12 @@
+     let accepted = Instant::now();
+     let closing = inner.table.closing();
+     let closes = inner.table.closes();
++    let epoch = inner.guard.epoch();
+     let Some(runtime) = inner.runtime_for(meta.inbound.kind) else {
+         return;
+     };
+     let setting_up =
+-        set_up(&inner, runtime, meta, stream, accepted, answer).with_cancellation_token(&closing);
++        set_up(&inner, runtime, meta, stream, accepted, answer, epoch).with_cancellation_token(&closing);
+     let Some(Some(Some(SetUp {
+         runtime,
+         flow,
+@@ -85,6 +86,9 @@
+     let mut record = record_of(&flow, &decision, &remote);
+     if let (Some(scope), Some(record)) = (&scope, Arc::get_mut(&mut record)) {
+         record.cancel = scope.child_token();
++    }
++    if flow.orbsi_protected && !inner.guard.track(epoch, &record) {
++        return;
+     }
+     let Some(registration) = inner.table.register_since(record, closes) else {
+         return;
+@@ -142,6 +146,7 @@
+     mut stream: BoxStream,
+     accepted: Instant,
+     answer: Option<Box<dyn Answer>>,
++    epoch: u64,
+ ) -> Option<SetUp> {
+     let mut flow = FlowState::new(meta);
+     if !flow.valid() {
+@@ -159,6 +164,8 @@
+         pre_handle_failed = true;
+     }
+
++    flow.orbsi_epoch = epoch;
++    flow.orbsi_protected = inner.guard.matches(&flow);
+     let mut head = Vec::new();
+     if runtime.sniffer.enabled() {
+         let mut target = flow.sniff_target();
+@@ -345,6 +352,10 @@
+     flow: &mut FlowState,
+     decision: Decision,
+ ) -> Result<Dialed, FailedDial> {
++    if inner.guard.matches(flow) || flow.orbsi_protected {
++        flow.orbsi_protected = true;
++        inner.guard.authorize(runtime, &decision, flow.orbsi_epoch).await?;
++    }
+     let dst = stream_target(runtime, flow, &decision);
+     dial_to(inner, runtime, flow, decision, dst, None).await
+ }
+--- a/crates/tunnel/src/udp/nat.rs
++++ b/crates/tunnel/src/udp/nat.rs
+@@ -550,6 +550,9 @@
+             tracing::warn!("[UDP] Parse metadata failed: {err}");
+         })?;
+
++    if inner.guard.matches(&init.state) {
++        return Err(io::ErrorKind::PermissionDenied.into());
++    }
+     let deadline = Instant::now() + ASSOCIATE_TIMEOUT;
+     let preparing = datagram_target(&init.runtime, &init.state, &mut decision, deadline);
+     let (target, queries) =
+--- a/crates/tunnel/Cargo.toml
++++ b/crates/tunnel/Cargo.toml
+@@ -46,3 +46,14 @@
+
+ [lints]
+ workspace = true
++
++[dependencies.tokio-rustls]
++workspace = true
++[dependencies.webpki-roots]
++version = "1"
++[dependencies.hyper]
++workspace = true
++[dependencies.hyper-util]
++workspace = true
++[dependencies.http-body-util]
++workspace = true
+--- a/crates/engine/src/engine/setup.rs
++++ b/crates/engine/src/engine/setup.rs
+@@ -210,6 +210,14 @@
+             )
+             .await?;
+         (built.applied.recipe, built.applied.patch) = (plan.recipe.clone(), plan.patch);
++        // An Orbsi reload must never commit an empty profile or a selector
++        // that dropped one of the user's nodes and could route directly.
++        if fallback.is_some() || built.warnings.read().iter().any(|w| matches!(w.code(),
++            "proxy_quarantined" | "group_members_dropped" | "group_refused" |
++            "provider_emptied" | "rule_unknown_script" | "invalid_host" |
++            "group_default_ignored" | "not_applied")) {
++            return Err(Failure::core("Orbsi rejected degraded profile"));
++        }
+         let accepted = fallback.is_none();
+         // A replay replaces the loopback credential whatever it installs; a request's own
+         // credential takes effect only with its own profile.
+--- /dev/null
++++ b/crates/tunnel/src/orbsi.rs
+@@ -0,0 +1,252 @@
++//! Orbsi's per-tunnel exit policy. Check the actual resolved leaf before
++//! forwarding even the first byte. Never re-resolve a selector for the dial.
++use crate::{
++    Tunnel,
++    flow::FlowState,
++    route::{Decision, route},
++    runtime::Runtime,
++    tcp::inner_flow,
++};
++use concord_common::{Address, ConnRecord, Network, OutboundKind, Underlay};
++use concord_group::Touch;
++use http_body_util::{BodyExt, Empty, Limited};
++use hyper_util::rt::TokioIo;
++use std::{
++    io,
++    net::IpAddr,
++    sync::{
++        Arc, Mutex, Weak,
++        atomic::{AtomicBool, AtomicU64, Ordering},
++    },
++};
++use tokio::time::{Duration, Instant, timeout_at};
++use tokio_rustls::{
++    TlsConnector,
++    rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
++};
++
++const CHECK: &str = "www.cloudflare.com";
++#[derive(Default)]
++pub struct Guard {
++    enabled: AtomicBool,
++    blocked: AtomicBool,
++    epoch: AtomicU64,
++    streams: Mutex<Vec<Weak<ConnRecord>>>,
++}
++impl Guard {
++    pub fn enable(&self, enabled: bool) {
++        self.enabled.store(enabled, Ordering::Release);
++        self.invalidate(None);
++    }
++    pub fn epoch(&self) -> u64 {
++        self.epoch.load(Ordering::Acquire)
++    }
++    pub fn blocked(&self) -> bool {
++        self.blocked.load(Ordering::Acquire)
++    }
++    pub fn invalidate(&self, group: Option<&str>) {
++        let mut streams = self.streams.lock().unwrap();
++        self.epoch.fetch_add(1, Ordering::AcqRel);
++        self.blocked.store(false, Ordering::Release);
++        streams.retain(|weak| {
++            let Some(r) = weak.upgrade() else {
++                return false;
++            };
++            if group.is_none_or(|name| r.chains.iter().any(|v| v.as_ref() == name)) {
++                r.cancel.cancel();
++                return false;
++            }
++            true
++        });
++    }
++    pub(crate) fn track(&self, epoch: u64, conn: &Arc<ConnRecord>) -> bool {
++        let mut streams = self.streams.lock().unwrap();
++        if self.epoch() != epoch {
++            return false;
++        }
++        streams.retain(|s| s.strong_count() != 0);
++        streams.push(Arc::downgrade(conn));
++        true
++    }
++    pub(crate) fn matches(&self, flow: &FlowState) -> bool {
++        if !self.enabled.load(Ordering::Acquire) {
++            return false;
++        }
++        [
++            flow.meta.dst.domain(),
++            flow.host.as_deref(),
++            flow.sniff_host.as_deref(),
++        ]
++        .into_iter()
++        .flatten()
++        .any(domain)
++            || flow.process.as_ref().is_some_and(|p| {
++                matches!(
++                    p.name.to_ascii_lowercase().as_str(),
++                    "claude"
++                        | "claude.exe"
++                        | "claude helper"
++                        | "claude helper (renderer)"
++                        | "claude helper (gpu)"
++                        | "claude helper (plugin)"
++                        | "com.anthropic.claude"
++                ) || p
++                    .path
++                    .to_ascii_lowercase()
++                    .contains("/claude.app/contents/")
++            })
++    }
++    pub(crate) async fn authorize(&self, rt: &Runtime, d: &Decision, epoch: u64) -> io::Result<()> {
++        let ok = epoch == self.epoch() && verify(rt, d).await;
++        if epoch == self.epoch() {
++            if !ok {
++                self.invalidate(Some(&d.leaf.info().name));
++            }
++            self.blocked.store(!ok, Ordering::Release);
++        }
++        if ok && epoch == self.epoch() {
++            Ok(())
++        } else {
++            Err(io::ErrorKind::PermissionDenied.into())
++        }
++    }
++}
++
++fn domain(name: &str) -> bool {
++    let name = name.trim_end_matches('.').to_ascii_lowercase();
++    let mut part = name.as_str();
++    loop {
++        if matches!(
++            part,
++            "anthropic.com"
++                | "anthropic.ai"
++                | "anthropic.team"
++                | "anthropicusercontent.com"
++                | "anthropic.com.cdn.cloudflare.net"
++                | "anthropic-com.ghost.io"
++                | "servd-anthropic-website.b-cdn.net"
++                | "ant.dev"
++                | "antspace.dev"
++                | "claude.ai"
++                | "claude.com"
++                | "claude.app"
++                | "claude.dev"
++                | "claude.gg"
++                | "claude.new"
++                | "claude.site"
++                | "clau.de"
++                | "chatbotclaude.com"
++                | "claudeacademy.com"
++                | "claudeusercontent.com"
++                | "claudemcpclient.com"
++                | "claudemcpcontent.com"
++                | "claudepages.dev"
++                | "claudestudio.com"
++        ) {
++            return true;
++        }
++        let Some((_, rest)) = part.split_once('.') else {
++            return false;
++        };
++        part = rest;
++    }
++}
++
++impl Tunnel {
++    pub async fn orbsi_verified(&self, name: &str) -> bool {
++        let guard = self.orbsi_guard();
++        let epoch = guard.epoch();
++        if !guard.enabled.load(Ordering::Acquire) {
++            return false;
++        }
++        let Some(rt) = self.runtime() else {
++            return false;
++        };
++        let mut flow = inner_flow(&Address::new(CHECK, 443), Network::Tcp, Some(name));
++        let Ok(d) = route(&mut flow, &rt, &rt.live(), Touch::No).await else {
++            return false;
++        };
++        d.leaf.info().name.as_ref() == name && verify(&rt, &d).await && epoch == guard.epoch()
++    }
++}
++
++async fn verify(rt: &Runtime, d: &Decision) -> bool {
++    if d.direct
++        || d.smart
++        || d.claim.is_some()
++        || !matches!(d.leaf.underlay(), Underlay::Own)
++        || matches!(
++            d.leaf.info().kind,
++            OutboundKind::Reject
++                | OutboundKind::RejectDrop
++                | OutboundKind::Pass
++                | OutboundKind::PassRule
++                | OutboundKind::Compatible
++                | OutboundKind::Dns
++                | OutboundKind::Direct
++                | OutboundKind::Rematch
++        )
++    {
++        return false;
++    }
++    let deadline = Instant::now() + Duration::from_secs(4);
++    timeout_at(deadline, async {
++        let dst = Address::new(CHECK, 443);
++        let flow = inner_flow(&dst, Network::Tcp, None);
++        let env = rt.env_for(&flow);
++        let cx = flow.dial_cx(&env, d, deadline).ok()?;
++        let stream = d.leaf.connect(&cx, &dst).await.ok()?;
++        static TLS: std::sync::OnceLock<TlsConnector> = std::sync::OnceLock::new();
++        let connector = TLS.get_or_init(|| {
++            let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
++            let cfg = ClientConfig::builder_with_provider(Arc::new(
++                tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
++            ))
++            .with_safe_default_protocol_versions()
++            .expect("TLS versions")
++            .with_root_certificates(roots)
++            .with_no_client_auth();
++            TlsConnector::from(Arc::new(cfg))
++        });
++        let stream = connector
++            .connect(ServerName::try_from(CHECK).ok()?, stream)
++            .await
++            .ok()?;
++        let (mut send, driver) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
++            .await
++            .ok()?;
++        let request = hyper::Request::get("/cdn-cgi/trace")
++            .header("host", CHECK)
++            .header("connection", "close")
++            .body(Empty::<bytes::Bytes>::new())
++            .ok()?;
++        let read = async {
++            let response = send.send_request(request).await.ok()?;
++            if response.status() != 200 {
++                return None;
++            }
++            let bytes = Limited::new(response.into_body(), 4096)
++                .collect()
++                .await
++                .ok()?
++                .to_bytes();
++            trace(std::str::from_utf8(&bytes).ok()?).then_some(())
++        };
++        tokio::pin!(read);
++        tokio::select! {biased; v=&mut read=>v, _=driver=>read.await}
++    })
++    .await
++    .is_ok_and(|r| r.is_some())
++}
++fn trace(text: &str) -> bool {
++    let field = |key: &str| {
++        let mut values = text.lines().filter_map(|s| s.strip_prefix(key));
++        let v = values.next()?;
++        values.next().is_none().then_some(v)
++    };
++    field("h=") == Some(CHECK)
++        && field("loc=") == Some("US")
++        && field("ip=")
++            .and_then(|s| s.parse::<IpAddr>().ok())
++            .is_some_and(|a| !a.is_loopback() && !a.is_unspecified() && !a.is_multicast())
++}

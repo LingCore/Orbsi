@@ -31,6 +31,21 @@ fn show(kernel: &Kernel) {
 async fn run() -> Result<(), Error> {
     let mut args = env::args().skip(1);
     let command = args.next();
+    if matches!(command.as_deref(), Some("-d" | "-t")) {
+        let validate = command.as_deref() == Some("-t");
+        if validate && args.next().as_deref() != Some("-d") {
+            return Err(Error::Profile);
+        }
+        let _home = args.next().ok_or(Error::Profile)?;
+        if args.next().as_deref() != Some("-f") {
+            return Err(Error::Profile);
+        }
+        let raw = read(&args.next().ok_or(Error::Profile)?)?;
+        if args.next().is_some() {
+            return Err(Error::Profile);
+        }
+        return orbsi_engine::service::run(raw, validate).await;
+    }
     let serve = match command.as_deref() {
         Some("check") => false,
         Some("serve") => true,

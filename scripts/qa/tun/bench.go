@@ -56,6 +56,7 @@ func node(index int) int {
 }
 
 // The fixture speaks SOCKS5, but never forwards an address outside the guest.
+var regionChecks, protectedDials atomic.Int64
 var offline atomic.Bool
 var arrivals atomic.Int64
 
@@ -89,8 +90,22 @@ func serve(c net.Conn, id byte) {
 			return
 		}
 	case 3:
-		if !read(1) || !read(int(b[0])) {
+		if !read(1) {
 			return
+		}
+		n := int(b[0])
+		if !read(n) {
+			return
+		}
+		if suite == "service" {
+			switch string(b[:n]) {
+			case "www.cloudflare.com":
+				regionChecks.Add(1)
+				return
+			case "api.anthropic.com":
+				protectedDials.Add(1)
+				return
+			}
 		}
 	case 4:
 		if !read(16) {
@@ -164,13 +179,17 @@ type core struct {
 }
 
 func spawn(name string) *core {
-	rust := name != "mihomo"
+	rust := name != "mihomo" && name != "service"
 	var cmd *exec.Cmd
 	if rust {
 		cmd = exec.Command(libs + "/lib" + name + ".so")
 		cmd.Stdin = os.Stdin
 	} else {
-		cmd = exec.Command(libs+"/libmihomo.so", "-d", ".", "-f", "config.yaml")
+		binary := "/libmihomo.so"
+		if name == "service" {
+			binary = "/liborbsi_engine.so"
+		}
+		cmd = exec.Command(libs+binary, "-d", ".", "-f", "config.yaml")
 		cmd.ExtraFiles = []*os.File{os.Stdin}
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
@@ -431,7 +450,7 @@ func soak(k *core, m map[string]any) {
 }
 
 func run(name string, index int) {
-	rust := name != "mihomo"
+	rust := name != "mihomo" && name != "service"
 	m := map[string]any{"engine": name, "round": index, "protocol": protocol}
 	record(map[string]any{"protocol": protocol, "starting": name, "t": elapsed(start)})
 	t := time.Now()
@@ -464,6 +483,25 @@ func run(name string, index int) {
 			m["status_failed"] = true
 			return
 		}
+	}
+	if suite == "service" {
+		c := open(dst, 1, time.Second)
+		if c == nil {
+			m["no_stream"] = true
+			return
+		}
+		defer c.Close()
+		m["dns_ok"] = dns(5)
+		if u, err := net.Dial("udp4", dst); err == nil {
+			m["udp_ok"] = ping(u, []byte("warm"))
+			u.Close()
+		}
+		m["blocked_before"] = blocked()
+		switches(k, m, c)
+		m["blocked_after"] = blocked()
+		m["leaks"] = protectedDials.Load()
+		m["checks"] = regionChecks.Load()
+		return
 	}
 	if exercise(k, m) {
 		return
@@ -546,6 +584,39 @@ func run(name string, index int) {
 	m["fd_end"] = fd4
 }
 
+func blocked() bool {
+	c, e := net.Dial("udp4", "198.18.0.2:53")
+	if e != nil {
+		return false
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(time.Second))
+	q := []byte{0x20, 0x35, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0}
+	for _, part := range strings.Split("api.anthropic.com", ".") {
+		q = append(q, byte(len(part)))
+		q = append(q, part...)
+	}
+	q = append(q, 0, 0, 1, 0, 1)
+	c.Write(q)
+	var buf [512]byte
+	n, e := c.Read(buf[:])
+	if e != nil || n < len(q)+4 || buf[n-4] != 198 || buf[n-3] != 18 {
+		return false
+	}
+	before := regionChecks.Load()
+	addr := net.IP(buf[n-4:n]).String() + ":443"
+	conn, e := net.DialTimeout("tcp4", addr, 4*time.Second)
+	if e == nil {
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(6 * time.Second))
+		conn.Write([]byte("GET / HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n"))
+		n, err := conn.Read(buf[:])
+		if n > 0 || os.IsTimeout(err) {
+			return false
+		}
+	}
+	return regionChecks.Load() > before && protectedDials.Load() == 0
+}
 func switches(k *core, m map[string]any, stream net.Conn) {
 	t := time.Now()
 	m["network_ok"] = k.action(true, 1)
@@ -612,6 +683,11 @@ func main() {
 	_, err := rand.Read(key)
 	require(err == nil, "entropy")
 	secret = hex.EncodeToString(key)
+	if suite == "service" {
+		protocol = "socks5"
+		compare(base, []string{"service", "mihomo"})
+		return
+	}
 	if suite == "base" || suite == "silent" || suite == "recovery" || suite == "rebind" || suite == "compare" || suite == "turnover" {
 		protocol = "socks5"
 		compare(base, []string{"rust", "mihomo", "mihomo", "rust", "mihomo", "rust", "rust", "mihomo"})
@@ -648,7 +724,11 @@ func main() {
 func compare(profile string, engines []string) {
 	writeFile("profile.yaml", []byte(profile))
 	defer os.Remove("profile.yaml")
-	cmd := exec.Command(libs+"/librust.so", "prepare")
+	prepare := "prepare"
+	if suite == "service" {
+		prepare = "prepare-service"
+	}
+	cmd := exec.Command(libs+"/librust.so", prepare)
 	cmd.Stdin = strings.NewReader(secret)
 	cfg, err := cmd.Output()
 	require(err == nil && len(cfg) > 100, "prepare")

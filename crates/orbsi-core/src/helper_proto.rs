@@ -25,10 +25,14 @@ pub struct HelperPingResponse {
     pub helper_version: Option<String>,
     #[serde(default)]
     pub core_sha256: Option<String>,
+    #[serde(default)]
+    pub rust_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelperStartRequest {
+    #[serde(default)]
+    pub rust_engine: bool,
     pub home_dir: String,
     pub config_path: String,
     pub client_pid: u32,
@@ -49,7 +53,7 @@ pub struct HelperStopResponse {
 
 /// Returns true when the installed helper's compiled-in Mihomo SHA-256 matches our expected pin.
 pub fn helper_core_sha_matches(ping: &HelperPingResponse, expected_core_sha: &str) -> bool {
-    ping.core_sha256
+    ping.rust_sha256.as_deref() == crate::core_binary::rust_pin() && ping.core_sha256
         .as_deref()
         .is_some_and(|actual| actual.eq_ignore_ascii_case(expected_core_sha))
 }

@@ -37,9 +37,17 @@ jobs:
       - name: Test transport pools under the Go race detector
         run: python3 scripts/build-mihomo.py test
 
+      - name: Install Rust engine prerequisites
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          python3 -m venv target/engine-tools
+          target/engine-tools/bin/pip install 'cmake>=3.27,<4' ninja
+          echo 'ORBSI_RUST_TOOLCHAIN=1.100.1' >> "$GITHUB_ENV"
+
       - name: Build macOS app bundle and verify signature (also stages Mihomo + helper)
         run: |
           ./scripts/run-macos.sh --no-open
+          echo "ORBSI_ENGINE_SHA256=$(shasum -a 256 target/apps/Orbsi.app/Contents/Resources/core/orbsi-engine | cut -d' ' -f1)" >> "$GITHUB_ENV"
           plutil -lint target/apps/Orbsi.app/Contents/Info.plist
           codesign --verify --deep --strict target/apps/Orbsi.app
 

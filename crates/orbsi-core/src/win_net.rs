@@ -486,8 +486,9 @@ pub fn helper_start_at(pipe_name: &str, req: &HelperStartRequest) -> Result<u32,
 }
 
 #[cfg(windows)]
-pub fn helper_start(home_dir: &Path, config_path: &Path) -> Result<u32, String> {
+pub fn helper_start(home_dir: &Path, config_path: &Path, rust_engine: bool) -> Result<u32, String> {
     let req = HelperStartRequest {
+        rust_engine,
         home_dir: home_dir.to_string_lossy().into_owned(),
         config_path: config_path.to_string_lossy().into_owned(),
         client_pid: std::process::id(),

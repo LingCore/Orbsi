@@ -141,7 +141,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  HelperDir, SrcHelper, SrcCore: string;
+  HelperDir, SrcHelper, SrcCore, SrcEngine: string;
   ResultCode: Integer;
 begin
   if (CurStep = ssPostInstall) and HadHelperService and IsAdminInstallMode then
@@ -149,10 +149,13 @@ begin
     HelperDir := ExpandConstant('{commonpf64}\Orbsi\Helper');
     SrcHelper := ExpandConstant('{app}\orbsi-helper.exe');
     SrcCore := ExpandConstant('{app}\core\mihomo.exe');
+    SrcEngine := ExpandConstant('{app}\core\orbsi-engine.exe');
     if DirExists(HelperDir) then
     begin
       if FileExists(SrcHelper) then
         FileCopy(SrcHelper, AddBackslash(HelperDir) + 'orbsi-helper.exe', False);
+      if FileExists(SrcEngine) then
+        FileCopy(SrcEngine, AddBackslash(HelperDir) + 'orbsi-engine.exe', False);
       if FileExists(SrcCore) then
         FileCopy(SrcCore, AddBackslash(HelperDir) + 'mihomo.exe', False);
     end;

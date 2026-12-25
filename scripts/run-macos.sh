@@ -23,6 +23,15 @@ if ! test -f "$core" || ! verify "$core"; then
         mv "$core.next" "$core"
     fi
 fi
+# Build from the reviewed Concord revision. Pin the final signed bytes in both
+# the app and the privileged helper, never a digest loaded from the install.
+unset ORBSI_ENGINE_SHA256
+python3 scripts/build-engine.py build --release
+engine="$app/Contents/Resources/core/orbsi-engine"
+install -m 0755 target/orbsi-engine/release/orbsi-engine "$engine"
+codesign --force --sign - "$engine"
+ORBSI_ENGINE_SHA256=$(shasum -a 256 "$engine" | cut -d' ' -f1)
+export ORBSI_ENGINE_SHA256
 profile=quick-release
 no_open=0
 for arg in "$@"; do

@@ -83,7 +83,7 @@ pub(crate) fn digest_to_hex(digest: &[u8]) -> String {
     hex
 }
 
-fn hash_open_file(file: &mut File) -> Result<String, String> {
+pub fn hash_open_file(file: &mut File) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 128 * 1024];
     loop {
@@ -124,6 +124,42 @@ pub fn sha256_file_cached(path: &Path) -> Result<String, String> {
             guard.insert(key, (fp, hex.clone()));
         }
     Ok(hex)
+}
+
+/// Baked into the UI and privileged helper at build time. Never read an
+/// expected digest from a profile, installed manifest, or runtime environment.
+pub fn rust_pin() -> Option<&'static str> {
+    option_env!("ORBSI_ENGINE_SHA256")
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+pub const ENGINE_FILE: &str = if cfg!(windows) {
+    "orbsi-engine.exe"
+} else if cfg!(target_os = "android") {
+    "liborbsi_engine.so"
+} else {
+    "orbsi-engine"
+};
+
+pub fn locate_backend(paths: &AppPaths, use_mihomo: bool) -> Result<LocatedCore, String> {
+    if use_mihomo {
+        return locate_and_verify_core(paths);
+    }
+    let pin = rust_pin().ok_or("当前构建缺少 Orbsi Rust 内核校验信息")?;
+    #[cfg(target_os = "android")]
+    let path = crate::android::native_library_dir()?.join(ENGINE_FILE);
+    #[cfg(not(target_os = "android"))]
+    let path = {
+        let exe = std::env::current_exe().map_err(|_| "无法定位应用")?;
+        let dir = exe.parent().ok_or("无法定位应用目录")?;
+        #[cfg(target_os = "macos")]
+        let dir = dir.parent().ok_or("无法定位应用资源")?.join("Resources");
+        dir.join("core").join(ENGINE_FILE)
+    };
+    let sha256 = sha256_file_cached(&path).map_err(|_|"未找到 Orbsi Rust 内核，请检查安装包")?;
+    if !sha256.eq_ignore_ascii_case(pin) {
+        return Err("Orbsi Rust 内核校验失败，已拒绝启动".into());
+    }
+    Ok(LocatedCore { path, sha256, version: format!("v{}", env!("CARGO_PKG_VERSION")) })
 }
 
 /// Pinned SHA-256 of the Orbsi-patched Mihomo v1.19.34 windows-amd64-compatible core binary.

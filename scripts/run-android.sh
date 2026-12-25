@@ -24,6 +24,14 @@ if ! test -f "$core" || ! verify "$core"; then
         mv "$core.next" "$core"
     fi
 fi
+unset ORBSI_ENGINE_SHA256
+export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.2.12479018}"
+python3 scripts/build-engine.py build --release --android
+abi="$out/library/jni/arm64-v8a"
+cp target/orbsi-engine/aarch64-linux-android/release/orbsi-engine "$abi/liborbsi_engine.so"
+cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$abi/"
+ORBSI_ENGINE_SHA256=$(shasum -a 256 "$abi/liborbsi_engine.so" | cut -d' ' -f1)
+export ORBSI_ENGINE_SHA256
 "$JAVA_HOME/bin/javac" -encoding UTF-8 --release 8 -classpath "$platform" -d "$out/classes" "$ui"/android/src/dev/lingcore/orbsi/*.java
 "$JAVA_HOME/bin/jar" cf "$out/library/classes.jar" -C "$out/classes" .
 cp "$ui/android/AndroidManifest.xml" "$out/library/"

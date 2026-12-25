@@ -64,6 +64,7 @@ pub fn about(s: Style) -> AnyElement {
                         )
                         .child(
                             s.row(6.)
+                                .flex_wrap()
                                 .child(s.text("维护者：LingCore", 11.5, p.text_secondary, false))
                                 .child(spacer())
                                 .child(s.text(core, 11., p.text_muted, false)),
@@ -72,6 +73,7 @@ pub fn about(s: Style) -> AnyElement {
             )
             .child(
                 s.row(6.)
+                    .flex_wrap()
                     .child(chip(
                         s,
                         "官网",
@@ -229,8 +231,9 @@ pub fn about(s: Style) -> AnyElement {
         };
         Some(card)
     });
+    let compatibility = ui.observe(|a| a.settings.use_mihomo);
     let tech = move |icon, title: &str, tag: &str, desc: &str| {
-        let first = title == "Mihomo 内核";
+        let first = title.ends_with(" 内核");
         let ink = if first { p.accent } else { p.text_secondary };
         s.card()
             .flex_row()
@@ -290,7 +293,7 @@ pub fn about(s: Style) -> AnyElement {
         .child(dynamic(move || {
             tech(
                 I::PlugsConnectedDuotone,
-                "Mihomo 内核",
+                if compatibility.get() { "Mihomo 内核" } else { "Orbsi Rust 内核" },
                 "纯 TUN 网卡",
                 "透明接管流量、不改系统代理，内核经 SHA-256 校验",
             )

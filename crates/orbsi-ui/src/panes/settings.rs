@@ -510,6 +510,14 @@ pub fn settings(s: Style) -> AnyElement {
         .gap(s.p(8.))
         .child(toggle(
             s,
+            "手动切换到 Mihomo",
+            "默认使用 Orbsi Rust 内核 · 遇到兼容问题时可在断开后切换",
+            (I::PlugsConnectedDuotone, I::PlugsConnectedFill),
+            |a| a.use_mihomo,
+            Message::ToggleMihomo,
+        ))
+        .child(toggle(
+            s,
             "智能故障切换",
             "默认开 · 当前节点断流或无响应时，无感切至最快可用节点，不断 TUN",
             (I::LightningFill, I::LightningFill),

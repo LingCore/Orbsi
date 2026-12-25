@@ -267,3 +267,154 @@ fn udp_packet(dst: [u8; 4], port: u16, query: &[u8]) -> Vec<u8> {
     packet[14..16].copy_from_slice(&(!(sum as u16)).to_be_bytes());
     packet
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_runtime_handles_switch_guard_and_rejected_reload() {
+    use orbsi_core::parser::{
+        RuntimeConfigOptions, RuntimePolicyOverrides, build_runtime_config_with_policy,
+    };
+    use serde_json::json;
+    use tokio::time::{Duration, timeout};
+    let (a, b, ai) = (local().await, local().await, local().await);
+    let mixed = port(&local().await);
+    let controller = port(&local().await);
+    let mut settings = AppSettings {
+        claude_us_only: true,
+        local_proxy_port: Some(mixed),
+        ..Default::default()
+    };
+    for (host, action) in [
+        ("ordinary.invalid", UserRuleAction::Proxy),
+        ("smart.invalid", UserRuleAction::Ai),
+    ] {
+        settings
+            .user_rules
+            .push(UserRule::new(UserRuleKind::Domain, host, action).unwrap());
+    }
+    let raw = profile(&[port(&a), port(&b)]);
+    let opts = RuntimeConfigOptions {
+        controller_addr: format!("127.0.0.1:{controller}"),
+        controller_secret: "isolated-test-controller".into(),
+        mode: settings.mode,
+        override_dns: false,
+        ipv6: false,
+        tun_enable: true,
+        selected_node: None,
+        global_rules_yaml: Some(orbsi_core::global_rules::DEFAULT_GLOBAL_RULES_YAML.into()),
+        ai_outlet: Some(AiOutletConfig {
+            raw_yaml: profile(&[port(&ai)]),
+            selected_node: None,
+            distinct_profile: true,
+        }),
+    };
+    let built = build_runtime_config_with_policy(
+        &raw,
+        &opts,
+        &RuntimePolicyOverrides::from_settings(&settings),
+    )
+    .unwrap();
+    orbsi_core::parser::validate_helper_runtime_yaml(&built.yaml).unwrap();
+    // No system interface even if the test is run as administrator.
+    let mut cfg: serde_yaml_ng::Value = serde_yaml_ng::from_str(&built.yaml).unwrap();
+    cfg["tun"]["enable"] = false.into();
+    let yaml = serde_yaml_ng::to_string(&cfg).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("app.yaml");
+    std::fs::write(&config, &yaml).unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_orbsi-engine"))
+        .current_dir(dir.path())
+        .args(["-d", ".", "-f", "app.yaml"])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    async fn call(port: u16, op: &str, body: serde_json::Value, secret: &str) -> u16 {
+        let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let data = body.to_string();
+        conn.write_all(format!("{op} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len()).as_bytes()).await.unwrap();
+        let mut status = String::new();
+        BufReader::new(conn).read_line(&mut status).await.unwrap();
+        status.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+    timeout(Duration::from_secs(12), async {
+        while TcpStream::connect(("127.0.0.1", controller)).await.is_err() {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "sidecar startup failed"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let secret = &opts.controller_secret;
+        assert_eq!(
+            call(controller, "GET /version", json!({}), "wrong").await,
+            401
+        );
+        assert_eq!(
+            call(controller, "GET /version", json!({}), secret).await,
+            200
+        );
+        assert_eq!(
+            call(controller, "GET /providers/rules", json!({}), secret).await,
+            200
+        );
+        let (_daily, _daily_peer) = roundtrip(mixed, "ordinary.invalid", &a).await;
+        let (_special, _special_peer) = roundtrip(mixed, "smart.invalid", &ai).await;
+        let check = async || {
+            let _client = connect(mixed, "api.anthropic.com").await;
+            let mut first = String::new();
+            BufReader::new(ai.accept().await.unwrap().0)
+                .read_line(&mut first)
+                .await
+                .unwrap();
+            assert!(first.starts_with("CONNECT www.cloudflare.com:443 "));
+        };
+        check().await;
+        let op = format!("PUT /proxies/{}", built.primary_group);
+        assert_eq!(
+            call(controller, &op, json!({"name":"node1"}), secret).await,
+            204
+        );
+        let _switched = roundtrip(mixed, "ordinary.invalid", &b).await;
+        assert_eq!(
+            call(controller, "POST /cache/transport/reset", json!({}), secret).await,
+            204
+        );
+        let reload = "PUT /configs?force=true";
+        assert_eq!(
+            call(controller, reload, json!({"path":"unexpected"}), secret).await,
+            400
+        );
+        assert_eq!(
+            call(
+                controller,
+                reload,
+                json!({"payload":yaml.replace("orbsi-claude-us: true","orbsi-claude-us: false")}),
+                secret
+            )
+            .await,
+            400
+        );
+        assert_eq!(
+            call(controller, reload, json!({"payload":yaml}), secret).await,
+            204
+        );
+        check().await;
+        assert_eq!(
+            call(
+                controller,
+                "PATCH /configs",
+                json!({"mode":"direct"}),
+                secret
+            )
+            .await,
+            204
+        );
+        assert_eq!(
+            call(controller, "PATCH /configs", json!({"mode":"rule"}), secret).await,
+            204
+        );
+    })
+    .await
+    .unwrap();
+    child.kill().await.unwrap();
+}

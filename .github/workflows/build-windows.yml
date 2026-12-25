@@ -54,6 +54,15 @@ jobs:
         shell: pwsh
         run: cargo test --locked --workspace
 
+      - name: Install Rust engine prerequisites
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          choco install nasm --no-progress -y
+          'C:\Program Files\NASM' >> $env:GITHUB_PATH
+          'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> $env:GITHUB_ENV
+          'ORBSI_RUST_TOOLCHAIN=1.100.1' >> $env:GITHUB_ENV
+
       - name: Build and package Windows x64 distributions
         shell: pwsh
         run: .\scripts\package-release.ps1
