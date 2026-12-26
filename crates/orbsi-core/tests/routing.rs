@@ -1442,6 +1442,7 @@ async fn claude_guard_rechecks_live_switches_and_never_dials_on_failed_verificat
     let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let direct = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let warmup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let control = format!("127.0.0.1:{}", tcp_port());
     let mixed = tcp_port();
     let config = json!({
@@ -1451,11 +1452,12 @@ async fn claude_guard_rechecks_live_switches_and_never_dials_on_failed_verificat
         "orbsi-claude-us": true, "find-process-mode": "always",
         "hosts": {"api.anthropic.com": "127.0.0.1"},
         "proxies": [
+            {"name":"ready","type":"http","server":"127.0.0.1","port":warmup.local_addr().unwrap().port()},
             {"name":"A","type":"http","server":"127.0.0.1","port":a.local_addr().unwrap().port()},
             {"name":"B","type":"http","server":"127.0.0.1","port":b.local_addr().unwrap().port()}
         ],
         "proxy-groups": [{"name":"AI","type":"select","proxies":["A","B"]}],
-        "rules": ["MATCH,AI"]
+        "rules": ["DOMAIN,ready.example,ready","MATCH,AI"]
     });
     let file = dir.path().join("config.yaml");
     fs::write(&file, config.to_string()).unwrap();
@@ -1466,6 +1468,29 @@ async fn claude_guard_rechecks_live_switches_and_never_dials_on_failed_verificat
     let deadline = Instant::now() + Duration::from_secs(6);
     while http.get(format!("{base}/version")).bearer_auth("local-test").send().await.is_err() {
         assert!(Instant::now() < deadline, "core not ready");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // The controller can serve /version before the tunnel enters Running.
+    // Wait for a separate loopback route. Never retry a protected assertion.
+    let ready_port = mixed;
+    loop {
+        assert!(Instant::now() < deadline, "mixed listener did not forward");
+        let trial = async {
+            let mut client = tokio::net::TcpStream::connect(("127.0.0.1", ready_port)).await?;
+            client.write_all(b"CONNECT ready.example:443 HTTP/1.1\r\nHost: ready.example:443\r\n\r\n").await?;
+            let (mut socket, _) = warmup.accept().await?;
+            let mut line = String::new();
+            BufReader::new(&mut socket).read_line(&mut line).await?;
+            assert!(line.starts_with("CONNECT ready.example:443 "));
+            socket.write_all(b"HTTP/1.1 200 OK\r\n\r\nready\n").await?;
+            socket.shutdown().await?;
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await?;
+            Ok::<_, std::io::Error>(reply.ends_with(b"ready\n"))
+        };
+        if let Ok(Ok(true)) = tokio::time::timeout(Duration::from_millis(500), trial).await {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     async fn open(mixed: u16, host: &str, port: u16) -> tokio::net::TcpStream {
@@ -1483,7 +1508,7 @@ async fn claude_guard_rechecks_live_switches_and_never_dials_on_failed_verificat
             if expected == "ordinary.example:443" {
                 socket.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nok\n").await.unwrap();
             }
-        }).await.unwrap();
+        }).await.unwrap_or_else(|_| panic!("missing local CONNECT for {expected}"));
     }
     let probe = http.get(format!("{base}/proxies/A/orbsi-us")).bearer_auth("local-test");
     let (reply, ()) = tokio::join!(probe.send(), target(&a, "www.cloudflare.com:443"));
