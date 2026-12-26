@@ -1,6 +1,6 @@
 # Orbsi Engine
 
-自 v0.5.0 开发版起，Orbsi 默认使用这个独立进程。Windows 与 macOS 通过权限助手启动受校验的可执行文件，Android 从 VpnService 继承文件描述符 3。Mihomo 只在用户手动选择后启动。两条路径均不修改系统代理。
+自 v0.5.0起，Orbsi 默认使用这个独立进程。Windows 与 macOS 通过权限助手启动受校验的可执行文件，Android 从 VpnService 继承文件描述符 3。Mihomo 只在用户手动选择后启动。两条路径均不修改系统代理。
 
 ## 客户端接口
 

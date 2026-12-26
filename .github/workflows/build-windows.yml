@@ -67,6 +67,17 @@ jobs:
         shell: pwsh
         run: .\scripts\package-release.ps1
 
+      - name: Verify packaged Rust engine and helper without TUN
+        shell: pwsh
+        run: |
+          $engine = 'dist/orbsi/core/orbsi-engine.exe'
+          $env:ORBSI_ENGINE_SHA256 = (Get-FileHash $engine -Algorithm SHA256).Hash.ToLowerInvariant()
+          $env:ORBSI_TEST_MIHOMO = (Resolve-Path 'dist/Orbsi/core/mihomo.exe').Path
+          $env:ORBSI_REQUIRE_LIVE_CORE = '1'
+          cargo build --locked -p orbsi-helper
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p orbsi-core --test windows_helper
+
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:

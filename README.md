@@ -63,7 +63,7 @@
 
 ## 默认内核与手动回退
 
-v0.5.0 开发版默认通过 [Orbsi Engine](crates/orbsi-engine/README.md) 转发，沿用原有订阅、节点和自定义规则。升级时保留原有的 Claude 保护开关。Rust 内核复用 Concord 的传输、DNS、路由和 TUN 实现。
+v0.5.0默认通过 [Orbsi Engine](crates/orbsi-engine/README.md) 转发，沿用原有订阅、节点和自定义规则。升级时保留原有的 Claude 保护开关。Rust 内核复用 Concord 的传输、DNS、路由和 TUN 实现。
 
 遇到协议兼容问题，请先关闭敏感应用，断开 Orbsi 并结束测速，在「偏好设置」打开「手动切换到 Mihomo」，再连接。关闭此开关即可恢复 Rust。选择保存在本机，「关于」页显示内核和版本。内核缺失、校验失败或运行异常时不会自动切换到另一内核。
 
