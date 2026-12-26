@@ -23,7 +23,8 @@ impl Drop for Guard {
 }
 
 fn find_workspace_binaries() -> Option<(PathBuf, PathBuf)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // Use the actual workspace root. The helper rejects parent traversal even in console tests.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2)?;
     let mihomo = std::env::var_os("ORBSI_TEST_MIHOMO")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("core").join("mihomo.exe"));
